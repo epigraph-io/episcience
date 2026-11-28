@@ -4,7 +4,7 @@
 //!
 //! | Variable | Meaning |
 //! |---|---|
-//! | `EPISCIENCE_FILER_ROOT` | Required. The directory scanned for run directories. Read only. |
+//! | `EPISCIENCE_FILER_ROOT` | Required. The directory holding the campaign directories (run directories sit at `<campaign>/<cell>` below it). Read only. |
 //! | `EPISCIENCE_FILER_JOURNAL` | Required. The outbox journal file (keep it outside the root, on durable storage). |
 //! | `EPISCIENCE_FILER_POLL_SECS` | Optional. Seconds between scans; unset: scan once and exit. |
 //!

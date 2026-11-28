@@ -1,9 +1,16 @@
 //! The watcher: a polling scan of a root directory for run directories.
 //!
-//! What counts as a run directory. Walking down from the root (sorted, not
-//! following symlinks, at most `max_depth` levels), a directory that holds a
-//! manifest or a `RUN.json` at its top level is a run directory; the walk
-//! does not descend into it (what is below is the run's data).
+//! What counts as a run directory. The root holds campaign directories and a
+//! campaign directory holds cell directories: run directories sit exactly at
+//! `<campaign>/<cell>` below the root (walked sorted, not following
+//! symlinks). A cell directory that holds a manifest or a `RUN.json` at its
+//! top level is a run directory; the walk never descends into a cell (what is
+//! below is the run's data, or nothing filed).
+//!
+//! A manifest or `RUN.json` directly in a campaign directory (or in the root)
+//! is a stray contract file. It is reported as a scan error naming its path,
+//! on every scan until it is removed, and is never journaled; the directory
+//! is not treated as a run, so every cell below it is still scanned.
 //!
 //! The completeness signal is the manifest. A manifest lists the digest of
 //! every other file, `RESULT.json` included, so it can only be written
@@ -24,9 +31,11 @@
 //! journaled as a rejection ([`Rejection::UnscannableDirectory`]) under its
 //! path (a non-UTF-8 name rendered as `crate::manifest::utf8_name` does), with
 //! no campaign or cell, and its subtree is skipped; every other directory is
-//! still scanned. Only a failure to list the root itself, and a directory that
-//! vanished between being listed and being walked, are reported as `errors`
-//! and not journaled.
+//! still scanned. A cell directory with no contract file is listed too, so one
+//! that cannot be read is reported the same way. Only a failure to list the
+//! root itself, a directory that vanished between being listed and being
+//! walked, and a stray contract file are reported as `errors` and not
+//! journaled.
 //!
 //! Nothing is ever written under the root. The only output is the journal.
 
@@ -47,22 +56,13 @@ use crate::plan::build_plan;
 use crate::validate::{validate_run_dir, Rejection, Validation, ValidatorOptions};
 
 /// Watcher settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WatcherOptions {
-    /// How many directory levels below the root are searched for run
-    /// directories (0: only the root itself).
-    pub max_depth: usize,
     pub validator: ValidatorOptions,
 }
 
-impl Default for WatcherOptions {
-    fn default() -> Self {
-        Self {
-            max_depth: 8,
-            validator: ValidatorOptions::default(),
-        }
-    }
-}
+/// The depth of a cell (run) directory below the root: `<campaign>/<cell>`.
+const CELL_DEPTH: usize = 2;
 
 /// What one scan found and did.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -82,8 +82,9 @@ pub struct ScanSummary {
     /// Directories below the root that could not be scanned (each is
     /// journaled as a rejection).
     pub unscannable: Vec<String>,
-    /// The root could not be listed, or a directory vanished or could not be
-    /// resolved mid-scan (not journaled).
+    /// The root could not be listed, a directory vanished or could not be
+    /// resolved mid-scan, or a contract file sits at campaign (or root) level
+    /// (not journaled).
     pub errors: Vec<String>,
 }
 
@@ -111,6 +112,24 @@ fn is_present(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+/// `name` below the directory rendered as `rel` (`.` is the root).
+fn join_rel(rel: &str, name: &str) -> String {
+    if rel == "." {
+        name.to_string()
+    } else {
+        format!("{rel}/{name}")
+    }
+}
+
+/// The contract files that make a directory a run directory: either
+/// manifest, then `RUN.json`.
+fn run_markers() -> impl Iterator<Item = &'static str> {
+    HashAlgorithm::ALL
+        .iter()
+        .map(|a| a.manifest_file())
+        .chain([RUN_FILE])
+}
+
 impl Watcher {
     #[must_use]
     pub fn new(root: impl Into<PathBuf>, options: WatcherOptions) -> Self {
@@ -134,19 +153,18 @@ impl Watcher {
     }
 
     fn walk(&self, dir: &Path, rel: &str, depth: usize, found: &mut Discovery) {
-        let has_manifest = HashAlgorithm::ALL
-            .iter()
-            .any(|a| is_present(&dir.join(a.manifest_file())));
-        if has_manifest {
-            found.complete.push((rel.to_string(), dir.to_path_buf()));
+        if depth == CELL_DEPTH {
+            Self::visit_cell(dir, rel, found);
             return;
         }
-        if is_present(&dir.join(RUN_FILE)) {
-            found.pending.push(rel.to_string());
-            return;
-        }
-        if depth >= self.options.max_depth {
-            return;
+        // The root or a campaign directory: never a run directory itself.
+        let level = if depth == 0 { "root" } else { "campaign" };
+        for name in run_markers().filter(|name| is_present(&dir.join(name))) {
+            found.errors.push(format!(
+                "{}: stray {name} at {level} level; run directories sit exactly at \
+                 <campaign>/<cell>, so it is not filed (the directories below are still scanned)",
+                join_rel(rel, name)
+            ));
         }
         // (rendered name, whether the name is UTF-8, real path)
         let mut children: Vec<(String, bool, PathBuf)> = Vec::new();
@@ -177,11 +195,7 @@ impl Watcher {
         }
         children.sort();
         for (name, utf8, path) in children {
-            let child_rel = if rel == "." {
-                name
-            } else {
-                format!("{rel}/{name}")
-            };
+            let child_rel = join_rel(rel, &name);
             if utf8 {
                 // Recurse on the entry's real path, never on a rebuilt name.
                 self.walk(&path, &child_rel, depth + 1, found);
@@ -189,6 +203,29 @@ impl Watcher {
                 found
                     .unscannable
                     .push((child_rel, "its name is not UTF-8".to_string()));
+            }
+        }
+    }
+
+    /// A cell directory: complete with a manifest, pending with only a
+    /// `RUN.json`, and otherwise not a run directory (yet). The walk does not
+    /// descend into it, but one without contract files is still listed, so
+    /// that a cell that cannot be read is reported rather than skipped.
+    fn visit_cell(dir: &Path, rel: &str, found: &mut Discovery) {
+        let has_manifest = HashAlgorithm::ALL
+            .iter()
+            .any(|a| is_present(&dir.join(a.manifest_file())));
+        if has_manifest {
+            found.complete.push((rel.to_string(), dir.to_path_buf()));
+        } else if is_present(&dir.join(RUN_FILE)) {
+            found.pending.push(rel.to_string());
+        } else if let Err(e) = fs::read_dir(dir) {
+            if e.kind() == io::ErrorKind::NotFound {
+                found.errors.push(format!("{rel}: {e}"));
+            } else {
+                found
+                    .unscannable
+                    .push((rel.to_string(), format!("listing it failed: {e}")));
             }
         }
     }

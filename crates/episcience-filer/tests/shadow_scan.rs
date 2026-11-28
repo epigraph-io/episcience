@@ -1177,9 +1177,9 @@ fn a_rejection_is_keyed_by_its_directory_never_by_its_unverified_run_json() {
 #[test]
 fn a_rerun_of_a_cell_gets_new_keys_but_a_rescan_does_not() {
     let fx = fixture();
-    write_valid_run(&fx.root.join("attempt-1"), HashAlgorithm::Sha256);
+    write_valid_run(&fx.root.join("campaign-a/attempt-1"), HashAlgorithm::Sha256);
     // The same campaign, cell and gate verdict; different run content.
-    let second = fx.root.join("attempt-2");
+    let second = fx.root.join("campaign-a/attempt-2");
     write_run_files(&second);
     fs::write(second.join("data/traj.bin"), vec![8u8; 1000]).unwrap();
     write_manifest(&second, HashAlgorithm::Sha256);
@@ -1328,4 +1328,116 @@ fn a_manifest_one_byte_over_64_mib_is_refused() {
     );
     let summary = scan(&fx);
     assert_eq!(summary.journaled_rejected, 1, "{summary:?}");
+}
+
+// ── Layout: run directories sit exactly at <campaign>/<cell> ─────────────
+
+#[test]
+fn a_stray_campaign_level_run_json_is_a_named_scan_error_and_hides_no_cell() {
+    let fx = fixture();
+    let campaign = fx.root.join("campaign-a");
+    write_valid_run(&campaign.join("cell-01"), HashAlgorithm::Sha256);
+    write_run_files(&campaign.join("cell-02"));
+    fs::write(campaign.join("RUN.json"), RUN_JSON).unwrap();
+
+    let summary = scan(&fx);
+    assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
+    assert!(
+        summary.errors[0].starts_with("campaign-a/RUN.json: "),
+        "{:?}",
+        summary.errors
+    );
+    // The campaign is not a run: both cells below it are still seen.
+    assert_eq!(summary.complete, 1);
+    assert_eq!(summary.journaled_accepted, 1);
+    assert_eq!(summary.pending, vec!["campaign-a/cell-02".to_string()]);
+    let runs = run_lines(&fx.journal);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_dir, "campaign-a/cell-01");
+}
+
+#[test]
+fn a_stray_campaign_level_manifest_is_a_named_scan_error_not_a_rejected_run() {
+    let fx = fixture();
+    let campaign = fx.root.join("campaign-a");
+    write_valid_run(&campaign.join("cell-01"), HashAlgorithm::Sha256);
+    fs::write(campaign.join(MANIFEST_SHA256), b"").unwrap();
+    fs::write(campaign.join(MANIFEST_B3), b"").unwrap();
+
+    let summary = scan(&fx);
+    assert_eq!(
+        summary.errors.len(),
+        2,
+        "one error per stray file: {:?}",
+        summary.errors
+    );
+    assert!(summary.errors[0].starts_with(&format!("campaign-a/{MANIFEST_SHA256}: ")));
+    assert!(summary.errors[1].starts_with(&format!("campaign-a/{MANIFEST_B3}: ")));
+    assert_eq!(summary.journaled_rejected, 0);
+    assert_eq!(summary.journaled_accepted, 1);
+    let runs = run_lines(&fx.journal);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_dir, "campaign-a/cell-01");
+
+    // Reported again on every scan until it is removed; never journaled.
+    let again = scan(&fx);
+    assert_eq!(again.errors, summary.errors);
+    assert_eq!(run_lines(&fx.journal).len(), 1);
+}
+
+#[test]
+fn a_contract_file_at_the_root_is_a_named_scan_error_and_hides_no_campaign() {
+    let fx = fixture();
+    write_valid_run(&fx.root.join("campaign-a/cell-01"), HashAlgorithm::Sha256);
+    fs::write(fx.root.join("RUN.json"), RUN_JSON).unwrap();
+
+    let summary = scan(&fx);
+    assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
+    assert!(
+        summary.errors[0].starts_with("RUN.json: "),
+        "{:?}",
+        summary.errors
+    );
+    assert!(summary.pending.is_empty(), "{:?}", summary.pending);
+    assert_eq!(summary.journaled_accepted, 1);
+}
+
+#[test]
+fn only_campaign_cell_directories_are_run_directories() {
+    let fx = fixture();
+    write_valid_run(&fx.root.join("campaign-a/cell-01"), HashAlgorithm::Sha256);
+    // One level too deep: inside a cell directory that is not a run (yet).
+    write_valid_run(
+        &fx.root.join("campaign-a/group/cell-02"),
+        HashAlgorithm::Sha256,
+    );
+
+    let summary = scan(&fx);
+    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+    assert_eq!(summary.complete, 1);
+    let runs = run_lines(&fx.journal);
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].run_dir, "campaign-a/cell-01");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unlistable_cell_directory_without_contract_files_is_still_reported() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = fixture();
+    write_valid_run(&fx.root.join("campaign-a/cell-01"), HashAlgorithm::Sha256);
+    let locked = fx.root.join("campaign-a/cell-02");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let enforced = fs::read_dir(&locked).is_err();
+    let summary = scan(&fx);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if !enforced {
+        eprintln!("not exercised: directory permissions are not enforced for this user");
+        return;
+    }
+    assert_eq!(summary.unscannable, vec!["campaign-a/cell-02".to_string()]);
+    assert_eq!(summary.journaled_accepted, 1);
+    assert_eq!(summary.journaled_rejected, 1);
 }
