@@ -98,9 +98,10 @@ Manifest
 - A contract file (`RUN.json`, `RESULT.json`, either manifest) is read only when it is itself a regular
   file: a symlink, even one inside the run directory, a FIFO, a socket or a device is refused unread, by
   the validator and by the watcher's skip check alike. `RUN.json` and `RESULT.json` are capped at 16 MiB,
-  a manifest at 64 MiB (about 600,000 listed files; an assumption to confirm). The cap is checked on the
-  metadata and again on a capped read. The file type is checked before the open, so a file swapped for a
-  FIFO in between still blocks the open; phase 0 accepts that race rather than take a `libc` dependency.
+  a manifest at 64 MiB (about 600,000 listed files; confirmed by the contract owner: a manifest of exactly
+  64 MiB is read, one byte more is refused). The cap is checked on the metadata and again on a capped
+  read. The file type is checked before the open, so a file swapped for a FIFO in between still blocks
+  the open; phase 0 accepts that race rather than take a `libc` dependency.
 - A file present but not listed is reported, and rejects the run unless the validator is told to allow it
   (`ValidatorOptions::allow_unlisted`, off by default). The manifest files are exempt; `RUN.json` and
   `RESULT.json` are not, so the manifest must list them.
@@ -122,13 +123,24 @@ so it is written last.
 - A directory with a manifest is a complete run directory. It is validated and journaled.
 - A directory with `RUN.json` and no manifest is still running. It is reported as pending and never
   journaled.
-- The scan does not descend into a run directory, does not follow symlinks, and goes at most eight levels
-  below the root.
-- A directory below the root that cannot be scanned (its name is not UTF-8, or listing it fails) is
-  journaled as a rejection, `unscannable_directory`, keyed by its path alone (no campaign, no cell), and
-  its subtree is skipped. One bad directory neither stops the scan nor disappears from the journal. A
-  non-UTF-8 name is written with `\` doubled and each invalid byte as `\xNN`. Only a root that cannot be
-  listed, or a directory that vanished mid-scan, is reported as an error and not journaled.
+- Run directories sit exactly at `<campaign>/<cell>` below the root (decided by the contract owner). The
+  root holds campaign directories, a campaign directory holds cell directories, and only a cell directory
+  can be a run directory. The scan never descends into a run directory and does not follow symlinks.
+- A manifest or `RUN.json` directly in a campaign directory, or in the root, is a stray contract file. It
+  is a scan error naming its path (for example `campaign-a/RUN.json: stray RUN.json at campaign level;
+  ...`), reported in the scan summary's `errors` on every scan until it is removed and never journaled.
+  The campaign directory is not treated as a run, so every cell below it is still scanned and filed.
+- A run directory nested one level too deep is not filed, but it is not hidden either. In a cell directory
+  with no contract file, each manifest or `RUN.json` in a subdirectory (`<campaign>/<cell>/<dir>/RUN.json`)
+  is a scan error naming its path, reported like a stray file and never journaled. This is also how a
+  filer root set one level too high shows up: every run then sits one level too deep. Nothing two or more
+  levels below a cell directory is looked at.
+- A directory below the root that cannot be scanned (its name is not UTF-8, or listing it fails; a cell
+  directory with no contract file is listed too) is journaled as a rejection, `unscannable_directory`,
+  keyed by its path alone (no campaign, no cell), and its subtree is skipped. One bad directory neither
+  stops the scan nor disappears from the journal. A non-UTF-8 name is written with `\` doubled and each
+  invalid byte as `\xNN`. Only a root that cannot be listed, a directory that vanished mid-scan, a stray
+  contract file and a run directory nested below a cell are reported as errors and not journaled.
 
 A run that never writes a manifest stays pending for ever. That a host was lost is a fact from the
 orchestrator's log, which phase 0 does not read (see "Not in phase 0").
@@ -137,12 +149,10 @@ A complete directory can still be caught half-copied, when a sync delivers the m
 journaled as rejected, re-validated on every scan, and journaled as accepted by the scan that sees the
 finished copy. An accepted run is skipped afterwards without re-hashing its data.
 
-Open question for phase 1: a stray `RUN.json` or manifest at campaign level makes the campaign directory
-itself a run directory, and the scan does not descend into a run directory. Every cell below it is then
-hidden: with a stray `RUN.json` the campaign directory stays pending for ever, with a stray manifest it is
-validated (and almost certainly rejected) as one run. Nothing reports the hidden cells. The contract
-should say where run directories may sit (for example, exactly `<campaign>/<cell>`), or the scan should
-keep descending below a run directory; both are decisions for the owner of the contract.
+Decided by the contract owner (backlog eedbb6a2): the manifest cap is 64 MiB (see "The contract"), and
+run directories sit exactly at `<campaign>/<cell>`, so a stray `RUN.json` or manifest at campaign level
+is a scan error that names the file and no longer turns the campaign into a run that hides its cells.
+Both answers are pinned by tests in `crates/episcience-filer/tests/shadow_scan.rs`.
 
 ## The journal
 
@@ -181,7 +191,7 @@ EPISCIENCE_FILER_JOURNAL=/var/lib/episcience-filer/outbox.jsonl \
 
 | Variable | Meaning |
 |---|---|
-| `EPISCIENCE_FILER_ROOT` | Required. The directory scanned for run directories. Read only. |
+| `EPISCIENCE_FILER_ROOT` | Required. The directory holding the campaign directories (run directories sit at `<campaign>/<cell>` below it). Read only. |
 | `EPISCIENCE_FILER_JOURNAL` | Required. The journal file. Keep it outside the root, on durable storage. |
 | `EPISCIENCE_FILER_POLL_SECS` | Optional. Seconds between scans. Unset: one scan, then exit. |
 
