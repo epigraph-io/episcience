@@ -26,8 +26,9 @@ pub const MAX_CONTRACT_BYTES: u64 = 16 * 1024 * 1024;
 
 /// A manifest larger than this is refused unread (it is read whole). Larger
 /// than [`MAX_CONTRACT_BYTES`] because a manifest grows with the file count:
-/// at about 100 bytes a line this is some 600,000 listed files. An assumption
-/// to confirm against real campaigns, like the rest of the contract.
+/// at about 100 bytes a line this is some 600,000 listed files. Confirmed by
+/// the contract owner (backlog eedbb6a2) and pinned by the filer tests: a
+/// manifest of exactly 64 MiB is read, one byte more is refused.
 pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 
 /// `RUN.json`.

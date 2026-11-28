@@ -1269,3 +1269,63 @@ fn a_journal_line_edited_in_place_refuses_the_open() {
         "key_id",
     );
 }
+
+/// One scan of the fixture's root into its journal.
+fn scan(fx: &Fixture) -> episcience_filer::watcher::ScanSummary {
+    let mut journal = Journal::open(&fx.journal).unwrap();
+    Watcher::new(&fx.root, WatcherOptions::default())
+        .scan_once(&mut journal)
+        .unwrap()
+}
+
+// ── The manifest cap is 64 MiB ───────────────────────────────────────────
+
+/// The ruled manifest cap, written out rather than read from
+/// `MAX_MANIFEST_BYTES`, so that changing the constant fails here.
+const RULED_MANIFEST_CAP: u64 = 64 * 1024 * 1024;
+
+/// A valid run at `campaign-a/cell-01` whose manifest is padded with blank
+/// lines (which the parser skips) to exactly `len` bytes.
+fn valid_run_with_manifest_of(fx: &Fixture, len: u64) -> PathBuf {
+    let dir = fx.root.join("campaign-a/cell-01");
+    write_valid_run(&dir, HashAlgorithm::Blake3);
+    let manifest = dir.join(MANIFEST_B3);
+    let listed = fs::metadata(&manifest).unwrap().len();
+    let mut text = fs::read(&manifest).unwrap();
+    text.resize(usize::try_from(len).unwrap(), b'\n');
+    assert!(listed < len);
+    fs::write(&manifest, text).unwrap();
+    assert_eq!(fs::metadata(&manifest).unwrap().len(), len);
+    dir
+}
+
+#[test]
+fn a_manifest_of_exactly_64_mib_is_accepted() {
+    let fx = fixture();
+    let dir = valid_run_with_manifest_of(&fx, RULED_MANIFEST_CAP);
+    assert!(matches!(
+        validate_run_dir(&dir, &ValidatorOptions::default()).unwrap(),
+        Validation::Accepted(_)
+    ));
+    let summary = scan(&fx);
+    assert_eq!(summary.journaled_accepted, 1, "{summary:?}");
+}
+
+#[test]
+fn a_manifest_one_byte_over_64_mib_is_refused() {
+    let fx = fixture();
+    let dir = valid_run_with_manifest_of(&fx, RULED_MANIFEST_CAP + 1);
+    let found = rejections(&dir);
+    assert!(
+        matches!(
+            found.as_slice(),
+            [Rejection::InvalidContractFile {
+                file: ContractFile::Manifest,
+                detail
+            }] if detail.contains("limit")
+        ),
+        "{found:?}"
+    );
+    let summary = scan(&fx);
+    assert_eq!(summary.journaled_rejected, 1, "{summary:?}");
+}
