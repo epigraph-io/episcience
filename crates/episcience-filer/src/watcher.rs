@@ -4,13 +4,20 @@
 //! campaign directory holds cell directories: run directories sit exactly at
 //! `<campaign>/<cell>` below the root (walked sorted, not following
 //! symlinks). A cell directory that holds a manifest or a `RUN.json` at its
-//! top level is a run directory; the walk never descends into a cell (what is
-//! below is the run's data, or nothing filed).
+//! top level is a run directory; the walk never descends into a run (what is
+//! below is the run's data).
 //!
 //! A manifest or `RUN.json` directly in a campaign directory (or in the root)
 //! is a stray contract file. It is reported as a scan error naming its path,
 //! on every scan until it is removed, and is never journaled; the directory
 //! is not treated as a run, so every cell below it is still scanned.
+//!
+//! A run directory nested one level too deep is not filed but not hidden
+//! either: in a cell directory with no contract file, each manifest or
+//! `RUN.json` in a subdirectory (`<campaign>/<cell>/<dir>/RUN.json`, which is
+//! also where every run lands when the root is set one level too high) is
+//! reported as a scan error naming its path, like a stray file. Nothing two
+//! or more levels below a cell directory is looked at.
 //!
 //! The completeness signal is the manifest. A manifest lists the digest of
 //! every other file, `RESULT.json` included, so it can only be written
@@ -34,8 +41,8 @@
 //! still scanned. A cell directory with no contract file is listed too, so one
 //! that cannot be read is reported the same way. Only a failure to list the
 //! root itself, a directory that vanished between being listed and being
-//! walked, and a stray contract file are reported as `errors` and not
-//! journaled.
+//! walked, a stray contract file and a run directory nested below a cell
+//! are reported as `errors` and not journaled.
 //!
 //! Nothing is ever written under the root. The only output is the journal.
 
@@ -83,8 +90,9 @@ pub struct ScanSummary {
     /// journaled as a rejection).
     pub unscannable: Vec<String>,
     /// The root could not be listed, a directory vanished or could not be
-    /// resolved mid-scan, or a contract file sits at campaign (or root) level
-    /// (not journaled).
+    /// resolved mid-scan, a contract file sits at campaign (or root) level,
+    /// or one sits in a subdirectory of a cell that is not a run (not
+    /// journaled).
     pub errors: Vec<String>,
 }
 
@@ -209,23 +217,53 @@ impl Watcher {
 
     /// A cell directory: complete with a manifest, pending with only a
     /// `RUN.json`, and otherwise not a run directory (yet). The walk does not
-    /// descend into it, but one without contract files is still listed, so
-    /// that a cell that cannot be read is reported rather than skipped.
+    /// descend into a run. A cell without contract files is listed, so that
+    /// one that cannot be read is reported rather than skipped, and each of
+    /// its subdirectories is checked for contract files, so that a run
+    /// directory nested one level too deep is reported rather than hidden.
     fn visit_cell(dir: &Path, rel: &str, found: &mut Discovery) {
         let has_manifest = HashAlgorithm::ALL
             .iter()
             .any(|a| is_present(&dir.join(a.manifest_file())));
         if has_manifest {
             found.complete.push((rel.to_string(), dir.to_path_buf()));
-        } else if is_present(&dir.join(RUN_FILE)) {
+            return;
+        }
+        if is_present(&dir.join(RUN_FILE)) {
             found.pending.push(rel.to_string());
-        } else if let Err(e) = fs::read_dir(dir) {
+            return;
+        }
+        // (rendered name, real path) of each subdirectory, symlinks excluded.
+        let mut subdirs: Vec<(String, PathBuf)> = Vec::new();
+        let listing = fs::read_dir(dir).and_then(|reader| {
+            for entry in reader {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    let name = utf8_name(&entry.file_name()).unwrap_or_else(|rendered| rendered);
+                    subdirs.push((name, entry.path()));
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = listing {
             if e.kind() == io::ErrorKind::NotFound {
                 found.errors.push(format!("{rel}: {e}"));
             } else {
                 found
                     .unscannable
                     .push((rel.to_string(), format!("listing it failed: {e}")));
+            }
+            return;
+        }
+        subdirs.sort();
+        for (name, path) in subdirs {
+            for marker in run_markers().filter(|marker| is_present(&path.join(marker))) {
+                found.errors.push(format!(
+                    "{}: {marker} one level below a cell directory; run directories sit \
+                     exactly at <campaign>/<cell> (is the filer root the directory holding \
+                     the campaigns?), so it is not filed",
+                    join_rel(&join_rel(rel, &name), marker)
+                ));
             }
         }
     }

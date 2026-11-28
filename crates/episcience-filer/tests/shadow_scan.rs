@@ -1413,11 +1413,70 @@ fn only_campaign_cell_directories_are_run_directories() {
     );
 
     let summary = scan(&fx);
-    assert!(summary.errors.is_empty(), "{:?}", summary.errors);
+    // Not filed, but not hidden either: each contract file one level below a
+    // cell directory is a named scan error (`write_valid_run` writes the
+    // SHA-256 manifest and RUN.json).
+    assert_eq!(summary.errors.len(), 2, "{:?}", summary.errors);
+    assert!(
+        summary.errors[0].starts_with(&format!("campaign-a/group/cell-02/{MANIFEST_SHA256}: ")),
+        "{:?}",
+        summary.errors
+    );
+    assert!(
+        summary.errors[1].starts_with("campaign-a/group/cell-02/RUN.json: "),
+        "{:?}",
+        summary.errors
+    );
     assert_eq!(summary.complete, 1);
+    assert!(summary.unscannable.is_empty(), "{:?}", summary.unscannable);
     let runs = run_lines(&fx.journal);
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].run_dir, "campaign-a/cell-01");
+
+    // Reported again on every scan; never journaled.
+    let again = scan(&fx);
+    assert_eq!(again.errors, summary.errors);
+    assert_eq!(run_lines(&fx.journal).len(), 1);
+}
+
+#[test]
+fn a_root_one_level_too_high_reports_its_runs_instead_of_hiding_them() {
+    let fx = fixture();
+    // The root holds a lab directory that holds the campaigns: every run
+    // sits at depth three, one level below what the scan files.
+    write_valid_run(
+        &fx.root.join("lab/campaign-a/cell-01"),
+        HashAlgorithm::Sha256,
+    );
+    write_run_files(&fx.root.join("lab/campaign-a/cell-02"));
+
+    let summary = scan(&fx);
+    let named: Vec<&str> = summary
+        .errors
+        .iter()
+        .map(|e| e.split_once(": ").map_or(e.as_str(), |(path, _)| path))
+        .collect();
+    assert_eq!(
+        named,
+        vec![
+            format!("lab/campaign-a/cell-01/{MANIFEST_SHA256}").as_str(),
+            "lab/campaign-a/cell-01/RUN.json",
+            "lab/campaign-a/cell-02/RUN.json",
+        ],
+        "{:?}",
+        summary.errors
+    );
+    assert!(
+        summary
+            .errors
+            .iter()
+            .all(|e| e.contains("<campaign>/<cell>")),
+        "{:?}",
+        summary.errors
+    );
+    assert_eq!(summary.complete, 0);
+    assert!(summary.pending.is_empty(), "{:?}", summary.pending);
+    assert!(run_lines(&fx.journal).is_empty());
 }
 
 #[cfg(unix)]

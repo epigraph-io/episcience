@@ -125,18 +125,22 @@ so it is written last.
   journaled.
 - Run directories sit exactly at `<campaign>/<cell>` below the root (decided by the contract owner). The
   root holds campaign directories, a campaign directory holds cell directories, and only a cell directory
-  can be a run directory. The scan never descends into a cell directory (so a run directory nested deeper
-  is not seen) and does not follow symlinks.
+  can be a run directory. The scan never descends into a run directory and does not follow symlinks.
 - A manifest or `RUN.json` directly in a campaign directory, or in the root, is a stray contract file. It
   is a scan error naming its path (for example `campaign-a/RUN.json: stray RUN.json at campaign level;
   ...`), reported in the scan summary's `errors` on every scan until it is removed and never journaled.
   The campaign directory is not treated as a run, so every cell below it is still scanned and filed.
+- A run directory nested one level too deep is not filed, but it is not hidden either. In a cell directory
+  with no contract file, each manifest or `RUN.json` in a subdirectory (`<campaign>/<cell>/<dir>/RUN.json`)
+  is a scan error naming its path, reported like a stray file and never journaled. This is also how a
+  filer root set one level too high shows up: every run then sits one level too deep. Nothing two or more
+  levels below a cell directory is looked at.
 - A directory below the root that cannot be scanned (its name is not UTF-8, or listing it fails; a cell
   directory with no contract file is listed too) is journaled as a rejection, `unscannable_directory`,
   keyed by its path alone (no campaign, no cell), and its subtree is skipped. One bad directory neither
   stops the scan nor disappears from the journal. A non-UTF-8 name is written with `\` doubled and each
-  invalid byte as `\xNN`. Only a root that cannot be listed, a directory that vanished mid-scan, and a
-  stray contract file are reported as errors and not journaled.
+  invalid byte as `\xNN`. Only a root that cannot be listed, a directory that vanished mid-scan, a stray
+  contract file and a run directory nested below a cell are reported as errors and not journaled.
 
 A run that never writes a manifest stays pending for ever. That a host was lost is a fact from the
 orchestrator's log, which phase 0 does not read (see "Not in phase 0").
