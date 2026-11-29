@@ -120,6 +120,14 @@ fn shared_token_secret_is_the_hs256_accept_window_beside_the_kernel_jwk_set() {
         effect.contains("accept window") && effect.contains("backlog 1a8bde83"),
         "the shared secret is the HS256 accept window, citing 1a8bde83: {effect}"
     );
+    // The window has no minting-time cutoff (`JwtConfig::with_hs256_accept`
+    // only adds the decoding key), so the row must say what the secret
+    // still lets its holder do.
+    assert!(
+        effect.contains("nothing checks when a token was minted")
+            && effect.contains("a holder of the secret can mint tokens"),
+        "the row states the open window's exposure: {effect}"
+    );
     assert!(
         closed_by.contains("accept window"),
         "retiring the accept window closes it: {closed_by}"
