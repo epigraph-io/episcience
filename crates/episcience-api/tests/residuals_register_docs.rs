@@ -1,5 +1,5 @@
 //! The tenancy contract's residuals register states what the code does
-//! (backlog b7a15c4f).
+//! (backlog b7a15c4f, 3f5f5b16).
 //!
 //! Each row of the register in `docs/tenancy-contract.md` names an accepted
 //! residual, its effect and what closes it. The rows checked here quote the
@@ -7,6 +7,10 @@
 //! updating the register fails this test.
 
 use std::path::Path;
+
+use episcience_api::config::{JWT_JWKS_VAR, JWT_SECRET_VAR, KERNEL_AUDIENCE_ON_CALL_VAR};
+use episcience_api::mcp::http::EXTENSION_AUDIENCE;
+use episcience_api::middleware::EXPECTED_AUDIENCE;
 
 fn tenancy_contract() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/tenancy-contract.md");
@@ -52,5 +56,62 @@ fn self_attested_external_verification_is_accepted_and_names_what_a_consumer_che
     assert!(
         !closed_by.contains("verifier role"),
         "a verifier role is not planned: {closed_by}"
+    );
+}
+
+#[test]
+fn revocation_lag_names_both_listeners_audiences_and_accepts_the_rest_window() {
+    let doc = tenancy_contract();
+    let (effect, closed_by) = register_row(&doc, "Revocation lag (B-S1)");
+    assert!(
+        effect.contains("denylist"),
+        "the denylist narrowing stays: {effect}"
+    );
+    assert!(
+        effect.contains(&format!("`aud = {EXTENSION_AUDIENCE}`"))
+            && effect.contains("EXTENSION_AUDIENCE"),
+        "the MCP listener's tools/call audience is named: {effect}"
+    );
+    assert!(
+        effect.contains("5 minutes"),
+        "the exchanged token's lifetime is named: {effect}"
+    );
+    assert!(
+        effect.contains(KERNEL_AUDIENCE_ON_CALL_VAR),
+        "the transition switch that re-admits kernel tokens on tools/call is named: {effect}"
+    );
+    assert!(
+        effect.contains(&format!("`EXPECTED_AUDIENCE` = `{EXPECTED_AUDIENCE}`")),
+        "the REST listener's audience is named: {effect}"
+    );
+    assert!(
+        effect.contains("ACCEPTED") && effect.contains("backlog 3f5f5b16"),
+        "the REST window is accepted, citing 3f5f5b16: {effect}"
+    );
+    assert_eq!(
+        closed_by,
+        "REST requiring an audience-scoped EpiScience token (not planned)"
+    );
+}
+
+#[test]
+fn shared_token_secret_is_the_hs256_accept_window_beside_the_kernel_jwk_set() {
+    let doc = tenancy_contract();
+    assert!(
+        !doc.contains("verifies kernel tokens with the shared HMAC secret"),
+        "the shared secret is no longer the verifier"
+    );
+    let (effect, closed_by) = register_row(&doc, "Shared token secret");
+    assert!(
+        effect.contains(JWT_JWKS_VAR) && effect.contains(JWT_SECRET_VAR),
+        "the row names both verifier variables: {effect}"
+    );
+    assert!(
+        effect.contains("accept window") && effect.contains("backlog 1a8bde83"),
+        "the shared secret is the HS256 accept window, citing 1a8bde83: {effect}"
+    );
+    assert!(
+        closed_by.contains("accept window"),
+        "retiring the accept window closes it: {closed_by}"
     );
 }
