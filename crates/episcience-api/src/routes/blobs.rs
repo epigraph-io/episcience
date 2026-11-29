@@ -395,11 +395,11 @@ async fn download_blob(
 /// `GET .../verify`: for a local blob, the server re-hashes its bytes and
 /// answers `integrity_ok`; for an external blob, the recorded attestation.
 ///
-/// The attestation is self-attested by design (accepted residual
-/// "Self-attested external verification" in `docs/tenancy-contract.md`,
-/// backlog b7a15c4f): `integrity_ok` is never set for external blobs; a
-/// consumer that needs an independent attestation checks `self_attested`
-/// and `last_verified_by`.
+/// The attestation comes from any writer of the owner group, not an
+/// independent verifier, by design (accepted residual "Self-attested external
+/// verification" in `docs/tenancy-contract.md`, backlog b7a15c4f):
+/// `integrity_ok` is never set for external blobs; a consumer that needs an
+/// independent attestation checks `self_attested` and `last_verified_by`.
 async fn verify_blob(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
