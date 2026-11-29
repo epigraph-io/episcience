@@ -56,8 +56,25 @@ fn the_runbook_signs_the_version_2_message_for_the_published_issuer() {
         !doc.contains("signature over those 24 bytes"),
         "the runbook must not sign the bare version-1 `timestamp || nonce`"
     );
+    // The signed message and the assertion both start with the same
+    // `timestamp || nonce` bytes, in that order: exactly two such lines, and
+    // none with the order swapped.
+    let ts_nonce = "printf '%s%s' \"$TS\" \"$NONCE\" | xxd -r -p";
+    assert_eq!(
+        doc.matches(ts_nonce).count(),
+        2,
+        "the message and the assertion both decode {ts_nonce:?}"
+    );
+    assert!(
+        !doc.contains("\"$NONCE\" \"$TS\""),
+        "the nonce never precedes the timestamp"
+    );
     for needle in [
+        "TS=$(printf '%016x' \"$(date +%s)\")",
+        "NONCE=$(openssl rand -hex 16)",
         "printf 'epigraph-sig-v1:oauth-assertion:%s:' \"$ISSUER\"",
+        "-in assertion-msg.bin -out assertion-sig.bin",
+        "cat assertion-sig.bin; } | openssl base64 -A",
         "/.well-known/oauth-authorization-server",
         "jq -er .issuer",
         "openssl pkeyutl -sign -rawin -inkey curator.pem",
