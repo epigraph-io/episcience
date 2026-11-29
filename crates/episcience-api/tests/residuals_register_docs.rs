@@ -77,6 +77,16 @@ fn revocation_lag_names_both_listeners_audiences_and_accepts_the_rest_window() {
         "the exchanged token's lifetime is named: {effect}"
     );
     assert!(
+        effect.contains(
+            "Revoking only the refresh token leaves the subject access token exchangeable"
+        ),
+        "a refresh-only revocation keeps the one-hour lag on tools/call too: {effect}"
+    );
+    assert!(
+        !effect.contains("so a revocation reaches `tools/call` within 5 minutes"),
+        "the 5-minute bound covers only an access-token revocation or an inactive client: {effect}"
+    );
+    assert!(
         effect.contains(KERNEL_AUDIENCE_ON_CALL_VAR),
         "the transition switch that re-admits kernel tokens on tools/call is named: {effect}"
     );
