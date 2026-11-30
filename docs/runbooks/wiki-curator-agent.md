@@ -226,19 +226,79 @@ Store it, with `<curator-agent-id>` and the `client_id` (the public-key hex), in
 the EpiClaw secret store under the curator's own entry. Phase D's schedule
 reads it from there. Record where the entry lives in ops-private.
 
-The schedule mints its access tokens itself:
+The schedule mints its access tokens itself, and must sign a **version-2**
+agent assertion (the kernel's `docs/deploy.md`, "Agent `client_assertion`"):
 
 - `POST $EPIGRAPH_URL/oauth/token` with `grant_type=client_credentials`;
 - `client_id=<public-key hex>`;
 - `client_assertion_type=urn:epigraph:ed25519`;
-- `client_assertion = base64(timestamp(8 bytes, big-endian) || nonce(16 bytes) || Ed25519 signature over those 24 bytes)`.
+- `client_assertion` = standard base64 of exactly 88 bytes:
+  `timestamp(8 bytes, u64 big-endian, Unix seconds) || nonce(16 random bytes) || signature(64 bytes)`;
+- the signature is Ed25519 over the version-2 message
+  `"epigraph-sig-v1:oauth-assertion:" || issuer || ":" || timestamp || nonce`,
+  with the same timestamp and nonce bytes as the assertion;
+- `issuer` is the `issuer` member of the kernel's
+  `GET $EPIGRAPH_URL/.well-known/oauth-authorization-server`, byte for byte.
+  It is not necessarily `$EPIGRAPH_URL`, and never the `/mcp` resource or the
+  token endpoint: a signature for any other string is refused.
+
+The timestamp must be at most 300 seconds old, and a nonce is single use.
+Version 1 (a signature over the bare 24 bytes `timestamp || nonce`, bound to
+no server) is deprecated: the kernel refuses it once it sets
+`EPIGRAPH_ASSERTION_V1=refuse`.
 
 Nothing long-lived besides the key needs storing.
 
+Before deleting the scratch directory, check that the key mints a token. This
+is the request the schedule must send. It needs OpenSSL 3.0 or later
+(`pkeyutl -rawin` for Ed25519):
+
+```sh
+ISSUER=$(curl -sS "$EPIGRAPH_URL/.well-known/oauth-authorization-server" | jq -er .issuer)
+TS=$(printf '%016x' "$(date +%s)")    # 8 bytes, big-endian
+NONCE=$(openssl rand -hex 16)         # 16 bytes, fresh for every assertion
+{ printf 'epigraph-sig-v1:oauth-assertion:%s:' "$ISSUER"
+  printf '%s%s' "$TS" "$NONCE" | xxd -r -p; } > assertion-msg.bin
+openssl pkeyutl -sign -rawin -inkey curator.pem -in assertion-msg.bin -out assertion-sig.bin
+ASSERTION=$({ printf '%s%s' "$TS" "$NONCE" | xxd -r -p; cat assertion-sig.bin; } | openssl base64 -A)
+curl -sS -X POST "$EPIGRAPH_URL/oauth/token" \
+  --data-urlencode grant_type=client_credentials \
+  --data-urlencode "client_id=$(cat curator.pub.hex)" \
+  --data-urlencode client_assertion_type=urn:epigraph:ed25519 \
+  --data-urlencode "client_assertion=$ASSERTION" \
+  | jq 'del(.access_token, .refresh_token)'
+```
+
+A token answer shows `token_type`, `expires_in` and `scope` (the access and
+refresh tokens are not printed); an `invalid_client` error means the
+signature, the issuer or the timestamp is wrong. While the kernel still
+accepts version 1, a version-1 assertion also gets a token, but the kernel
+logs it (`Agent assertion accepted as VERSION 1`, and an
+`oauth_agent_assertion_v1_accepted` security event): none may name the
+curator's `client_id`.
+
+Use `--data-urlencode`: the base64 assertion holds `+`, `/` and `=`, and a
+plain `-d` sends a `+` as a space.
+
+To check a client written in another language: issuer
+`https://epigraph.example`, timestamp `1700000000` (`0x6553F100`) and nonce
+`00 01 … 0f` gives these 81 bytes of message (the kernel's golden-bytes test,
+`crates/epigraph-crypto/src/domain.rs`), in hex:
+
+```text
+65706967726170682d7369672d76313a   "epigraph-sig-v1:"
+6f617574682d617373657274696f6e3a   "oauth-assertion:"
+68747470733a2f2f6570696772617068   "https://epigraph"
+2e6578616d706c653a                 ".example:"
+000000006553f100                   timestamp, big-endian
+000102030405060708090a0b0c0d0e0f   nonce
+```
+
 Then delete the scratch directory and everything in it: `curator.pem`,
 `curator.pub.hex`, `curator.secret.hex`, `group-main.base.hex`,
-`admin.secret.hex` and `member-body.json`. The base key and the admin's
-secret must not outlive the ceremony on the workstation either.
+`admin.secret.hex`, `member-body.json`, `assertion-msg.bin` and
+`assertion-sig.bin`. The base key and the admin's secret must not outlive the
+ceremony on the workstation either.
 
 ## 5. Verify, read-only: one group, plus at most its own empty personal group
 

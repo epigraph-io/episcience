@@ -392,6 +392,14 @@ async fn download_blob(
 
 // ── Verify integrity ──────────────────────────────────────────────────
 
+/// `GET .../verify`: for a local blob, the server re-hashes its bytes and
+/// answers `integrity_ok`; for an external blob, the recorded attestation.
+///
+/// The attestation comes from any writer of the owner group, not an
+/// independent verifier, by design (accepted residual "Self-attested external
+/// verification" in `docs/tenancy-contract.md`, backlog b7a15c4f):
+/// `integrity_ok` is never set for external blobs; a consumer that needs an
+/// independent attestation checks `self_attested` and `last_verified_by`.
 async fn verify_blob(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -598,6 +606,12 @@ struct VerificationBody {
 /// store. The worker reports what it observed; the server decides `ok` or
 /// `mismatch` against the row's own hash. Needs write access to the blob's
 /// owner group (404 otherwise, as for a missing blob).
+///
+/// Any such writer may post, including the agent that registered the blob;
+/// there is no verifier role (accepted residual "Self-attested external
+/// verification" in `docs/tenancy-contract.md`, backlog b7a15c4f):
+/// `integrity_ok` is never set for external blobs; a consumer that needs an
+/// independent attestation checks `self_attested` and `last_verified_by`.
 async fn record_blob_verification(
     State(state): State<ElnState>,
     Extension(auth): Extension<AuthContext>,
