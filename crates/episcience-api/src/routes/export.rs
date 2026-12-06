@@ -31,7 +31,7 @@ struct ClaimEntry {
 }
 
 /// Wrap text at `max_chars` per line, breaking on word boundaries.
-fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
+pub(crate) fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
     for paragraph in text.lines() {
         if paragraph.is_empty() {
