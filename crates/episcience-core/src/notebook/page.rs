@@ -666,6 +666,48 @@ mod tests {
     }
 
     #[test]
+    fn one_deviated_current_actual_among_several_makes_the_step_a_deviation() {
+        // Two current actuals on step 1, only the later one deviated.
+        let a = actual(1, Some(1), 1);
+        let mut b = actual(2, Some(1), 2);
+        b.deviated = true;
+        b.deviation_reason = Some("second aliquot spilled".into());
+        let page = assemble(&lineage(vec![step(1)], vec![a, b]));
+        assert!(struck(&page).is_empty());
+        assert_eq!(page.steps[0].status, StepStatus::Deviation);
+        assert_eq!(
+            page.deviations,
+            vec![DeviationNote {
+                step_index: Some(1),
+                claim_id: id(2),
+                reason: Some("second aliquot spilled".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_fork_is_dated_by_its_earliest_corrector() {
+        // Two later actuals both supersede actual 1; the one recorded first
+        // corrected it. Ids run against time so an id-order pick also fails.
+        let a = actual(1, Some(1), 1);
+        let mut early = actual(9, Some(1), 5);
+        early.supersedes = Some(id(1));
+        let mut late = actual(3, Some(1), 7);
+        late.supersedes = Some(id(1));
+        let page = assemble(&lineage(vec![step(1)], vec![late, a, early]));
+        assert_eq!(struck(&page), vec![(id(1), id(9))]);
+        assert_eq!(
+            page.steps[0].entries[0].corrected,
+            Some(Correction {
+                by: id(9),
+                at: t(5)
+            })
+        );
+        // Both correctors stay current.
+        assert_eq!(page.steps[0].status, StepStatus::Done);
+    }
+
+    #[test]
     fn a_step_with_no_actual_is_pending_and_several_current_actuals_all_show() {
         let page = assemble(&lineage(
             vec![step(1), step(2)],
