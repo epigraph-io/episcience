@@ -40,8 +40,16 @@
 //! claims are cited by their first eight characters in brackets. An actual
 //! is `<time> <author>: <content> [<id8>]`; a struck one is wrapped in `~~`
 //! and followed by `(corrected <time> by [<id8>])`. Several actuals in one
-//! cell are joined by `<br>`; an empty cell is `-`. Free text is escaped so
-//! it cannot break the table or open a strike-through.
+//! cell are joined by `<br>`; an empty cell is `-`.
+//!
+//! Every free-text field (names, goal, plan text, content, reasons, signers,
+//! signature meanings) is escaped on its own before it is placed, so it
+//! cannot break the table, open a strike-through, or become markup or a
+//! link in a viewer that renders HTML inside Markdown: a backslash, `|`,
+//! `~`, `[`, `]`, `*`, `_` and a backtick are backslash-escaped, `&`, `<`
+//! and `>` become HTML entities and a line break becomes `<br>`. Only the page's own structure (cites, `~~`, `<br>`) is
+//! written raw. The plain-text helpers ([`entry_text`], [`deviation_line`],
+//! [`sign_off_line`], [`NotebookPage::title`]) are unescaped, for the PDF.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -348,9 +356,14 @@ impl NotebookPage {
 
     /// The page title.
     pub fn title(&self) -> String {
+        self.title_with(str::to_string)
+    }
+
+    fn title_with(&self, text: impl Fn(&str) -> String) -> String {
         format!(
             "Lab notebook: {} (generation {})",
-            self.header.canonical_name, self.header.generation
+            text(&self.header.canonical_name),
+            self.header.generation
         )
     }
 
@@ -397,7 +410,7 @@ impl NotebookPage {
     /// The page as Markdown (format in the module docs).
     pub fn to_markdown(&self) -> String {
         let mut out = String::new();
-        out.push_str(&format!("# {}\n\n", escape(&self.title())));
+        out.push_str(&format!("# {}\n\n", self.title_with(escape)));
         out.push_str("| Field | Value |\n|---|---|\n");
         for (field, value) in self.header_fields() {
             out.push_str(&format!("| {field} | {} |\n", escape(&value)));
@@ -430,7 +443,7 @@ impl NotebookPage {
             out.push_str("None recorded.\n");
         }
         for d in &self.deviations {
-            out.push_str(&format!("- {}\n", escape(&deviation_line(d))));
+            out.push_str(&format!("- {}\n", deviation_line_with(d, escape)));
         }
 
         out.push_str("\n## Unplanned actuals\n\n");
@@ -446,7 +459,7 @@ impl NotebookPage {
             out.push_str("Not countersigned.\n");
         }
         for s in &self.sign_offs {
-            out.push_str(&format!("- {}\n", escape(&sign_off_line(s))));
+            out.push_str(&format!("- {}\n", sign_off_line_with(s, escape)));
         }
         out
     }
@@ -465,11 +478,15 @@ pub fn short_id(id: Uuid) -> String {
 /// An actual's text without its strike-through: `<time> <author>: <content>
 /// [<id8>]`.
 pub fn entry_text(e: &PageEntry) -> String {
+    entry_text_with(e, str::to_string)
+}
+
+fn entry_text_with(e: &PageEntry, text: impl Fn(&str) -> String) -> String {
     format!(
         "{} {}: {} [{}]",
         fmt_time(e.recorded_at),
-        e.author,
-        e.content,
+        text(&e.author),
+        text(&e.content),
         short_id(e.claim_id)
     )
 }
@@ -481,16 +498,27 @@ pub fn correction_note(c: &Correction) -> String {
 
 /// A deviation line: `Step <n> [<id8>]: <reason>` (`Unplanned` for no step).
 pub fn deviation_line(d: &DeviationNote) -> String {
+    deviation_line_with(d, str::to_string)
+}
+
+fn deviation_line_with(d: &DeviationNote, text: impl Fn(&str) -> String) -> String {
     let at = match d.step_index {
         Some(i) => format!("Step {i}"),
         None => "Unplanned".to_string(),
     };
-    let reason = d.reason.as_deref().unwrap_or("(no reason recorded)");
+    let reason = match &d.reason {
+        Some(r) => text(r),
+        None => "(no reason recorded)".to_string(),
+    };
     format!("{at} [{}]: {reason}", short_id(d.claim_id))
 }
 
 /// A sign-off line.
 pub fn sign_off_line(s: &SignOff) -> String {
+    sign_off_line_with(s, str::to_string)
+}
+
+fn sign_off_line_with(s: &SignOff, text: impl Fn(&str) -> String) -> String {
     let verified = match s.verified {
         Some(true) => "; signature verified",
         Some(false) => "; signature FAILED verification",
@@ -498,31 +526,36 @@ pub fn sign_off_line(s: &SignOff) -> String {
     };
     format!(
         "Countersigned ({}) by {} at {} on [{}]{verified}.",
-        s.signature_meaning,
-        s.signer,
+        text(&s.signature_meaning),
+        text(&s.signer),
         fmt_time(s.signed_at),
         short_id(s.claim_id)
     )
 }
 
 fn entry_markdown(e: &PageEntry) -> String {
-    let text = escape(&entry_text(e));
+    let text = entry_text_with(e, escape);
     match &e.corrected {
         Some(c) => format!("~~{text}~~ {}", correction_note(c)),
         None => text,
     }
 }
 
-/// Escape free text for a Markdown table cell or list item: a backslash, a
-/// `|` (column break), a `~` (strike-through) or a line break in the text
-/// must not change the page's structure.
+/// Escape one free-text field for a Markdown table cell or list item: a
+/// backslash, a `|` (column break), a `~` (strike-through), Markdown inline
+/// syntax (link brackets, emphasis, code), HTML (`& < >`) or a line break in
+/// the text must not change the page's structure or become markup.
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            '\\' => out.push_str("\\\\"),
-            '|' => out.push_str("\\|"),
-            '~' => out.push_str("\\~"),
+            '\\' | '|' | '~' | '[' | ']' | '*' | '_' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
             '\r' => {}
             '\n' => out.push_str("<br>"),
             _ => out.push(ch),
@@ -783,6 +816,53 @@ mod tests {
         assert!(md.contains("signature FAILED verification"));
         l.countersignatures.clear();
         assert!(assemble(&l).to_markdown().contains("Not countersigned."));
+    }
+
+    #[test]
+    fn free_text_cannot_become_html_or_a_link_and_cites_stay_plain() {
+        let mut a = actual(1, Some(1), 1);
+        a.content = "<img src=x onerror=alert(1)> [open](javascript:alert(1)) &lt;".into();
+        a.author = "<b>A</b>".into();
+        let mut b = actual(2, Some(1), 2);
+        b.supersedes = Some(id(1));
+        b.deviated = true;
+        b.deviation_reason = Some("<script>x</script>".into());
+        let mut l = lineage(vec![step(1)], vec![a, b]);
+        l.canonical_name = "<i>name</i>".into();
+        l.goal = "`code` *em* _em_".into();
+        l.countersignatures = vec![SignOff {
+            claim_id: id(2),
+            signer: "[R](javascript:x)".into(),
+            signature_meaning: "<u>ok</u>".into(),
+            signed_at: t(30),
+            verified: None,
+        }];
+        let page = assemble(&l);
+        let md = page.to_markdown();
+        // No raw tag and no link opener from free text anywhere on the page;
+        // the only raw `<` is the page's own `<br>`.
+        assert_eq!(md.replace("<br>", "").matches('<').count(), 0, "{md}");
+        assert!(!md.replace("\\]", "").contains("]("), "{md}");
+        assert!(md.contains(
+            "~~2026-01-02 09:01 UTC &lt;b&gt;A&lt;/b&gt;: &lt;img src=x onerror=alert(1)&gt; \\[open\\](javascript:alert(1)) &amp;lt; [00000000]~~"
+        ), "{md}");
+        assert!(md.contains("# Lab notebook: &lt;i&gt;name&lt;/i&gt; (generation 0)"));
+        assert!(
+            md.contains("| Goal | \\`code\\` \\*em\\* \\_em\\_ |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("- Step 1 [00000000]: &lt;script&gt;x&lt;/script&gt;"),
+            "{md}"
+        );
+        assert!(md.contains(
+            "- Countersigned (&lt;u&gt;ok&lt;/u&gt;) by \\[R\\](javascript:x) at 2026-01-02 09:30 UTC on [00000000]."
+        ), "{md}");
+        // The structure's own cites and strike stay raw.
+        assert!(md.contains("(corrected 2026-01-02 09:02 UTC by [00000000])"));
+        // The plain-text helpers (the PDF's input) are not escaped.
+        assert!(entry_text(&page.steps[0].entries[0]).contains("<img src=x"));
+        assert_eq!(page.title(), "Lab notebook: <i>name</i> (generation 0)");
     }
 
     #[test]
