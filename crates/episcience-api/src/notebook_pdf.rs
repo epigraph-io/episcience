@@ -27,9 +27,10 @@ const TOP: f32 = 277.0;
 const BOTTOM: f32 = 25.0;
 /// The indent of a step's plan and actual lines.
 const INDENT: f32 = 5.0;
-/// Characters per wrapped line at the body size.
-const WRAP: usize = 85;
 const PT_TO_MM: f32 = 0.352_778;
+/// The average glyph width the line wrapper assumes, in ems: a little more
+/// than [`estimated_width`]'s half em, so capitals and bold text still fit.
+const WRAP_EM: f32 = 0.55;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Font {
@@ -75,6 +76,32 @@ pub fn estimated_width(text: &str, size: f32, x: f32) -> f32 {
     w.min(PAGE_WIDTH - MARGIN_RIGHT - x)
 }
 
+/// How many characters fit on one line from `x` to the right margin at
+/// `size` points (at least one).
+pub fn line_capacity(size: f32, x: f32) -> usize {
+    let per_char = size * WRAP_EM * PT_TO_MM;
+    (((PAGE_WIDTH - MARGIN_RIGHT - x) / per_char).floor() as usize).max(1)
+}
+
+/// Wrap `text` to at most `max` characters a line: at spaces where it can,
+/// and a word longer than a line (a SMILES string, a sequence, a URL) is
+/// split on character boundaries, so no text runs off the page.
+pub fn wrap_to(text: &str, max: usize) -> Vec<String> {
+    // `wrap_text` measures bytes, so a line longer than `max` characters is
+    // a single word.
+    wrap_text(text, max)
+        .into_iter()
+        .flat_map(|line| {
+            let chars: Vec<char> = line.chars().collect();
+            if chars.len() <= max {
+                vec![line]
+            } else {
+                chars.chunks(max).map(|c| c.iter().collect()).collect()
+            }
+        })
+        .collect()
+}
+
 /// How far above the baseline a strike-through line runs: about half the
 /// x-height of the font at `size` points.
 pub fn strike_rise(size: f32) -> f32 {
@@ -108,7 +135,7 @@ impl Cursor {
     }
 
     fn wrapped(&mut self, x: f32, size: f32, font: Font, text: &str, advance: f32) -> Vec<usize> {
-        wrap_text(text, WRAP)
+        wrap_to(text, line_capacity(size, x))
             .into_iter()
             .map(|line| self.text(x, size, font, line, advance))
             .collect()
@@ -409,7 +436,7 @@ mod tests {
         );
         // The dated note follows the struck line and is not itself struck.
         assert!(all.contains(&"(corrected 2026-10-09 10:15 UTC by [ac000004])"));
-        // The sign-off line is longer than one wrapped line.
+        // The sign-off line reads whole (joined, in case it wraps).
         assert!(all.join(" ").contains(
             "Countersigned (witnessed) by Reviewer at 2026-10-09 11:00 UTC on [ac000004]; \
              signature verified."
@@ -486,6 +513,53 @@ mod tests {
             struck_text(&ops, s[0]),
             Some("2026-01-02 01:00 UTC Experimenter A: did step 60 [00000000]")
         );
+    }
+
+    #[test]
+    fn long_titles_and_unbroken_words_wrap_inside_the_margin_and_lose_nothing() {
+        // A 70-character name (16pt bold title) and a 200-character word
+        // with no space (a SMILES-like string) in a struck actual.
+        let name = "a-long-canonical-workflow-name-for-the-pegylation-of-a-model-protein-v2";
+        let word: String = "C(=O)OCCN".repeat(22).chars().take(200).collect();
+        let mut l = fixture();
+        l.canonical_name = name.into();
+        l.actuals[2].content = format!("Used {word} as the linker.");
+        let ops = layout(&assemble(&l));
+
+        let right = PAGE_WIDTH - MARGIN_RIGHT;
+        for op in &ops {
+            if let DrawOp::Text { x, size, text, .. } = op {
+                // Uncapped estimate: the cap in estimated_width would hide an
+                // overflow.
+                let w = text.chars().count() as f32 * size * 0.5 * PT_TO_MM;
+                assert!(x + w <= right + 1e-3, "{text:?} runs past the margin");
+            }
+            if let DrawOp::Strike { x2, .. } = op {
+                assert!(*x2 <= right + 1e-3);
+            }
+        }
+        // Nothing is dropped: the name and the word survive across lines.
+        let joined: String = texts(&ops).concat();
+        assert!(joined.contains(name), "title text lost");
+        assert!(joined.contains(&word), "long word lost");
+        // Every line of the struck entry carries its own strike.
+        let s = strikes(&ops);
+        assert!(s.len() >= 3, "a 200-character word spans several lines");
+        let struck: String = s.iter().filter_map(|op| struck_text(&ops, op)).collect();
+        assert!(struck.contains(&word), "{struck}");
+    }
+
+    #[test]
+    fn wrap_to_splits_only_words_longer_than_a_line() {
+        assert_eq!(wrap_to("ab cd", 5), vec!["ab cd"]);
+        assert_eq!(wrap_to("abcdefgh ij", 3), vec!["abc", "def", "gh", "ij"]);
+        // Character boundaries, not bytes.
+        assert_eq!(
+            wrap_to("\u{b5}\u{b5}\u{b5}", 2),
+            vec!["\u{b5}\u{b5}", "\u{b5}"]
+        );
+        assert_eq!(line_capacity(9.0, MARGIN_LEFT), 97);
+        assert!(line_capacity(16.0, MARGIN_LEFT) < 60);
     }
 
     #[test]
