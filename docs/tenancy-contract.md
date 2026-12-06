@@ -427,3 +427,18 @@ it.
 | Unstamped novelty reads (CLOSED) | the worker used to score novelty on its unstamped application pool, where the candidate's job row is owner-private, so it found no prior and scored every synthesis as fully novel (fail safe, no leak) | closed in the request-stamping batch: stage 7 reads on the stamped stage transaction as the job principal (a reader other than the job principal is refused). Syntheses scored by the worker before the fix keep their stored score until rescored |
 | Shared-evidence factors after the detach | 5040 removed the legacy EpiScience trigger that derived kernel `shared_evidence` factors from `analysis --provides_evidence--> claim` edges; nothing maintains those factors now (existing rows stay) | a kernel-owned derivation, if the factors are wanted (`docs/runbooks/5040-undo.sql` restores the legacy trigger on request) |
 | Contract test gap | C1 (a missing kernel role) is not exercised by a test: the kernel roles are cluster-scoped and shared with other workloads, and dropping or renaming one would break them. It is asserted by 5033 and the boot probe | review |
+
+Dropped blob upload follow-ups: dropped (operator 2026-11-30, backlog 77f9bea2).
+Two follow-ups of the streamed upload are not built. (1) Skipping an upload
+whose declared hash is already stored: answering "already stored" would widen
+the Blob hash oracle above, which this decision leaves open. (2) A resumable
+upload session (it would need its own table). A large file takes the
+out-of-band path instead: MCP `attach_blob` in upload mode issues a short-lived
+upload token, and the bytes are streamed to `PUT /api/v1/eln/blobs/upload`
+(off until `EPISCIENCE_UPLOAD_TOKEN_KEY` is set, and capped by
+`EPISCIENCE_MAX_UPLOAD_BYTES` like every upload; `docs/deploy.md`). An
+interrupted upload is sent again in full, with the same token while it lives
+(a replay of the same token and bytes returns the same blob, so this is safe
+even if the first attempt had in fact been stored), or with a fresh token once
+it expires (a fresh token carries a new blob id, so if the first attempt had in
+fact been stored, the resend records a second blob with the same content).

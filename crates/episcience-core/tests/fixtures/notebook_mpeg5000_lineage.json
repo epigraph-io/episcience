@@ -1,0 +1,49 @@
+{
+  "workflow_id": "7f000000-0000-4000-8000-000000000000",
+  "canonical_name": "mpeg5000-pegylation",
+  "generation": 2,
+  "goal": "Conjugate mPEG5000-NHS to the model protein and purify the conjugate.",
+  "run_label": "2026-10-09 bench run",
+  "started_at": "2026-10-09T09:00:00Z",
+  "experimenter": "Experimenter A",
+  "plan": [
+    { "step_index": 1, "claim_id": "50000001-0000-4000-8000-000000000000",
+      "text": "Weigh 50 mg mPEG5000-NHS into a 2 mL tube." },
+    { "step_index": 2, "claim_id": "50000002-0000-4000-8000-000000000000",
+      "text": "Dissolve in 1.0 mL 0.1 M sodium phosphate buffer, pH 7.4." },
+    { "step_index": 3, "claim_id": "50000003-0000-4000-8000-000000000000",
+      "text": "Add to the protein at a 10:1 molar ratio and stir 30 min at room temperature." },
+    { "step_index": 4, "claim_id": "50000004-0000-4000-8000-000000000000",
+      "text": "Quench with 50 uL 1 M glycine." },
+    { "step_index": 5, "claim_id": "50000005-0000-4000-8000-000000000000",
+      "text": "Purify the conjugate by size-exclusion chromatography." }
+  ],
+  "actuals": [
+    { "claim_id": "ac000001-0000-4000-8000-000000000000", "step_index": 1,
+      "content": "Weighed 50.2 mg mPEG5000-NHS into a 2 mL tube.",
+      "recorded_at": "2026-10-09T09:12:00Z", "author": "Experimenter A" },
+    { "claim_id": "ac000002-0000-4000-8000-000000000000", "step_index": 2,
+      "content": "Dissolved in 1.0 mL 0.1 M sodium phosphate buffer, pH 7.4.",
+      "recorded_at": "2026-10-09T09:20:00Z", "author": "Experimenter A" },
+    { "claim_id": "ac000003-0000-4000-8000-000000000000", "step_index": 3,
+      "content": "Stirred 30 min at room temperature.",
+      "recorded_at": "2026-10-09T09:40:00Z", "author": "Experimenter A" },
+    { "claim_id": "ac000004-0000-4000-8000-000000000000", "step_index": 3,
+      "content": "Stirred 45 min at room temperature; the timer was restarted at 30 min.",
+      "recorded_at": "2026-10-09T10:15:00Z", "author": "Experimenter A",
+      "deviated": true,
+      "deviation_reason": "Reaction time extended from 30 to 45 min after the timer restart.",
+      "supersedes": "ac000003-0000-4000-8000-000000000000" },
+    { "claim_id": "ac000005-0000-4000-8000-000000000000", "step_index": 4,
+      "content": "Quenched with 50 uL 1 M glycine.",
+      "recorded_at": "2026-10-09T10:30:00Z", "author": "Experimenter A" },
+    { "claim_id": "ac000006-0000-4000-8000-000000000000", "step_index": null,
+      "content": "Slight turbidity observed after the quench.",
+      "recorded_at": "2026-10-09T10:35:00Z", "author": "Experimenter A" }
+  ],
+  "countersignatures": [
+    { "claim_id": "ac000004-0000-4000-8000-000000000000", "signer": "Reviewer",
+      "signature_meaning": "witnessed", "signed_at": "2026-10-09T11:00:00Z",
+      "verified": true }
+  ]
+}

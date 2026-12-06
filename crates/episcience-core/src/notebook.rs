@@ -1,3 +1,7 @@
+//! Notebook entries, and plan-vs-actual notebook pages ([`page`]).
+
+pub mod page;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
