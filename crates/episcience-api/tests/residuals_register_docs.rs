@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use episcience_api::auth::upload_token::UPLOAD_PATH;
+use episcience_api::auth::upload_token::{UPLOAD_PATH, UPLOAD_TOKEN_KEY_VAR};
 use episcience_api::config::{JWT_JWKS_VAR, JWT_SECRET_VAR, KERNEL_AUDIENCE_ON_CALL_VAR};
 use episcience_api::mcp::http::EXTENSION_AUDIENCE;
 use episcience_api::middleware::EXPECTED_AUDIENCE;
@@ -162,6 +162,15 @@ fn blob_dedup_skip_and_resumable_upload_are_dropped_and_the_hash_oracle_stays_op
     assert!(
         note.contains("`attach_blob`") && note.contains(&format!("`PUT {UPLOAD_PATH}`")),
         "the note names the token-bound upload mode and its route: {note}"
+    );
+    // The switch that turns the mode on is quoted through its constant.
+    assert!(
+        note.contains(&format!("`{UPLOAD_TOKEN_KEY_VAR}`")),
+        "the note names the upload token key variable: {note}"
+    );
+    assert!(
+        note.contains("second blob"),
+        "the note says a resend with a fresh token can record a second blob: {note}"
     );
     assert!(
         note.contains("sent again in full"),

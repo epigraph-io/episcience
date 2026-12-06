@@ -438,5 +438,7 @@ upload token, and the bytes are streamed to `PUT /api/v1/eln/blobs/upload`
 (off until `EPISCIENCE_UPLOAD_TOKEN_KEY` is set, and capped by
 `EPISCIENCE_MAX_UPLOAD_BYTES` like every upload; `docs/deploy.md`). An
 interrupted upload is sent again in full, with the same token while it lives
-(a replay of the same token and bytes returns the same blob) or with a fresh
-one.
+(a replay of the same token and bytes returns the same blob, so this is safe
+even if the first attempt had in fact been stored), or with a fresh token once
+it expires (a fresh token carries a new blob id, so if the first attempt had in
+fact been stored, the resend records a second blob with the same content).
