@@ -22,6 +22,9 @@
 //!   claim that supersedes itself) can never strike every member: the latest
 //!   member stays current. A `supersedes` that names a claim not on the page
 //!   is ignored.
+//! - **Plan claims sharing a step index** (sibling revisions of a step) are
+//!   one step: one row, their texts one per line, their actuals counted
+//!   once.
 //! - **Unplanned** actuals (no step, or a step the plan does not have) are
 //!   listed in their own section; nothing is dropped.
 //! - **Sign-off** lists the countersignatures over claims on the page (plan
@@ -40,7 +43,7 @@
 //! cell are joined by `<br>`; an empty cell is `-`. Free text is escaped so
 //! it cannot break the table or open a strike-through.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -151,7 +154,10 @@ pub struct PageEntry {
 #[derive(Debug, Clone, Serialize)]
 pub struct StepRow {
     pub step_index: u32,
-    pub plan_claim_id: Uuid,
+    /// The plan claims with this index, by id (usually one; sibling
+    /// revisions of a step share an index).
+    pub plan_claim_ids: Vec<Uuid>,
+    /// Their texts in the same order, one per line.
     pub plan_text: String,
     pub status: StepStatus,
     /// Every actual on this step, struck ones included, oldest first.
@@ -237,25 +243,25 @@ impl NotebookPage {
             }),
         };
 
-        let mut plan: Vec<&PlannedStep> = lineage.plan.iter().collect();
-        plan.sort_by_key(|p| (p.step_index, p.claim_id));
-        let planned: BTreeSet<u32> = plan.iter().map(|p| p.step_index).collect();
+        // One row per step index: plan claims that share an index (sibling
+        // revisions of a step) are one step, so their actuals count once and
+        // no second row reads as pending.
+        let mut plan: BTreeMap<u32, Vec<&PlannedStep>> = BTreeMap::new();
+        for p in &lineage.plan {
+            plan.entry(p.step_index).or_default().push(p);
+        }
+        for rows in plan.values_mut() {
+            rows.sort_by_key(|p| p.claim_id);
+        }
 
         let mut deviations = Vec::new();
         let mut steps = Vec::with_capacity(plan.len());
-        let mut seen_steps = BTreeSet::new();
-        for p in &plan {
-            // Two plan rows with one index share that step's actuals; list
-            // them once, under the first row.
-            let entries: Vec<PageEntry> = if seen_steps.insert(p.step_index) {
-                actuals
-                    .iter()
-                    .filter(|a| a.step_index == Some(p.step_index))
-                    .map(|a| entry(a))
-                    .collect()
-            } else {
-                Vec::new()
-            };
+        for (&step_index, rows) in &plan {
+            let entries: Vec<PageEntry> = actuals
+                .iter()
+                .filter(|a| a.step_index == Some(step_index))
+                .map(|a| entry(a))
+                .collect();
             let current: Vec<&PageEntry> =
                 entries.iter().filter(|e| e.corrected.is_none()).collect();
             let status = if current.is_empty() {
@@ -267,15 +273,19 @@ impl NotebookPage {
             };
             for e in current.iter().filter(|e| e.deviated) {
                 deviations.push(DeviationNote {
-                    step_index: Some(p.step_index),
+                    step_index: Some(step_index),
                     claim_id: e.claim_id,
                     reason: e.deviation_reason.clone(),
                 });
             }
             steps.push(StepRow {
-                step_index: p.step_index,
-                plan_claim_id: p.claim_id,
-                plan_text: p.text.clone(),
+                step_index,
+                plan_claim_ids: rows.iter().map(|p| p.claim_id).collect(),
+                plan_text: rows
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 status,
                 entries,
             });
@@ -283,7 +293,7 @@ impl NotebookPage {
 
         let unplanned: Vec<PageEntry> = actuals
             .iter()
-            .filter(|a| !matches!(a.step_index, Some(i) if planned.contains(&i)))
+            .filter(|a| !matches!(a.step_index, Some(i) if plan.contains_key(&i)))
             .map(|a| entry(a))
             .collect();
         for e in unplanned
@@ -297,7 +307,8 @@ impl NotebookPage {
             });
         }
 
-        let on_page: BTreeSet<Uuid> = plan
+        let on_page: BTreeSet<Uuid> = lineage
+            .plan
             .iter()
             .map(|p| p.claim_id)
             .chain(actuals.iter().map(|a| a.claim_id))
@@ -624,6 +635,34 @@ mod tests {
             }]
         );
         assert!(page.to_markdown().contains("(no reason recorded)"));
+    }
+
+    #[test]
+    fn plan_rows_sharing_an_index_are_one_step_not_a_false_pending() {
+        // Two plan claims with one index (e.g. sibling revisions of a step)
+        // and one actual on that step.
+        let mut sibling = step(1);
+        sibling.claim_id = id(2001);
+        sibling.text = "plan 1, revised".into();
+        let page = assemble(&lineage(
+            vec![sibling, step(1)],
+            vec![actual(1, Some(1), 1)],
+        ));
+        assert_eq!(page.steps.len(), 1, "one row per step index");
+        let row = &page.steps[0];
+        assert_eq!(row.status, StepStatus::Done);
+        assert_eq!(row.plan_claim_ids, vec![id(1001), id(2001)]);
+        assert_eq!(row.plan_text, "plan 1\nplan 1, revised");
+        assert!(
+            page.summary()
+                .starts_with("Steps: 1 planned; 1 done, 0 deviation, 0 pending."),
+            "{}",
+            page.summary()
+        );
+        // Both plan texts print, in one cell.
+        assert!(page
+            .to_markdown()
+            .contains("| 1 | plan 1<br>plan 1, revised | "));
     }
 
     #[test]
