@@ -1,5 +1,5 @@
 //! The tenancy contract's residuals register states what the code does
-//! (backlog b7a15c4f, 3f5f5b16).
+//! (backlog b7a15c4f, 3f5f5b16, 77f9bea2).
 //!
 //! Each row of the register in `docs/tenancy-contract.md` names an accepted
 //! residual, its effect and what closes it. The rows checked here quote the
@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use episcience_api::auth::upload_token::UPLOAD_PATH;
 use episcience_api::config::{JWT_JWKS_VAR, JWT_SECRET_VAR, KERNEL_AUDIENCE_ON_CALL_VAR};
 use episcience_api::mcp::http::EXTENSION_AUDIENCE;
 use episcience_api::middleware::EXPECTED_AUDIENCE;
@@ -132,4 +133,41 @@ fn shared_token_secret_is_the_hs256_accept_window_beside_the_kernel_jwk_set() {
         closed_by.contains("accept window"),
         "retiring the accept window closes it: {closed_by}"
     );
+}
+
+#[test]
+fn blob_dedup_skip_and_resumable_upload_are_dropped_and_the_hash_oracle_stays_open() {
+    let doc = tenancy_contract();
+    let register = doc
+        .split_once("## Residuals register")
+        .expect("docs/tenancy-contract.md has a residuals register")
+        .1;
+    let note = register
+        .split("\n\n")
+        .find(|p| p.starts_with("Dropped blob upload follow-ups"))
+        .expect("the register records the dropped blob upload follow-ups")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        note.contains("dropped (operator 2026-11-30, backlog 77f9bea2)"),
+        "the note cites the decision and 77f9bea2: {note}"
+    );
+    assert!(
+        note.contains("declared hash") && note.contains("resumable upload session"),
+        "the note names both dropped features: {note}"
+    );
+    // The large-file path the note points to is the upload route itself:
+    // renaming the route without updating the note fails here.
+    assert!(
+        note.contains("`attach_blob`") && note.contains(&format!("`PUT {UPLOAD_PATH}`")),
+        "the note names the token-bound upload mode and its route: {note}"
+    );
+    assert!(
+        note.contains("sent again in full"),
+        "the note says an interrupted upload does not resume: {note}"
+    );
+    // Dropping the dedup-skip removes nothing from the oracle.
+    let (_, closed_by) = register_row(&doc, "Blob hash oracle");
+    assert_eq!(closed_by, "open", "the blob hash oracle stays open");
 }
