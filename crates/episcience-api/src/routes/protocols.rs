@@ -44,8 +44,8 @@ pub struct CreateProtocolRequest {
     #[serde(default)]
     pub sections: Option<serde_json::Value>,
     /// The owning group (a group the caller may write); default: the caller's
-    /// default group. A new version of a `group` protocol is owned by its
-    /// predecessor's group regardless.
+    /// default group. A new version of a protocol (`supersedes`) is owned by
+    /// its predecessor's group; naming another group is 403.
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,
     /// `public` (default) or `group` (`private` is its alias): a `group`

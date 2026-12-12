@@ -116,9 +116,10 @@ pub struct ProposeProtocolArgs {
     pub visibility: Option<String>,
 
     /// The owning group (a group the caller may write). Default: the
-    /// caller's own default group.
+    /// caller's own default group. A new version (`supersedes`) is owned by
+    /// its predecessor's group; naming another group is refused.
     #[schemars(
-        description = "Optional owner group id (a group the caller may write); default: the caller's own group"
+        description = "Optional owner group id (a group the caller may write); default: the caller's own group. A new version (supersedes) is owned by its predecessor's group; naming another group is refused."
     )]
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,
