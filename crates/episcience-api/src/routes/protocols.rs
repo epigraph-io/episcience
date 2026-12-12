@@ -3,13 +3,13 @@ use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use epigraph_crypto::ContentHasher;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::errors::ApiError;
 use crate::state::ElnState;
-use episcience_core::{Protocol, ProtocolSections, ProtocolStep};
+use episcience_core::protocol::normalize_properties;
+use episcience_core::{Protocol, ProtocolContent, ProtocolSections, ProtocolStep};
 use episcience_db::ProtocolRepository;
 
 /// Response header carrying non-fatal warnings emitted by the protocols
@@ -65,8 +65,21 @@ async fn create_protocol(
     let raw_sections = req.sections.unwrap_or_else(|| serde_json::json!({}));
     let (sections, off_vocab) = ProtocolSections::from_value(&raw_sections);
 
-    let hash_input = serde_json::to_string(&req.steps).unwrap_or_default();
-    let hash = ContentHasher::hash(hash_input.as_bytes());
+    // The hash covers every content field, through the one canonical
+    // serialisation MCP `propose_protocol` also uses; it is computed over
+    // the values as stored (sections parsed, properties normalised).
+    let properties = normalize_properties(req.properties);
+    let hash = ProtocolContent {
+        title: &req.title,
+        steps: &req.steps,
+        equipment: &req.equipment,
+        safety_notes: req.safety_notes.as_deref(),
+        supersedes: req.supersedes,
+        labels: &req.labels,
+        properties: &properties,
+        sections: &sections,
+    }
+    .content_hash();
 
     let mut tx = state.db.write_as(&viewer).await?;
     let owner = crate::auth::tenancy::protocol_ownership(
@@ -86,7 +99,7 @@ async fn create_protocol(
         req.safety_notes.as_deref(),
         req.supersedes,
         &req.labels,
-        &req.properties,
+        &properties,
         &hash[..],
         &sections,
         owner,

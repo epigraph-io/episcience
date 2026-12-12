@@ -1,9 +1,10 @@
 //! `propose_protocol` MCP tool — mirrors `POST /api/v1/eln/protocols`.
 //!
 //! Phase 8 ELN write parity. Delegates to [`ProtocolRepository::create`] (the
-//! same path the REST route uses) and reuses [`ContentHasher`] over the
-//! serialized steps so HTTP and MCP produce byte-identical `content_hash`
-//! values for the same input.
+//! same path the REST route uses) and hashes through
+//! [`ProtocolContent::content_hash`] (every content field, canonically
+//! serialised) as the REST route does, so HTTP and MCP produce byte-identical
+//! `content_hash` values for the same input.
 //!
 //! Auth: `authored_by` is the authenticated caller (`AuthContext.agent_id`);
 //! MCP clients cannot author a protocol under another agent's identity.
@@ -18,8 +19,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use epigraph_crypto::ContentHasher;
-use episcience_core::ProtocolStep;
+use episcience_core::protocol::normalize_properties;
+use episcience_core::{ProtocolContent, ProtocolStep};
 use episcience_db::ProtocolRepository;
 
 use crate::mcp::errors::{internal_error, invalid_params, McpError};
@@ -112,22 +113,27 @@ pub async fn handle(
 
     let steps: Vec<ProtocolStep> = args.steps.into_iter().map(Into::into).collect();
 
-    // Mirror the HTTP route: hash the JSON-serialized steps. Both paths
-    // must produce identical content_hash values for the same payload.
-    let hash_input = serde_json::to_string(&steps).unwrap_or_default();
-    let hash = ContentHasher::hash(hash_input.as_bytes());
-
-    let properties = if args.properties.is_null() {
-        serde_json::Value::Object(Default::default())
-    } else {
-        args.properties
-    };
+    let properties = normalize_properties(args.properties);
 
     // Phase 8's MCP `propose_protocol` does not expose section content as an
     // argument; protocols created via MCP land with empty sections. A future
     // task can extend the tool args with structured sections if/when an MCP
     // client needs to author them.
     let sections = episcience_core::protocol::ProtocolSections::default();
+
+    // The same canonical hash of every content field as the HTTP route, over
+    // the values as stored: identical input, identical content_hash.
+    let hash = ProtocolContent {
+        title: &args.title,
+        steps: &steps,
+        equipment: &args.equipment,
+        safety_notes: args.safety_notes.as_deref(),
+        supersedes: args.supersedes,
+        labels: &args.labels,
+        properties: &properties,
+        sections: &sections,
+    }
+    .content_hash();
 
     let mut tx = server
         .db

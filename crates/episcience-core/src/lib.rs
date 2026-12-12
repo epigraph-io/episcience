@@ -12,6 +12,6 @@ pub use blob::{BlobRef, BlobStorage, HashAlgorithm, VerifyStatus};
 pub use countersign::{Countersignature, VerificationResult};
 pub use errors::ElnError;
 pub use notebook::NotebookEntry;
-pub use protocol::{Protocol, ProtocolSections, ProtocolStep};
+pub use protocol::{Protocol, ProtocolContent, ProtocolSections, ProtocolStep};
 pub use sample::{Quantity, Sample, SampleStatus, SampleType};
 pub use tenancy::{Ownership, Visibility};
