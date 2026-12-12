@@ -33,10 +33,12 @@ pub struct AddObservationArgs {
     #[schemars(description = "Free-text observation content (non-empty)")]
     pub content: String,
 
-    /// Edge label written into `sample_claims.relationship`. Defaults to
-    /// `"observation"`. Common values: `observation`, `measurement`,
-    /// `note`.
-    #[schemars(description = "sample_claims.relationship label (default: 'observation')")]
+    /// Edge label written into `sample_claims.relationship`: one of
+    /// `observation` (the default), `measurement`, `characterization` or
+    /// `preparation_note`. The `sample_claims_relationship_check` constraint
+    /// refuses any other value.
+    // No `#[schemars(description)]`: this doc comment is the description MCP
+    // clients see, so the help and the rustdoc cannot drift apart.
     #[serde(default)]
     pub relationship: Option<String>,
 }
@@ -102,4 +104,65 @@ pub async fn handle(
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::AddObservationArgs;
+
+    /// The values `sample_claims_relationship_check` accepts, read from the
+    /// schema baseline so the test cannot agree with the help by copying it.
+    fn relationship_check_values() -> BTreeSet<String> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../migrations/5032_legacy_baseline.sql");
+        let baseline = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        let line = baseline
+            .lines()
+            .find(|l| l.contains("CONSTRAINT sample_claims_relationship_check CHECK"))
+            .expect("the baseline defines sample_claims_relationship_check");
+        let values: BTreeSet<String> = line
+            .split('\'')
+            .skip(1)
+            .step_by(2)
+            .map(str::to_string)
+            .collect();
+        assert!(values.len() >= 2, "parsed too few values from `{line}`");
+        values
+    }
+
+    /// The `relationship` argument's description as an MCP client sees it.
+    fn relationship_help() -> String {
+        let schema = serde_json::to_value(schemars::schema_for!(AddObservationArgs))
+            .expect("the schema serializes");
+        schema["properties"]["relationship"]["description"]
+            .as_str()
+            .expect("relationship has a description")
+            .to_string()
+    }
+
+    /// Whole `[a-z_]+` words, so `preparation_note` does not count as `note`.
+    fn tokens(text: &str) -> BTreeSet<&str> {
+        text.split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+            .filter(|t| !t.is_empty())
+            .collect()
+    }
+
+    #[test]
+    fn relationship_help_offers_every_value_the_check_accepts_and_not_note() {
+        let help = relationship_help();
+        let words = tokens(&help);
+        for value in relationship_check_values() {
+            assert!(
+                words.contains(value.as_str()),
+                "the relationship help omits `{value}`, which the CHECK accepts: {help}"
+            );
+        }
+        assert!(
+            !words.contains("note"),
+            "the relationship help offers `note`, which the CHECK refuses: {help}"
+        );
+    }
 }
