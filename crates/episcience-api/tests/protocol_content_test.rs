@@ -172,6 +172,88 @@ async fn rest_and_mcp_give_the_same_hash_for_the_same_input() {
     assert_eq!(stored, vec![json!({}), json!({})], "both store {{}}");
 }
 
+/// The hash core computes for `body` (the REST/MCP argument shape) as a
+/// version of `supersedes`, over the values as stored: `properties` omitted
+/// or null is `{}`, `sections` parsed as both surfaces parse them.
+fn core_hash(body: &Value, supersedes: Uuid) -> String {
+    use episcience_core::protocol::{ProtocolContent, ProtocolSections, ProtocolStep};
+    let steps: Vec<ProtocolStep> = serde_json::from_value(body["steps"].clone()).unwrap();
+    let equipment: Vec<String> = serde_json::from_value(body["equipment"].clone()).unwrap();
+    let labels: Vec<String> = serde_json::from_value(body["labels"].clone()).unwrap();
+    let properties = match &body["properties"] {
+        Value::Null => json!({}),
+        v => v.clone(),
+    };
+    let (sections, _) = ProtocolSections::from_value(&body["sections"]);
+    hex::encode(
+        ProtocolContent {
+            title: body["title"].as_str().unwrap(),
+            steps: &steps,
+            equipment: &equipment,
+            safety_notes: body["safety_notes"].as_str(),
+            supersedes: Some(supersedes),
+            labels: &labels,
+            properties: &properties,
+            sections: &sections,
+        }
+        .content_hash(),
+    )
+}
+
+/// A new version's hash covers the protocol it supersedes, identically on
+/// both surfaces: REST and MCP each supersede an equivalent predecessor
+/// (a version has one successor, so they cannot share one) and each stored
+/// hash equals core's hash of the same content naming that predecessor.
+/// Kills a surface that hashes without `supersedes` (an MCP handler passing
+/// `supersedes: None` to the hash left the parity test above green).
+#[tokio::test]
+async fn rest_and_mcp_hash_the_superseded_protocol_identically() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let addr = start_mcp(
+        pool.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    let h1 = testdb::principal(&pool, "parity-supersede-author")
+        .await
+        .agent;
+    let title = format!("hash-parity-supersede-{}", Uuid::now_v7());
+
+    let pred_rest = rest_create(&server, h1, &base_body(&title)).await;
+    let pred_mcp = rest_create(&server, h1, &base_body(&title)).await;
+    let id = |v: &Value| Uuid::parse_str(v["id"].as_str().unwrap()).unwrap();
+
+    let mut rest_body = base_body(&format!("{title}-v2"));
+    rest_body.as_object_mut().unwrap().remove("properties");
+    rest_body["supersedes"] = pred_rest["id"].clone();
+    let rest = rest_create(&server, h1, &rest_body).await;
+    assert_eq!(
+        rest_hash(&rest),
+        core_hash(&rest_body, id(&pred_rest)),
+        "the REST hash of a new version covers the protocol it supersedes"
+    );
+
+    let mut mcp_args = rest_body.clone();
+    mcp_args["properties"] = Value::Null;
+    mcp_args["supersedes"] = pred_mcp["id"].clone();
+    let mut c = McpClient::new(addr, Some(mcp_jwt(h1)));
+    assert_eq!(c.initialize().await, reqwest::StatusCode::OK);
+    let mcp = tool_json(c.call_tool("propose_protocol", mcp_args).await.result());
+    assert_eq!(
+        mcp["content_hash"].as_str().unwrap(),
+        core_hash(&rest_body, id(&pred_mcp)),
+        "the MCP hash of a new version covers the protocol it supersedes"
+    );
+    assert_ne!(
+        rest_hash(&rest),
+        mcp["content_hash"].as_str().unwrap(),
+        "the same content naming another predecessor is other content"
+    );
+}
+
 /// GET a protocol over REST as `who`; returns (status, body).
 async fn rest_get(server: &TestServer, who: Uuid, id: &str) -> (StatusCode, Value) {
     let (n, v) = bearer(&mint_test_jwt(who));
@@ -358,11 +440,25 @@ async fn mcp_group_protocol_is_invisible_to_a_non_member() {
         "a group protocol must be invisible to a non-member"
     );
 
-    // A group the caller may not write is refused before anything is written.
+    // A group the caller may not write is refused (the 403 of
+    // root_ownership) before anything is written: the title still has
+    // exactly the one row created above.
     let mut foreign = args.clone();
     foreign["owner_group_id"] = json!(Uuid::now_v7());
     let reply = mcp.call_tool("propose_protocol", foreign).await;
-    assert!(reply.body.as_ref().unwrap().get("error").is_some());
+    assert!(
+        reply
+            .error_message()
+            .contains("owner_group_id is not a group the caller may write"),
+        "{}",
+        reply.error_message()
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM protocols WHERE title = $1")
+        .bind(args["title"].as_str().unwrap())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1, "a refused propose_protocol writes no row");
 
     // An unknown visibility is an invalid-params error, not a silent public.
     let mut bad = args;
