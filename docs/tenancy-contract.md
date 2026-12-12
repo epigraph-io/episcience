@@ -149,7 +149,7 @@ and bound to the calling principal, never consulted for access.
 
 | Class | Tables | Pair |
 |---|---|---|
-| ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group |
+| ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample, and a new version of a group protocol, stays in the parent's group (as `group`) |
 | DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample | always the parent's; follows the parent (propagation) |
 | CLAIM-ATTACH | membership, `sample_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample takes public claims only |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |

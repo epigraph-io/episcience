@@ -219,6 +219,8 @@ async fn propose_protocol_inserts_row() {
                 labels: vec!["origami".to_string()],
                 properties: serde_json::json!({"buffer": "TAE-Mg"}),
                 sections: None,
+                visibility: None,
+                owner_group_id: None,
             }),
             caller.clone(),
         )
@@ -585,6 +587,8 @@ async fn e2e_eln_turn_through_mcp_only() {
                 labels: vec![],
                 properties: serde_json::Value::Null,
                 sections: None,
+                visibility: None,
+                owner_group_id: None,
             }),
             caller.clone(),
         )

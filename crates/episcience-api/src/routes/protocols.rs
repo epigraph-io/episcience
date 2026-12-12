@@ -6,6 +6,7 @@ use axum::{Extension, Json, Router};
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::auth::tenancy::RequestedVisibility;
 use crate::errors::ApiError;
 use crate::state::ElnState;
 use episcience_core::protocol::normalize_properties;
@@ -43,9 +44,15 @@ pub struct CreateProtocolRequest {
     #[serde(default)]
     pub sections: Option<serde_json::Value>,
     /// The owning group (a group the caller may write); default: the caller's
-    /// default group. Protocols are `public`.
+    /// default group. A new version of a `group` protocol is owned by its
+    /// predecessor's group regardless.
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,
+    /// `public` (default) or `group` (`private` is its alias): a `group`
+    /// protocol is readable only by members of its owner group. A new
+    /// version of a `group` protocol is `group` regardless.
+    #[serde(default)]
+    pub visibility: Option<RequestedVisibility>,
 }
 
 async fn create_protocol(
@@ -81,12 +88,17 @@ async fn create_protocol(
     }
     .content_hash();
 
+    let visibility = req
+        .visibility
+        .unwrap_or(RequestedVisibility::Public)
+        .resolve()?;
     let mut tx = state.db.write_as(&viewer).await?;
     let owner = crate::auth::tenancy::protocol_ownership(
         &mut tx,
         &viewer,
         req.supersedes,
         req.owner_group_id,
+        visibility,
     )
     .await?;
 

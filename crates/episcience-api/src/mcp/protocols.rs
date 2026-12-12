@@ -20,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use episcience_core::protocol::normalize_properties;
-use episcience_core::{ProtocolContent, ProtocolSections, ProtocolStep};
+use episcience_core::{ProtocolContent, ProtocolSections, ProtocolStep, Visibility};
 use episcience_db::ProtocolRepository;
 
-use crate::mcp::errors::{internal_error, invalid_params, McpError};
+use crate::auth::tenancy::RequestedVisibility;
+use crate::mcp::errors::{from_api, internal_error, invalid_params, McpError};
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
 
@@ -103,6 +104,24 @@ pub struct ProposeProtocolArgs {
     )]
     #[serde(default)]
     pub sections: Option<serde_json::Value>,
+
+    /// `public` (default) or `group` (`private` is its alias): a `group`
+    /// protocol is readable only by members of its owner group. A new
+    /// version of a `group` protocol is `group` regardless. `shared` is
+    /// retired.
+    #[schemars(
+        description = "Visibility: public | group (\"private\" = group). Default: public. A group protocol is readable only by members of its owner group; a new version of a group protocol stays group in its predecessor's group."
+    )]
+    #[serde(default)]
+    pub visibility: Option<String>,
+
+    /// The owning group (a group the caller may write). Default: the
+    /// caller's own default group.
+    #[schemars(
+        description = "Optional owner group id (a group the caller may write); default: the caller's own group"
+    )]
+    #[serde(default)]
+    pub owner_group_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -125,6 +144,14 @@ pub async fn handle(
     if args.title.trim().is_empty() {
         return Err(invalid_params("title cannot be empty"));
     }
+
+    let visibility = match args.visibility.as_deref() {
+        None => Visibility::Public,
+        Some(v) => RequestedVisibility::parse(v)
+            .map_err(invalid_params)?
+            .resolve()
+            .map_err(from_api)?,
+    };
 
     let steps: Vec<ProtocolStep> = args.steps.into_iter().map(Into::into).collect();
 
@@ -153,9 +180,15 @@ pub async fn handle(
         .write_as(viewer)
         .await
         .map_err(crate::mcp::from_refusal)?;
-    let owner = crate::auth::tenancy::protocol_ownership(&mut tx, viewer, args.supersedes, None)
-        .await
-        .map_err(crate::mcp::errors::from_api)?;
+    let owner = crate::auth::tenancy::protocol_ownership(
+        &mut tx,
+        viewer,
+        args.supersedes,
+        args.owner_group_id,
+        visibility,
+    )
+    .await
+    .map_err(from_api)?;
 
     let protocol = ProtocolRepository::create(
         &mut tx,
@@ -172,7 +205,7 @@ pub async fn handle(
         owner,
     )
     .await
-    .map_err(|e| crate::mcp::errors::from_api(e.into()))?;
+    .map_err(|e| from_api(e.into()))?;
 
     tx.commit().await.map_err(internal_error)?;
 

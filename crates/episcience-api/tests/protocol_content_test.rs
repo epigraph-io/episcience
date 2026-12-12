@@ -2,7 +2,10 @@
 //!
 //! - The `content_hash` of a protocol covers every content field, not only
 //!   its steps, and REST `POST /api/v1/eln/protocols` and MCP
-//!   `propose_protocol` give the same hash for the same input.
+//!   `propose_protocol` give the same hash for the same input; MCP takes
+//!   `sections` like REST.
+//! - A protocol may be `group`: invisible to non-members of its owner group,
+//!   on both surfaces, and so is every later version of it.
 //!
 //! Run with `DATABASE_URL` pointing at a migrated throwaway `*_test` database
 //! (scripts/e1-test-db.sh).
@@ -231,5 +234,196 @@ async fn mcp_propose_protocol_stores_sections_like_rest() {
         mcp["content_hash"].as_str().unwrap(),
         rest_hash(&rest),
         "REST and MCP must hash identical input, sections included, identically"
+    );
+}
+
+// ---- Group-private protocols -------------------------------------------
+//
+// Cast: A administers team T, R reads T, O belongs to no group of A's. A
+// group protocol in T is readable by A and R and invisible (404) to O.
+
+struct Cast {
+    a: Uuid,
+    r: Uuid,
+    o: Uuid,
+    team: Uuid,
+}
+
+async fn cast(pool: &PgPool) -> Cast {
+    let a = testdb::principal(pool, "proto-team-admin").await;
+    let r = testdb::principal(pool, "proto-team-reader").await;
+    let o = testdb::principal(pool, "proto-outsider").await;
+    let team = testdb::team_group(pool, &a, &[(r.agent, "reader")]).await;
+    Cast {
+        a: a.agent,
+        r: r.agent,
+        o: o.agent,
+        team,
+    }
+}
+
+/// POST a protocol as `who`; returns (status, body or Null).
+async fn rest_post(server: &TestServer, who: Uuid, body: &Value) -> (StatusCode, Value) {
+    let (n, v) = bearer(&mint_test_jwt(who));
+    let resp = server
+        .post("/api/v1/eln/protocols")
+        .add_header(n, v)
+        .json(body)
+        .await;
+    let status = resp.status_code();
+    let body = if status == StatusCode::OK {
+        resp.json()
+    } else {
+        Value::Null
+    };
+    (status, body)
+}
+
+/// A REST protocol created `group` in a team is stored `group` in that team,
+/// readable by a member and 404 to a non-member. Kills the pre-fix
+/// protocol_ownership, which stored every protocol `public`.
+#[tokio::test]
+async fn rest_group_protocol_is_invisible_to_a_non_member() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let c = cast(&pool).await;
+
+    let mut body = base_body(&format!("group-proto-{}", Uuid::now_v7()));
+    body["owner_group_id"] = json!(c.team);
+    body["visibility"] = json!("group");
+    let p = rest_create(&server, c.a, &body).await;
+    assert_eq!(p["visibility"], json!("group"));
+    assert_eq!(p["owner_group_id"], json!(c.team));
+    let id = p["id"].as_str().unwrap();
+
+    assert_eq!(rest_get(&server, c.a, id).await.0, StatusCode::OK);
+    assert_eq!(rest_get(&server, c.r, id).await.0, StatusCode::OK);
+    assert_eq!(
+        rest_get(&server, c.o, id).await.0,
+        StatusCode::NOT_FOUND,
+        "a group protocol must be invisible to a non-member"
+    );
+
+    // Without a visibility the protocol is public, as before.
+    let mut public = base_body(&format!("public-proto-{}", Uuid::now_v7()));
+    public["owner_group_id"] = json!(c.team);
+    let p = rest_create(&server, c.a, &public).await;
+    assert_eq!(p["visibility"], json!("public"));
+    assert_eq!(
+        rest_get(&server, c.o, p["id"].as_str().unwrap()).await.0,
+        StatusCode::OK
+    );
+
+    // The retired `shared` spelling is refused, as on every other surface.
+    let mut shared = base_body("shared-proto");
+    shared["visibility"] = json!("shared");
+    assert_eq!(rest_post(&server, c.a, &shared).await.0, StatusCode::GONE);
+}
+
+/// The same through MCP `propose_protocol` (`visibility`, `owner_group_id`).
+#[tokio::test]
+async fn mcp_group_protocol_is_invisible_to_a_non_member() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let addr = start_mcp(
+        pool.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    let c = cast(&pool).await;
+
+    let mut args = base_body(&format!("mcp-group-proto-{}", Uuid::now_v7()));
+    args["owner_group_id"] = json!(c.team);
+    args["visibility"] = json!("private");
+    let mut mcp = McpClient::new(addr, Some(mcp_jwt(c.a)));
+    assert_eq!(mcp.initialize().await, reqwest::StatusCode::OK);
+    let out = tool_json(
+        mcp.call_tool("propose_protocol", args.clone())
+            .await
+            .result(),
+    );
+    let id = out["id"].as_str().unwrap();
+
+    let (status, stored) = rest_get(&server, c.a, id).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored["visibility"], json!("group"));
+    assert_eq!(stored["owner_group_id"], json!(c.team));
+    assert_eq!(rest_get(&server, c.r, id).await.0, StatusCode::OK);
+    assert_eq!(
+        rest_get(&server, c.o, id).await.0,
+        StatusCode::NOT_FOUND,
+        "a group protocol must be invisible to a non-member"
+    );
+
+    // A group the caller may not write is refused before anything is written.
+    let mut foreign = args.clone();
+    foreign["owner_group_id"] = json!(Uuid::now_v7());
+    let reply = mcp.call_tool("propose_protocol", foreign).await;
+    assert!(reply.body.as_ref().unwrap().get("error").is_some());
+
+    // An unknown visibility is an invalid-params error, not a silent public.
+    let mut bad = args;
+    bad["visibility"] = json!("everyone");
+    let reply = mcp.call_tool("propose_protocol", bad).await;
+    assert!(
+        reply.error_message().contains("visibility"),
+        "{}",
+        reply.error_message()
+    );
+}
+
+/// A new version of a group protocol stays in the predecessor's group and
+/// stays `group`: asking for `public` or naming no group does not publish
+/// it, and naming another group is 403. Kills a supersede that took the
+/// requested (or default) pair and so leaked a private protocol's next
+/// version to everyone.
+#[tokio::test]
+async fn superseding_a_group_protocol_keeps_it_in_its_group() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let c = cast(&pool).await;
+
+    let mut v1 = base_body(&format!("group-supersede-{}", Uuid::now_v7()));
+    v1["owner_group_id"] = json!(c.team);
+    v1["visibility"] = json!("group");
+    let v1 = rest_create(&server, c.a, &v1).await;
+    assert_eq!(v1["visibility"], json!("group"));
+
+    // v1 -> v2 (no visibility named) -> v3 (asks `public`): a chain, since
+    // a protocol has at most one successor per version.
+    let mut prev = v1.clone();
+    for ask in [json!(null), json!("public")] {
+        let mut next = base_body("group-supersede-next");
+        next["supersedes"] = prev["id"].clone();
+        if !ask.is_null() {
+            next["visibility"] = ask.clone();
+        }
+        let next = rest_create(&server, c.a, &next).await;
+        assert_eq!(next["visibility"], json!("group"), "asked {ask}");
+        assert_eq!(next["owner_group_id"], json!(c.team), "asked {ask}");
+        assert_eq!(
+            rest_get(&server, c.o, next["id"].as_str().unwrap()).await.0,
+            StatusCode::NOT_FOUND,
+            "the next version of a group protocol must stay invisible to a non-member (asked {ask})"
+        );
+        prev = next;
+    }
+
+    // Naming another group (here A's own personal group) is refused.
+    let personal: Uuid = sqlx::query_scalar("SELECT public.epigraph_ensure_personal_group($1)")
+        .bind(c.a)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut moved = base_body("group-supersede-moved");
+    moved["supersedes"] = prev["id"].clone();
+    moved["owner_group_id"] = json!(personal);
+    assert_eq!(
+        rest_post(&server, c.a, &moved).await.0,
+        StatusCode::FORBIDDEN
     );
 }
