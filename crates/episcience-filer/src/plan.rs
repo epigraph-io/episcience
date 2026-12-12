@@ -24,9 +24,12 @@ pub const ROUTE_OBSERVATIONS: &str = "episcience POST /api/v1/eln/samples/:id/ob
 pub const ROUTE_BLOBS: &str = "episcience POST /api/v1/eln/blobs";
 /// The kernel's claim route (`epigraph-api`, `routes/claims.rs`).
 pub const ROUTE_KERNEL_CLAIMS: &str = "kernel POST /api/v1/claims";
-/// No route yet: pointer-only blobs are backlog a0bb3631, dataset evidence
-/// is backlog c8beb101.
-pub const ROUTE_DATA_POINTER: &str = "none yet (a0bb3631, c8beb101)";
+/// `crates/episcience-api/src/routes/blobs.rs` (`register_external_blob`):
+/// the run's manifest registered as an external blob (`is_manifest: true`,
+/// `location_uri`, the manifest hash and its algorithm); no bytes move. The
+/// route requires `location_uri`, so a run whose `root_uri` is null is
+/// planned but cannot be filed as is.
+pub const ROUTE_DATA_POINTER: &str = "episcience POST /api/v1/eln/blobs/external";
 
 const KEY_DOMAIN: &str = "episcience-filer/v1/key";
 

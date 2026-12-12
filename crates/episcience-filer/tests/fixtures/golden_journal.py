@@ -169,7 +169,7 @@ def plan(algorithm, files, manifest_hash):
     records.append(run_rec)
     records.append(record(campaign, cell, "data_pointer", manifest_hash, {
         "kind": "register_data_pointer",
-        "route": "none yet (a0bb3631, c8beb101)",
+        "route": "episcience POST /api/v1/eln/blobs/external",
         "root_uri": run.get("data_root_uri"),
         "manifest_file": MANIFEST_FILE[algorithm],
         "manifest_hash": manifest_hash,

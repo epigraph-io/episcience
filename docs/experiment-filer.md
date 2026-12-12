@@ -40,7 +40,7 @@ not a route:
 | `host_observation` | `POST /api/v1/eln/samples/:id/observations` (`content`, `relationship`) | same file (`add_observation`); MCP `add_observation` in `src/mcp/observations.rs` |
 | `blob/<path>` | `POST /api/v1/eln/blobs`, multipart (`file`, `sample_id`, `labels`, `properties`, optional `uploader_id`) | `crates/episcience-api/src/routes/blobs.rs` (`upload_blob`); MCP `attach_blob` in `src/mcp/blobs.rs` |
 | `gate/<name>` | the kernel's `POST /api/v1/claims` | kernel repository, `epigraph-api` |
-| `data_pointer` | none yet: pointer-only blobs are a0bb3631, dataset evidence is c8beb101 | - |
+| `data_pointer` | `POST /api/v1/eln/blobs/external`: the manifest as an external blob (`location_uri` = the data root URI, `content_hash` + `hash_algorithm` from the manifest hash, `is_manifest: true`); no bytes move. `location_uri` is required, so a run with no `data_root_uri` cannot be filed | `crates/episcience-api/src/routes/blobs.rs` (`register_external_blob`); MCP `register_external_blob` in `src/mcp/blobs.rs` |
 
 Three facts about that surface the later phases must plan for:
 
@@ -52,7 +52,8 @@ Three facts about that surface the later phases must plan for:
   writer still looks every other key up before it writes.
 - That route requires `workflow_id` (a UUID) and `started_at`. Phase 0 treats both as optional in
   `RUN.json`, and no contract file gives a campaign's start time.
-- EpiScience hashes blobs with BLAKE3 (`BlobRepository::store`); campaign manifests are usually SHA-256.
+- EpiScience hashes uploaded blobs with BLAKE3 (`BlobRepository::store`); campaign manifests are usually
+  SHA-256, which an external blob accepts (`hash_algorithm` `blake3` or `sha256`, migration 5043).
 
 ## The contract as implemented
 
@@ -252,5 +253,6 @@ Phase 2, EpiScience records (b35c944e)
 - A `workflow_run` sample per campaign through the existing `workflow_runs` route, a child sample per run,
   observations for host or instrument readiness, and the small files `RUN.json` names as blobs over
   multipart.
-- Bulk data is registered by pointer once a0bb3631 lands, and uploads stream once 50936136 lands.
+- Bulk data is registered by pointer through the external-blob route (a0bb3631, migration 5043), and
+  uploads stream once 50936136 lands.
 - The records are cross-linked to the phase 1 gate claims.
