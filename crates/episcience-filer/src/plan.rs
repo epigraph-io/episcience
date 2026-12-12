@@ -25,10 +25,14 @@ pub const ROUTE_BLOBS: &str = "episcience POST /api/v1/eln/blobs";
 /// The kernel's claim route (`epigraph-api`, `routes/claims.rs`).
 pub const ROUTE_KERNEL_CLAIMS: &str = "kernel POST /api/v1/claims";
 /// `crates/episcience-api/src/routes/blobs.rs` (`register_external_blob`):
-/// the run's manifest registered as an external blob (`is_manifest: true`,
-/// `location_uri`, the manifest hash and its algorithm); no bytes move. The
-/// route requires `location_uri`, so a run whose `root_uri` is null is
-/// planned but cannot be filed as is.
+/// the run's manifest FILE registered as an external blob; no bytes move.
+/// `location_uri` is `<root_uri>/<manifest_file>`, not the data directory,
+/// because the server checks the bytes at `location_uri` against
+/// `content_hash` (the hex part of `manifest_hash`; its tag is
+/// `hash_algorithm`). The route also needs `size_bytes` (the manifest
+/// file's own size) and links a `sample_id`; [`PlannedAction::RegisterDataPointer`]
+/// carries neither yet. The route requires `location_uri`, so a run whose
+/// `root_uri` is null is planned but cannot be filed as is.
 pub const ROUTE_DATA_POINTER: &str = "episcience POST /api/v1/eln/blobs/external";
 
 const KEY_DOMAIN: &str = "episcience-filer/v1/key";
@@ -108,7 +112,10 @@ pub enum PlannedAction {
         started_at: Option<String>,
         finished_at: Option<String>,
     },
-    /// The run's data, by pointer and manifest hash; no bytes move.
+    /// The run's data, by pointer and manifest hash; no bytes move. Filed as
+    /// the manifest file at `<root_uri>/<manifest_file>` (see
+    /// [`ROUTE_DATA_POINTER`]); `total_bytes` is the size of the data the
+    /// manifest lists, not of the manifest file.
     RegisterDataPointer {
         route: String,
         root_uri: Option<String>,
