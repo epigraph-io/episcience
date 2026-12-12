@@ -152,3 +152,50 @@ fn the_documented_status_transitions_are_the_ones_the_code_allows() {
     }
 }
 
+/// Every `.rs` file under `crates/episcience-api/src/routes`, concatenated.
+fn episcience_route_sources() -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../episcience-api/src/routes");
+    let mut out = String::new();
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("a routes dir entry").path();
+        if path.extension().is_some_and(|x| x == "rs") {
+            out.push_str(&std::fs::read_to_string(&path).expect("a route source"));
+        }
+    }
+    assert!(out.contains(".route("), "found no route registrations");
+    out
+}
+
+#[test]
+fn the_doc_says_the_kernel_owns_experiments_as_the_code_does() {
+    // The code: the episcience baseline never creates the experiment tables
+    // and the episcience API registers no experiment route.
+    let baseline = repo_file("migrations/5032_legacy_baseline.sql");
+    for table in ["experiments", "experiment_results"] {
+        assert!(
+            !baseline.contains(&format!("CREATE TABLE public.{table} (")),
+            "the episcience baseline creates `{table}`; the kernel is meant to own it"
+        );
+    }
+    assert!(
+        !episcience_route_sources().contains("/experiments"),
+        "episcience registers an experiments route; update §1 and the glossary"
+    );
+    // The doc and glossary must say so, not that experiments have no route.
+    let doc = concepts_doc();
+    assert!(
+        doc.contains("**The kernel owns experiments, not episcience.**"),
+        "§1 does not say the kernel owns experiments"
+    );
+    let glossary = repo_file("docs/intro/04-glossary.md");
+    for (name, text) in [("02-concepts-science.md", &doc), ("04-glossary.md", &glossary)] {
+        for stale in [
+            "there is no `experiments` route",
+            "no `experiments` API route",
+            "endpoint is planned but not present",
+            "A future `experiments` endpoint",
+        ] {
+            assert!(!text.contains(stale), "{name} still says \"{stale}\"");
+        }
+    }
+}
