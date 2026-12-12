@@ -148,9 +148,9 @@ The handler validates the title, hashes the serialized `steps`, and writes a fre
 
 This builds on the kernel concept of *claim* — blobs are the raw bytes a claim refers to. See the [EpiGraph concepts](https://github.com/epigraph-io/epigraph/blob/main/docs/intro/02-concepts.md) for the kernel pattern.
 
-A *blob* is a content-addressed binary attachment — gel image, microscope frame, instrument trace, PDF, raw `.csv`. The `blobs` table stores `filename`, `mime_type`, `size_bytes`, a 32-byte BLAKE3 `content_hash`, the `uploader_id` (an agent), an optional `sample_id` (so blob lineage tracks sample lineage), `labels`, and `properties`. The actual bytes live on the filesystem at `EPISCIENCE_BLOB_DIR/{hash_hex[0:2]}/{hash_hex[2:4]}/{hash_hex}.blob` — a two-level fan-out keeps any one directory's entry count bounded as the dataset grows. The `uploader_id` FK is `ON DELETE RESTRICT`: an agent who has uploaded blobs cannot be hard-deleted without first reassigning or removing them, which is the right default for an ELN.
+A *blob* is a content-addressed binary attachment — gel image, microscope frame, instrument trace, PDF, raw `.csv`. The `blobs` table stores `filename`, `mime_type`, `size_bytes`, a 32-byte BLAKE3 `content_hash`, the `uploader_id` (an agent), an optional `sample_id` (so blob lineage tracks sample lineage), `labels`, and `properties`. A blob is either *local* (`storage = 'local'`, the default: the bytes were uploaded to episcience) or *external* (`storage = 'external'`: the bytes stay where they are, see "External blobs" below). A local blob's bytes live on the filesystem at `EPISCIENCE_BLOB_DIR/{hash_hex[0:2]}/{hash_hex[2:4]}/{hash_hex}.blob` — a two-level fan-out keeps any one directory's entry count bounded as the dataset grows. An external blob has no bytes in `EPISCIENCE_BLOB_DIR`. The `uploader_id` FK is `ON DELETE RESTRICT`: an agent who has uploaded blobs cannot be hard-deleted without first reassigning or removing them, which is the right default for an ELN.
 
-Because storage is content-addressed by BLAKE3, uploading the same bytes twice produces one file on disk. The `blobs` row that records the upload may be inserted twice (different `filename`, different `properties`, different `sample_id`), but the underlying bytes are deduplicated. This matters for an ELN: the same microscope image cited by three experiments is stored once on disk and indexed three times in metadata — the storage cost is paid for the bytes, not the citations.
+Because local storage is content-addressed by BLAKE3, uploading the same bytes twice produces one file on disk. The `blobs` row that records the upload may be inserted twice (different `filename`, different `properties`, different `sample_id`), but the underlying bytes are deduplicated. This matters for an ELN: the same microscope image cited by three experiments is stored once on disk and indexed three times in metadata — the storage cost is paid for the bytes, not the citations.
 
 Constraints worth knowing:
 
@@ -175,13 +175,45 @@ A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fie
 }
 ```
 
+**External blobs.** Instrument and simulation outputs of gigabytes to terabytes cannot be uploaded into the blob directory, so migration `5043_external_blobs.sql` lets a blob be *registered* instead: a metadata row naming where the bytes live and their declared hash, with no bytes sent and none written. It adds these columns to `blobs`:
+
+- `storage` — `local` or `external`.
+- `location_uri` — `<scheme>://<rest>`, set exactly when `storage = 'external'`, at most 2048 characters. The `javascript`, `vbscript` and `data` schemes are refused, because clients render the URI as a link.
+- `hash_algorithm` — `blake3` or `sha256`. A local blob is always `blake3`, because the server computed it.
+- `is_manifest` — the blob is a manifest (a list of files and their hashes), not one data file.
+- `verify_status`, `last_verified_at`, `last_verified_by`, `last_observed_hash` — the latest in-place check.
+
+Register one with `POST /api/v1/eln/blobs/external` (the MCP tool `register_external_blob` does the same). The body fields are:
+
+**Required fields:** `filename`, `size_bytes`, `content_hash` (64 hex digits), `hash_algorithm`, `location_uri`.
+
+**Optional fields:** `mime_type` (default application/octet-stream), `is_manifest`, `uploader_id` (it must be the caller), `sample_id`, `labels`, `properties`.
+
+For example:
+
+```json
+{
+  "filename": "run-0042-manifest.json",
+  "mime_type": "application/json",
+  "size_bytes": 48213,
+  "content_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "hash_algorithm": "sha256",
+  "location_uri": "s3://lab-data/runs/run-0042/manifest.json",
+  "is_manifest": true,
+  "sample_id": "0193a2b8-5c1e-7d2a-9f00-3b6c1d2e4f50",
+  "labels": ["run-0042"]
+}
+```
+
+The server never reads an external blob's bytes. `GET /api/v1/eln/blobs/:id/download` answers with the location (JSON, header `X-Blob-Storage: external`), not bytes. A worker that can reach the store checks the bytes in place and reports through `POST /api/v1/eln/blobs/:id/verification`, sending either `observed_hash` with its `hash_algorithm`, or `unreachable: true`. The server compares the observation with the row's own hash and records `ok`, `mismatch` or `unreachable`. `GET /api/v1/eln/blobs/:id/verify` shows that record, and `integrity_ok` is always null for an external blob. Any writer of the owner group may post a verification, including the registrant; `self_attested` in the response says when it did.
+
 **How claims reference blobs.** A claim does not have a foreign key into `blobs`; the link is by convention. The most common pattern is to embed the blob `id` (or the hex content hash) in the claim's content or properties JSON — e.g. `"AFM scan shows 87% well-formed tiles (see blob 01964c00-...)"`. Where a tighter binding is needed, the synthesis layer can wire a `synthesis_provo_edges` row with `target_kind = 'claim'` and discover the blob through the sample-claim junction. A first-class `claim_blobs` junction table is a likely future addition; until then, the convention plus the `idx_blobs_sample` and `idx_blobs_hash` indices covers the common queries (find all blobs for a sample, find a blob by hash, find duplicate uploads).
 
 Two further consequences of content addressing are worth flagging. First, the `content_hash` is the canonical identifier for the *bytes*; the `id` UUID is the canonical identifier for the *upload record*. Two records can share a hash; one record has exactly one hash. Second, an attacker who tampers with the file on disk cannot escape detection if any verifier rehashes — which is why blob fetch paths should rehash and compare before returning content in any high-stakes flow.
 
 **See also:**
-- Schema: [`migrations/legacy/5005_create_blobs.sql`](../../migrations/legacy/5005_create_blobs.sql)
-- Routes: [`crates/episcience-api/src/routes/blobs.rs`](../../crates/episcience-api/src/routes/blobs.rs) (`POST /api/v1/eln/blobs`, `GET /api/v1/eln/blobs/:id/download`)
+- Schema: [`migrations/legacy/5005_create_blobs.sql`](../../migrations/legacy/5005_create_blobs.sql); external blobs: [`migrations/5043_external_blobs.sql`](../../migrations/5043_external_blobs.sql)
+- Routes: [`crates/episcience-api/src/routes/blobs.rs`](../../crates/episcience-api/src/routes/blobs.rs) (`POST /api/v1/eln/blobs`, `POST /api/v1/eln/blobs/external`, `GET /api/v1/eln/blobs/:id/download`, `GET /api/v1/eln/blobs/:id/verify`, `POST /api/v1/eln/blobs/:id/verification`)
 
 ---
 

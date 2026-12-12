@@ -886,4 +886,100 @@ mod tests {
         assert_eq!(res.status_code(), StatusCode::OK, "{}", res.text());
         assert_eq!(res.text(), (3 * 1024 * 1024).to_string());
     }
+
+    // ── docs/intro/02-concepts-science.md §4 (backlog e43d4e41) ──────────
+
+    fn concepts_doc() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/intro/02-concepts-science.md");
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+
+    /// The doc's external-blob registration example (the ```json block that
+    /// names a `location_uri`).
+    fn external_example(doc: &str) -> serde_json::Map<String, serde_json::Value> {
+        let mut found = Vec::new();
+        for block in doc.split("```json\n").skip(1) {
+            let body = &block[..block.find("\n```").expect("a terminated ```json block")];
+            let value: serde_json::Value = serde_json::from_str(body).expect("valid JSON");
+            if let serde_json::Value::Object(map) = value {
+                if map.contains_key("location_uri") {
+                    found.push(map);
+                }
+            }
+        }
+        assert_eq!(found.len(), 1, "expected one external-blob registration example");
+        found.pop().unwrap()
+    }
+
+    /// The `[a-z_]+` backticked names on the doc line starting with `marker`.
+    fn field_list(doc: &str, marker: &str) -> std::collections::BTreeSet<String> {
+        let line = doc
+            .lines()
+            .find(|l| l.starts_with(marker))
+            .unwrap_or_else(|| panic!("the doc has no line starting with `{marker}`"));
+        let names: std::collections::BTreeSet<String> = line
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+            .map(str::to_string)
+            .collect();
+        assert!(!names.is_empty(), "no field names on `{line}`");
+        names
+    }
+
+    /// Parse `body` as the handler does, then run the handler's validation.
+    fn register(body: &serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+        let body: RegisterExternalBody =
+            serde_json::from_value(serde_json::Value::Object(body.clone()))
+                .map_err(|e| format!("rejected by the body parser: {e}"))?;
+        external_blob_input(
+            &body.filename,
+            body.mime_type.as_deref(),
+            body.size_bytes,
+            &body.content_hash,
+            &body.hash_algorithm,
+            &body.location_uri,
+        )
+        .map(|_| ())
+    }
+
+    #[test]
+    fn documented_external_blob_example_is_accepted_by_the_register_handler() {
+        let example = external_example(&concepts_doc());
+        register(&example).unwrap_or_else(|e| panic!("the doc's example is refused: {e}"));
+    }
+
+    #[test]
+    fn documented_required_and_optional_external_blob_fields_match_the_handler() {
+        let doc = concepts_doc();
+        let example = external_example(&doc);
+        let required = field_list(&doc, "**Required fields:**");
+        let optional = field_list(&doc, "**Optional fields:**");
+        for key in example.keys() {
+            assert!(
+                required.contains(key) || optional.contains(key),
+                "the example uses `{key}`, which the doc lists as neither required nor optional"
+            );
+        }
+        for field in &required {
+            let mut without = example.clone();
+            assert!(
+                without.remove(field).is_some(),
+                "the example omits required field `{field}`"
+            );
+            assert!(
+                register(&without).is_err(),
+                "the doc calls `{field}` required, but the handler accepts a body without it"
+            );
+        }
+        for field in &optional {
+            let mut without = example.clone();
+            without.remove(field);
+            register(&without).unwrap_or_else(|e| {
+                panic!("the doc calls `{field}` optional, but a body without it is refused: {e}")
+            });
+        }
+    }
 }
