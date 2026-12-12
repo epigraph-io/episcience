@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use episcience_core::protocol::normalize_properties;
-use episcience_core::{ProtocolContent, ProtocolStep};
+use episcience_core::{ProtocolContent, ProtocolSections, ProtocolStep};
 use episcience_db::ProtocolRepository;
 
 use crate::mcp::errors::{internal_error, invalid_params, McpError};
@@ -92,6 +92,17 @@ pub struct ProposeProtocolArgs {
     #[schemars(description = "Free-form JSON properties object")]
     #[serde(default)]
     pub properties: serde_json::Value,
+
+    /// Structured sections, as on `POST /api/v1/eln/protocols`: a JSON
+    /// object whose string values under `overview`, `planning`,
+    /// `implementation`, `interpretation` and `validation` are stored as
+    /// named sections; other string-valued keys are kept under `extras` and
+    /// listed in the result's `off_vocab_sections`.
+    #[schemars(
+        description = "Optional sections object: string values for overview, planning, implementation, interpretation, validation; other string keys are kept under extras and reported in off_vocab_sections"
+    )]
+    #[serde(default)]
+    pub sections: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -99,6 +110,10 @@ pub struct ProposeProtocolResult {
     pub id: Uuid,
     pub version: i32,
     pub content_hash: String,
+    /// Off-vocabulary section keys kept under `sections.extras` (the REST
+    /// route reports these in its warning header). Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub off_vocab_sections: Vec<String>,
 }
 
 pub async fn handle(
@@ -115,11 +130,9 @@ pub async fn handle(
 
     let properties = normalize_properties(args.properties);
 
-    // Phase 8's MCP `propose_protocol` does not expose section content as an
-    // argument; protocols created via MCP land with empty sections. A future
-    // task can extend the tool args with structured sections if/when an MCP
-    // client needs to author them.
-    let sections = episcience_core::protocol::ProtocolSections::default();
+    // Parsed exactly as the REST route parses its `sections` body field.
+    let raw_sections = args.sections.unwrap_or_else(|| serde_json::json!({}));
+    let (sections, off_vocab_sections) = ProtocolSections::from_value(&raw_sections);
 
     // The same canonical hash of every content field as the HTTP route, over
     // the values as stored: identical input, identical content_hash.
@@ -167,6 +180,7 @@ pub async fn handle(
         id: protocol.id,
         version: protocol.version,
         content_hash: hex::encode(&protocol.content_hash),
+        off_vocab_sections,
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))

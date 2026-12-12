@@ -168,3 +168,68 @@ async fn rest_and_mcp_give_the_same_hash_for_the_same_input() {
             .unwrap();
     assert_eq!(stored, vec![json!({}), json!({})], "both store {{}}");
 }
+
+/// GET a protocol over REST as `who`; returns (status, body).
+async fn rest_get(server: &TestServer, who: Uuid, id: &str) -> (StatusCode, Value) {
+    let (n, v) = bearer(&mint_test_jwt(who));
+    let resp = server
+        .get(&format!("/api/v1/eln/protocols/{id}"))
+        .add_header(n, v)
+        .await;
+    let status = resp.status_code();
+    let body = if status == StatusCode::OK {
+        resp.json()
+    } else {
+        Value::Null
+    };
+    (status, body)
+}
+
+/// MCP `propose_protocol` takes `sections` like REST does: the row stores
+/// them, off-vocabulary keys are kept under `extras` and reported, and the
+/// hash equals REST's for the same input. Kills the pre-fix tool, which had
+/// no `sections` argument and stored every MCP protocol with empty sections.
+#[tokio::test]
+async fn mcp_propose_protocol_stores_sections_like_rest() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let addr = start_mcp(
+        pool.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    let h1 = testdb::principal(&pool, "sections-author").await.agent;
+
+    let mut body = base_body(&format!("mcp-sections-{}", Uuid::now_v7()));
+    body["sections"] = json!({
+        "overview": "anneal staples",
+        "validation": "gel shift",
+        "x-lab-note": "bench 3"
+    });
+    let rest = rest_create(&server, h1, &body).await;
+
+    let mut c = McpClient::new(addr, Some(mcp_jwt(h1)));
+    assert_eq!(c.initialize().await, reqwest::StatusCode::OK);
+    let mcp = tool_json(c.call_tool("propose_protocol", body.clone()).await.result());
+
+    let (status, stored) = rest_get(&server, h1, mcp["id"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        stored["sections"],
+        json!({
+            "overview": "anneal staples",
+            "validation": "gel shift",
+            "extras": {"x-lab-note": "bench 3"}
+        }),
+        "the MCP row stores the sections it was given"
+    );
+    assert_eq!(stored["sections"], rest["sections"]);
+    assert_eq!(mcp["off_vocab_sections"], json!(["x-lab-note"]));
+    assert_eq!(
+        mcp["content_hash"].as_str().unwrap(),
+        rest_hash(&rest),
+        "REST and MCP must hash identical input, sections included, identically"
+    );
+}

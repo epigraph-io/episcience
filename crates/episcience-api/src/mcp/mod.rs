@@ -240,7 +240,7 @@ impl EpiscienceServer {
     // ── ELN writes (Phase 8) ─────────────────────────────────────────────────
 
     #[tool(
-        description = "Insert a new Protocol (versioned lab SOP). Title is required; steps is an ordered list of {order, instruction, optional duration_minutes/temperature_c/notes}. The authored_by agent is the authenticated caller; MCP clients cannot author as another agent. Returns id + content_hash (hex)."
+        description = "Insert a new Protocol (versioned lab SOP). Title is required; steps is an ordered list of {order, instruction, optional duration_minutes/temperature_c/notes}. Optional sections object (overview, planning, implementation, interpretation, validation; other keys kept under extras and listed in off_vocab_sections). The authored_by agent is the authenticated caller; MCP clients cannot author as another agent. Returns id + content_hash (hex)."
     )]
     pub async fn propose_protocol(
         &self,
