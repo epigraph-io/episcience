@@ -77,7 +77,7 @@ A `POST /api/v1/eln/samples` request, grounded in `CreateSampleRequest`:
 ```json
 {
   "name": "origami-tile-batch-12",
-  "sample_type": "dna_origami",
+  "sample_type": "material",
   "prepared_by": "0193a2c1-...-agent-uuid",
   "parent_sample_id": "0193a2b8-...-parent-uuid",
   "storage_location": "freezer-3/shelf-2/box-A",
@@ -95,7 +95,11 @@ The handler enforces that `auth.agent_id == prepared_by` (no third-party prepara
 { "status": "in_use" }
 ```
 
-The transition `prepared → in_use → consumed | disposed → archived` is the canonical happy path; illegal jumps (e.g. `prepared → archived` directly) are rejected with a 400. This keeps the audit trail honest — `archived` samples must have been `consumed` or `disposed` first.
+`sample_type` must be one of `biological | chemical | material | composite | workflow_run` (the `samples_sample_type_check` constraint and `SampleType` agree); anything else is refused. The canonical happy path is `prepared → in_use → consumed | disposed → archived`, but any live status may also be archived directly:
+
+**Allowed transitions:** `prepared → in_use`, `prepared → disposed`, `prepared → archived`, `in_use → consumed`, `in_use → disposed`, `in_use → archived`, `consumed → archived`, `disposed → archived`.
+
+**Rejected, for example:** `consumed → in_use`, `disposed → in_use`, `archived → in_use`, `prepared → consumed`, `in_use → prepared`. Any move not on the allowed list is refused with 422 Unprocessable Entity, and `archived` is terminal.
 
 **See also:**
 - Schema: [`migrations/legacy/5003_create_samples.sql`](../../migrations/legacy/5003_create_samples.sql)
