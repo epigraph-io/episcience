@@ -10,7 +10,7 @@ The default [synthesis skill](#skill-synthesis) — the registered Rust impl beh
 
 ## blob
 
-A content-addressed binary artifact — gel image, microscope frame, instrument trace, attached PDF — stored on the filesystem at `EPISCIENCE_BLOB_DIR/{hash[0:2]}/{hash[2:4]}/{hash}.blob` with metadata (filename, MIME type, size, uploader, optional `sample_id`) in the `blobs` table. Duplicate uploads are deduplicated by BLAKE3 `content_hash`, so the same raw image referenced from two experiments stores one copy. Blobs are how raw data enters the experimental loop; they are typically referenced by the synthesis claims or experiment results that interpret them. [see 02-concepts-science.md §4 (Blobs)](02-concepts-science.md#4--blobs)
+A content-addressed binary artifact — gel image, microscope frame, instrument trace, attached PDF — stored on the filesystem at `EPISCIENCE_BLOB_DIR/{hash[0:2]}/{hash[2:4]}/{hash}.blob` with metadata (filename, MIME type, size, uploader, optional `sample_id`) in the `blobs` table. Duplicate uploads are deduplicated by BLAKE3 `content_hash`, so the same raw image referenced from two experiments stores one copy. An *external* blob is the exception: a registered row naming where bytes too large to upload live (`location_uri`) and their declared BLAKE3 or SHA-256 hash, with no bytes in `EPISCIENCE_BLOB_DIR`. Blobs are how raw data enters the experimental loop; they are typically referenced by the synthesis claims or experiment results that interpret them. [see 02-concepts-science.md §4 (Blobs)](02-concepts-science.md#4--blobs)
 
 ## blob uploader (EpiClaw)
 

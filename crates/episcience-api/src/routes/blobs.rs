@@ -986,4 +986,27 @@ mod tests {
             });
         }
     }
+
+    #[test]
+    fn documented_location_uri_limit_is_the_handlers_byte_limit() {
+        use episcience_core::blob::MAX_LOCATION_URI_BYTES;
+        let doc = concepts_doc();
+        assert!(
+            doc.contains(&format!("at most {MAX_LOCATION_URI_BYTES} bytes")),
+            "§4 does not state the location_uri cap as {MAX_LOCATION_URI_BYTES} bytes"
+        );
+        // Under the cap in characters, over it in bytes: refused, so the cap
+        // is in bytes and a doc saying "characters" misleads.
+        let prefix = "https://store.example/";
+        let uri = format!("{prefix}{}", "é".repeat(MAX_LOCATION_URI_BYTES / 2));
+        assert!(
+            uri.chars().count() <= MAX_LOCATION_URI_BYTES && uri.len() > MAX_LOCATION_URI_BYTES
+        );
+        let mut body = external_example(&doc);
+        body.insert("location_uri".into(), serde_json::Value::String(uri));
+        assert!(
+            register(&body).is_err(),
+            "a location_uri over the cap in bytes was accepted"
+        );
+    }
 }
