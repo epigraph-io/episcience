@@ -427,3 +427,82 @@ async fn superseding_a_group_protocol_keeps_it_in_its_group() {
         StatusCode::FORBIDDEN
     );
 }
+
+/// Every new version stays in its predecessor's group, public predecessors
+/// included. Cast: A administers teams G and H; W writes G only. Before the
+/// pin, A could supersede G's public protocol with a `group` version in H:
+/// W could not see it (404), and W's own supersede of the protocol then
+/// failed on the one-successor-per-version index while the same supersede of
+/// an untouched protocol succeeded, so W learnt that a hidden version exists
+/// and G could not version its own protocol. Now A's move to H is 403, W's
+/// supersede answers the same with and without A's attempt, and a version
+/// that names no group lands in G (the owning team), not the writer's
+/// default group.
+#[tokio::test]
+async fn a_new_version_of_a_public_protocol_stays_in_its_group() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let a = testdb::principal(&pool, "proto-two-team-admin").await;
+    let w = testdb::principal(&pool, "proto-g-writer").await.agent;
+    let g = testdb::team_group(&pool, &a, &[(w, "writer")]).await;
+    let h = testdb::team_group(&pool, &a, &[]).await;
+    let a = a.agent;
+
+    let public_in_g = |title: &str| {
+        let mut b = base_body(&format!("{title}-{}", Uuid::now_v7()));
+        b["owner_group_id"] = json!(g);
+        b
+    };
+    let v1 = rest_create(&server, a, &public_in_g("squat-target")).await;
+    let control = rest_create(&server, a, &public_in_g("squat-control")).await;
+    assert_eq!(v1["visibility"], json!("public"));
+
+    // A tries to place v1's next version in H, group and public: 403 both.
+    for vis in ["group", "public"] {
+        let mut moved = base_body("squat-attempt");
+        moved["supersedes"] = v1["id"].clone();
+        moved["owner_group_id"] = json!(h);
+        moved["visibility"] = json!(vis);
+        assert_eq!(
+            rest_post(&server, a, &moved).await.0,
+            StatusCode::FORBIDDEN,
+            "a new version of G's protocol may not be placed in H ({vis})"
+        );
+    }
+
+    // W's supersede answers the same with and without A's attempt.
+    let mut statuses = Vec::new();
+    for pred in [&control, &v1] {
+        let mut next = base_body("w-next");
+        next["supersedes"] = pred["id"].clone();
+        let (status, body) = rest_post(&server, w, &next).await;
+        if status == StatusCode::OK {
+            assert_eq!(body["owner_group_id"], json!(g));
+            assert_eq!(body["visibility"], json!("public"));
+        }
+        statuses.push(status);
+    }
+    assert_eq!(
+        statuses,
+        vec![StatusCode::OK, StatusCode::OK],
+        "W's supersede of v1 must answer as W's supersede of an untouched protocol"
+    );
+
+    // A `group` version naming no group lands in G, readable by W.
+    let p3 = rest_create(&server, a, &public_in_g("no-group-named")).await;
+    let mut next = base_body("no-group-named-next");
+    next["supersedes"] = p3["id"].clone();
+    next["visibility"] = json!("group");
+    let next = rest_create(&server, a, &next).await;
+    assert_eq!(
+        next["owner_group_id"],
+        json!(g),
+        "the owning team, not A's default group"
+    );
+    assert_eq!(next["visibility"], json!("group"));
+    assert_eq!(
+        rest_get(&server, w, next["id"].as_str().unwrap()).await.0,
+        StatusCode::OK
+    );
+}

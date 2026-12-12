@@ -236,9 +236,19 @@ pub async fn blob_ownership(
 /// supersede. 404 when the caller cannot read the superseded protocol, 403
 /// when it can read but not write it. A new version of a `group` protocol
 /// stays in the predecessor's group and stays `group`, whatever the request
-/// asked: naming another group is 403, and a requested `public` is narrowed
-/// (publishing a private protocol's next version would publish its content).
-/// A new version of a `public` protocol is placed like a root.
+/// asked: a requested `public` is narrowed (publishing a private protocol's
+/// next version would publish its content).
+///
+/// Every new version is owned by its predecessor's group, public or not:
+/// the version belongs to the team that owns the protocol, not to the
+/// writer. Naming another group is 403 (moving a protocol to another team is
+/// a fork). Without this pin, a writer of two teams could take a public
+/// protocol's only next-version slot (one successor per version) with a
+/// `group` row in the other team: the owning team could neither see it nor
+/// supersede its own protocol, and its refused supersede would disclose that
+/// a hidden successor exists. A new version of a `public` protocol takes the
+/// requested visibility. This rule is enforced here, in the application; the
+/// database's supersede trigger only fills a missing pair.
 pub async fn protocol_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -254,17 +264,21 @@ pub async fn protocol_ownership(
                     .into(),
             ));
         }
-        if prior.visibility != Some(Visibility::Public) {
-            let group = prior
-                .owner_group_id
-                .ok_or_else(|| ApiError::NotFound(format!("protocol {prev} not found")))?;
-            if requested_group.is_some_and(|g| g != group) {
-                return Err(ApiError::Forbidden(
-                    "a new version of a group protocol is owned by its predecessor's group".into(),
-                ));
-            }
-            return Ok(Ownership::new(group, Visibility::Group));
+        let group = prior
+            .owner_group_id
+            .ok_or_else(|| ApiError::NotFound(format!("protocol {prev} not found")))?;
+        if requested_group.is_some_and(|g| g != group) {
+            return Err(ApiError::Forbidden(
+                "a new version of a protocol is owned by its predecessor's group; publish a new protocol (a fork) to place it elsewhere"
+                    .into(),
+            ));
         }
+        let visibility = if prior.visibility == Some(Visibility::Public) {
+            visibility
+        } else {
+            Visibility::Group
+        };
+        return Ok(Ownership::new(group, visibility));
     }
     root_ownership(conn, viewer, requested_group, visibility).await
 }
