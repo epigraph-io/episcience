@@ -18,7 +18,9 @@ use std::path::Path;
 use episcience_core::sample::{SampleStatus, SampleType};
 
 fn repo_file(rel: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(rel);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
 }
 
@@ -76,7 +78,10 @@ fn every_sample_type_example_is_one_the_samples_check_accepts() {
     let allowed = check_values("samples_sample_type_check");
     let examples = json_examples(&concepts_doc());
     let used = string_fields(&examples, "sample_type");
-    assert!(!used.is_empty(), "expected the samples example to name a sample_type");
+    assert!(
+        !used.is_empty(),
+        "expected the samples example to name a sample_type"
+    );
     for value in used {
         assert!(
             allowed.contains(value),
@@ -94,7 +99,10 @@ fn every_relationship_example_is_one_the_sample_claims_check_accepts() {
     let allowed = check_values("sample_claims_relationship_check");
     let examples = json_examples(&concepts_doc());
     let used = string_fields(&examples, "relationship");
-    assert!(!used.is_empty(), "expected an observation example naming a relationship");
+    assert!(
+        !used.is_empty(),
+        "expected an observation example naming a relationship"
+    );
     for value in used {
         assert!(
             allowed.contains(value),
@@ -188,7 +196,10 @@ fn the_doc_says_the_kernel_owns_experiments_as_the_code_does() {
         "§1 does not say the kernel owns experiments"
     );
     let glossary = repo_file("docs/intro/04-glossary.md");
-    for (name, text) in [("02-concepts-science.md", &doc), ("04-glossary.md", &glossary)] {
+    for (name, text) in [
+        ("02-concepts-science.md", &doc),
+        ("04-glossary.md", &glossary),
+    ] {
         for stale in [
             "there is no `experiments` route",
             "no `experiments` API route",

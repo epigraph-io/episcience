@@ -908,7 +908,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found.len(), 1, "expected one external-blob registration example");
+        assert_eq!(
+            found.len(),
+            1,
+            "expected one external-blob registration example"
+        );
         found.pop().unwrap()
     }
 

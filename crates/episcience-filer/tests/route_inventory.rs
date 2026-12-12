@@ -42,12 +42,14 @@ fn registers_post(sources: &str, path: &str) -> bool {
     if sources.contains(&format!(".route(\"{path}\", post(")) {
         return true;
     }
-    path.char_indices().filter(|&(_, c)| c == '/').any(|(at, _)| {
-        let (prefix, suffix) = path.split_at(at);
-        !prefix.is_empty()
-            && sources.contains(&format!(".nest(\"{prefix}\""))
-            && sources.contains(&format!(".route(\"{suffix}\", post("))
-    })
+    path.char_indices()
+        .filter(|&(_, c)| c == '/')
+        .any(|(at, _)| {
+            let (prefix, suffix) = path.split_at(at);
+            !prefix.is_empty()
+                && sources.contains(&format!(".nest(\"{prefix}\""))
+                && sources.contains(&format!(".route(\"{suffix}\", post("))
+        })
 }
 
 #[test]
@@ -79,5 +81,8 @@ fn every_planned_episcience_route_is_registered_by_the_api() {
             checked += 1;
         }
     }
-    assert!(checked >= 4, "only {checked} episcience routes were checked");
+    assert!(
+        checked >= 4,
+        "only {checked} episcience routes were checked"
+    );
 }
