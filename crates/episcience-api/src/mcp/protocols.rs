@@ -1,9 +1,10 @@
 //! `propose_protocol` MCP tool — mirrors `POST /api/v1/eln/protocols`.
 //!
 //! Phase 8 ELN write parity. Delegates to [`ProtocolRepository::create`] (the
-//! same path the REST route uses) and reuses [`ContentHasher`] over the
-//! serialized steps so HTTP and MCP produce byte-identical `content_hash`
-//! values for the same input.
+//! same path the REST route uses) and hashes through
+//! [`ProtocolContent::content_hash`] (every content field, canonically
+//! serialised) as the REST route does, so HTTP and MCP produce byte-identical
+//! `content_hash` values for the same input.
 //!
 //! Auth: `authored_by` is the authenticated caller (`AuthContext.agent_id`);
 //! MCP clients cannot author a protocol under another agent's identity.
@@ -18,11 +19,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use epigraph_crypto::ContentHasher;
-use episcience_core::ProtocolStep;
+use episcience_core::protocol::normalize_properties;
+use episcience_core::{ProtocolContent, ProtocolSections, ProtocolStep, Visibility};
 use episcience_db::ProtocolRepository;
 
-use crate::mcp::errors::{internal_error, invalid_params, McpError};
+use crate::auth::tenancy::RequestedVisibility;
+use crate::mcp::errors::{from_api, internal_error, invalid_params, McpError};
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
 
@@ -91,6 +93,36 @@ pub struct ProposeProtocolArgs {
     #[schemars(description = "Free-form JSON properties object")]
     #[serde(default)]
     pub properties: serde_json::Value,
+
+    /// Structured sections, as on `POST /api/v1/eln/protocols`: a JSON
+    /// object whose string values under `overview`, `planning`,
+    /// `implementation`, `interpretation` and `validation` are stored as
+    /// named sections; other string-valued keys are kept under `extras` and
+    /// listed in the result's `off_vocab_sections`.
+    #[schemars(
+        description = "Optional sections object: string values for overview, planning, implementation, interpretation, validation; other string keys are kept under extras and reported in off_vocab_sections"
+    )]
+    #[serde(default)]
+    pub sections: Option<serde_json::Value>,
+
+    /// `public` (default) or `group` (`private` is its alias): a `group`
+    /// protocol is readable only by members of its owner group. A new
+    /// version of a `group` protocol is `group` regardless. `shared` is
+    /// retired.
+    #[schemars(
+        description = "Visibility: public | group (\"private\" = group). Default: public. A group protocol is readable only by members of its owner group; a new version of a group protocol stays group in its predecessor's group."
+    )]
+    #[serde(default)]
+    pub visibility: Option<String>,
+
+    /// The owning group (a group the caller may write). Default: the
+    /// caller's own default group. A new version (`supersedes`) is owned by
+    /// its predecessor's group; naming another group is refused.
+    #[schemars(
+        description = "Optional owner group id (a group the caller may write); default: the caller's own group. A new version (supersedes) is owned by its predecessor's group; naming another group is refused."
+    )]
+    #[serde(default)]
+    pub owner_group_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize)]
@@ -98,6 +130,10 @@ pub struct ProposeProtocolResult {
     pub id: Uuid,
     pub version: i32,
     pub content_hash: String,
+    /// Off-vocabulary section keys kept under `sections.extras` (the REST
+    /// route reports these in its warning header). Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub off_vocab_sections: Vec<String>,
 }
 
 pub async fn handle(
@@ -110,33 +146,50 @@ pub async fn handle(
         return Err(invalid_params("title cannot be empty"));
     }
 
-    let steps: Vec<ProtocolStep> = args.steps.into_iter().map(Into::into).collect();
-
-    // Mirror the HTTP route: hash the JSON-serialized steps. Both paths
-    // must produce identical content_hash values for the same payload.
-    let hash_input = serde_json::to_string(&steps).unwrap_or_default();
-    let hash = ContentHasher::hash(hash_input.as_bytes());
-
-    let properties = if args.properties.is_null() {
-        serde_json::Value::Object(Default::default())
-    } else {
-        args.properties
+    let visibility = match args.visibility.as_deref() {
+        None => Visibility::Public,
+        Some(v) => RequestedVisibility::parse(v)
+            .map_err(invalid_params)?
+            .resolve()
+            .map_err(from_api)?,
     };
 
-    // Phase 8's MCP `propose_protocol` does not expose section content as an
-    // argument; protocols created via MCP land with empty sections. A future
-    // task can extend the tool args with structured sections if/when an MCP
-    // client needs to author them.
-    let sections = episcience_core::protocol::ProtocolSections::default();
+    let steps: Vec<ProtocolStep> = args.steps.into_iter().map(Into::into).collect();
+
+    let properties = normalize_properties(args.properties);
+
+    // Parsed exactly as the REST route parses its `sections` body field.
+    let raw_sections = args.sections.unwrap_or_else(|| serde_json::json!({}));
+    let (sections, off_vocab_sections) = ProtocolSections::from_value(&raw_sections);
+
+    // The same canonical hash of every content field as the HTTP route, over
+    // the values as stored: identical input, identical content_hash.
+    let hash = ProtocolContent {
+        title: &args.title,
+        steps: &steps,
+        equipment: &args.equipment,
+        safety_notes: args.safety_notes.as_deref(),
+        supersedes: args.supersedes,
+        labels: &args.labels,
+        properties: &properties,
+        sections: &sections,
+    }
+    .content_hash();
 
     let mut tx = server
         .db
         .write_as(viewer)
         .await
         .map_err(crate::mcp::from_refusal)?;
-    let owner = crate::auth::tenancy::protocol_ownership(&mut tx, viewer, args.supersedes, None)
-        .await
-        .map_err(crate::mcp::errors::from_api)?;
+    let owner = crate::auth::tenancy::protocol_ownership(
+        &mut tx,
+        viewer,
+        args.supersedes,
+        args.owner_group_id,
+        visibility,
+    )
+    .await
+    .map_err(from_api)?;
 
     let protocol = ProtocolRepository::create(
         &mut tx,
@@ -153,7 +206,7 @@ pub async fn handle(
         owner,
     )
     .await
-    .map_err(|e| crate::mcp::errors::from_api(e.into()))?;
+    .map_err(|e| from_api(e.into()))?;
 
     tx.commit().await.map_err(internal_error)?;
 
@@ -161,6 +214,7 @@ pub async fn handle(
         id: protocol.id,
         version: protocol.version,
         content_hash: hex::encode(&protocol.content_hash),
+        off_vocab_sections,
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
