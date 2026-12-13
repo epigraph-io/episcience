@@ -28,15 +28,15 @@ This document walks the six science-layer concepts in the order an experiment to
 
 This builds on the kernel concept of *claim* — see the [EpiGraph concepts](https://github.com/epigraph-io/epigraph/blob/main/docs/intro/02-concepts.md) for the kernel pattern.
 
-Conceptually, an *experiment* is the run-time instantiation of a protocol against one or more samples: "apply protocol P to sample S and observe outcome O." An *experiment-result* is the observed outcome, recorded as a kernel claim that other claims can later support, refute, or refine. In a fully expanded ELN this would be a first-class row with a status lifecycle (`designed → running → collecting → analyzing → complete | failed`), a hypothesis pointer, a protocol pointer, and a child `experiment_results` row that carries the actual data.
+Conceptually, an *experiment* is the run-time instantiation of a protocol against one or more samples: "apply protocol P to sample S and observe outcome O." An *experiment-result* is the observed outcome, recorded as a kernel claim that other claims can later support, refute, or refine. An experiment is a first-class row with a status lifecycle (`designed → running → collecting → analyzing → complete | failed`), a hypothesis pointer, a protocol pointer, and child `experiment_results` rows that carry the actual data.
 
-**Caveat — there is no `experiments` route on the current episcience surface, even though the tables exist.** Migration `001_initial_schema.sql` does create `experiments` (with `hypothesis_id`, `created_by`, `method_ids`, `protocol`, `protocol_source`, `status` in `designed | running | collecting | analyzing | complete | failed`, `started_at`, `completed_at`) and `experiment_results` (with `experiment_id`, `data_source` in `manual | simulation | instrument | literature | computed`, `raw_measurements`, `measurement_count`, `effective_random_error`, `processed_data`, status, linked back via `ON DELETE CASCADE`). What is missing is an Axum router exposing them — no `POST /experiments` or `POST /experiment_results` exists. Today, an experiment is reconstructed from three pieces:
+**The kernel owns experiments, not episcience.** The `experiments` table (with `hypothesis_id`, `created_by`, `method_ids`, `protocol`, `protocol_source`, `status` in `designed | running | collecting | analyzing | complete | failed`, `started_at`, `completed_at`) and the `experiment_results` table (with `experiment_id`, `data_source` in `manual | simulation | instrument | literature | computed`, `raw_measurements`, `measurement_count`, `effective_random_error`, `processed_data`, status, linked back via `ON DELETE CASCADE`) are kernel tables. Legacy episcience file `001_initial_schema.sql` once created them too, but the episcience baseline (`5032_legacy_baseline.sql`) excludes them and the episcience migration ledger does not count them among its own tables. The kernel API serves the experiment loop: `POST /api/v1/experiments/hypothesize`, `POST /api/v1/experiments/design`, `POST /api/v1/experiments/new`, `POST /api/v1/experiments/:id/start`, `POST /api/v1/experiments/:id/results`, `POST /api/v1/experiments/:eid/results/:rid/measurements`, `POST /api/v1/experiments/:eid/results/:rid/analyze`, and `GET /api/v1/experiments`. Episcience adds no experiment route of its own; its contribution is the sample and observation side, where an experiment's evidence is tied to materials from three pieces:
 
 - a kernel **claim** whose content describes the hypothesis or observation,
 - one or more **sample_claims** rows tying the claim to the materials observed (`relationship` in `observation | measurement | characterization | preparation_note`),
 - an optional **synthesis** that later narrates the cluster of claims arising from the run.
 
-The protocol used is referenced by convention in claim content, labels, or properties until a dedicated `experiments` write endpoint lands. This is enough to reconstruct an experiment for auditing — *who prepared the sample, who observed it, against which protocol version* — but it is not yet enough to enforce the relationships at write time. In particular, nothing today stops a claim from citing a `sample` that has been `disposed`, or a `protocol` that was later superseded.
+On the episcience side the protocol used is referenced by convention in claim content, labels, or properties; nothing links a `sample_claims` row to a kernel `experiments` row. This is enough to reconstruct an experiment for auditing — *who prepared the sample, who observed it, against which protocol version* — but it does not enforce the relationships at write time. In particular, nothing today stops a claim from citing a `sample` that has been `disposed`, or a `protocol` that was later superseded.
 
 The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, which atomically inserts a claim plus a `sample_claims` row tying the new claim to the sample. The `relationship` defaults to `observation`; pass `measurement`, `characterization`, or `preparation_note` to refine. The handler enforces `auth.agent_id == agent_id` so observations are always self-attested:
 
@@ -50,14 +50,10 @@ The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, 
 
 The response carries the new `claim_id`, the `sample_id` the observation is tied to, and the relationship. The kernel-side belief on that claim defaults to a neutral starting point; later edges from peer claims, refutations, or syntheses will move BetP up or down as evidence accumulates.
 
-A future `experiments` endpoint is on the roadmap. When it ships it will be additive: the tables are already there, so the new endpoint will write `experiments` and `experiment_results` rows alongside the same claim — likely with a `synthesis_provo_edges` row of predicate `WAS_DERIVED_FROM` pointing from any downstream synthesis back to the experiment row. Existing claim + sample_claim records will keep working unchanged.
-
-In the meantime, the recommended pattern is: prepare the sample with `POST /api/v1/eln/samples`, attach raw data with blob uploads (see §4), file each observation via `POST /api/v1/eln/samples/:id/observations`, and then drive a synthesis (see §6) when enough observations have accumulated to merit narration. Every step is a kernel-claim write, so kernel tools — recall, BetP, frame propagation — work end-to-end without an `experiments`-aware client.
-
-This is intentionally a thin layer: when the `experiments` route lands, no existing data needs to be migrated. The schema is already in place; only the HTTP surface and worker plumbing need to be added. Any tool that has already been reading `sample_claims` rows will keep working; the new endpoint just gives writers a structurally enforced place to record the protocol-and-status side of the loop.
+The recommended episcience pattern is: prepare the sample with `POST /api/v1/eln/samples`, attach raw data with blob uploads (see §4), file each observation via `POST /api/v1/eln/samples/:id/observations`, and then drive a synthesis (see §6) when enough observations have accumulated to merit narration. Every step is a kernel-claim write, so kernel tools — recall, BetP, frame propagation — work end-to-end. A client that also wants the protocol-and-status side of the loop records it through the kernel's experiment routes above.
 
 **See also:**
-- `experiments` + `experiment_results` schema: [`migrations/legacy/001_initial_schema.sql`](../../migrations/legacy/001_initial_schema.sql)
+- `experiments` + `experiment_results`: kernel-owned; legacy episcience copy in [`migrations/legacy/001_initial_schema.sql`](../../migrations/legacy/001_initial_schema.sql), excluded by [`migrations/5032_legacy_baseline.sql`](../../migrations/5032_legacy_baseline.sql)
 - Sample-claim junction: [`migrations/legacy/5003_create_samples.sql`](../../migrations/legacy/5003_create_samples.sql) (table `sample_claims`)
 - Observation creation: [`crates/episcience-api/src/routes/samples.rs`](../../crates/episcience-api/src/routes/samples.rs) (`add_observation`, `POST /api/v1/eln/samples/:id/observations`)
 - Glossary entries: [experiment](04-glossary.md#experiment), [experiment-result](04-glossary.md#experiment-result)
@@ -77,7 +73,7 @@ A `POST /api/v1/eln/samples` request, grounded in `CreateSampleRequest`:
 ```json
 {
   "name": "origami-tile-batch-12",
-  "sample_type": "dna_origami",
+  "sample_type": "material",
   "prepared_by": "0193a2c1-...-agent-uuid",
   "parent_sample_id": "0193a2b8-...-parent-uuid",
   "storage_location": "freezer-3/shelf-2/box-A",
@@ -95,7 +91,11 @@ The handler enforces that `auth.agent_id == prepared_by` (no third-party prepara
 { "status": "in_use" }
 ```
 
-The transition `prepared → in_use → consumed | disposed → archived` is the canonical happy path; illegal jumps (e.g. `prepared → archived` directly) are rejected with a 400. This keeps the audit trail honest — `archived` samples must have been `consumed` or `disposed` first.
+`sample_type` must be one of `biological | chemical | material | composite | workflow_run` (the `samples_sample_type_check` constraint and `SampleType` agree); anything else is refused. The canonical happy path is `prepared → in_use → consumed | disposed → archived`, but any live status may also be archived directly:
+
+**Allowed transitions:** `prepared → in_use`, `prepared → disposed`, `prepared → archived`, `in_use → consumed`, `in_use → disposed`, `in_use → archived`, `consumed → archived`, `disposed → archived`.
+
+**Rejected, for example:** `consumed → in_use`, `disposed → in_use`, `archived → in_use`, `prepared → consumed`, `in_use → prepared`. Any move not on the allowed list is refused with 422 Unprocessable Entity, and `archived` is terminal.
 
 **See also:**
 - Schema: [`migrations/legacy/5003_create_samples.sql`](../../migrations/legacy/5003_create_samples.sql)
@@ -148,9 +148,9 @@ The handler validates the title, hashes the serialized `steps`, and writes a fre
 
 This builds on the kernel concept of *claim* — blobs are the raw bytes a claim refers to. See the [EpiGraph concepts](https://github.com/epigraph-io/epigraph/blob/main/docs/intro/02-concepts.md) for the kernel pattern.
 
-A *blob* is a content-addressed binary attachment — gel image, microscope frame, instrument trace, PDF, raw `.csv`. The `blobs` table stores `filename`, `mime_type`, `size_bytes`, a 32-byte BLAKE3 `content_hash`, the `uploader_id` (an agent), an optional `sample_id` (so blob lineage tracks sample lineage), `labels`, and `properties`. The actual bytes live on the filesystem at `EPISCIENCE_BLOB_DIR/{hash_hex[0:2]}/{hash_hex[2:4]}/{hash_hex}.blob` — a two-level fan-out keeps any one directory's entry count bounded as the dataset grows. The `uploader_id` FK is `ON DELETE RESTRICT`: an agent who has uploaded blobs cannot be hard-deleted without first reassigning or removing them, which is the right default for an ELN.
+A *blob* is a content-addressed binary attachment — gel image, microscope frame, instrument trace, PDF, raw `.csv`. The `blobs` table stores `filename`, `mime_type`, `size_bytes`, a 32-byte `content_hash` (BLAKE3 for a local blob; for an external blob, BLAKE3 or SHA-256 as its `hash_algorithm` says), the `uploader_id` (an agent), an optional `sample_id` (so blob lineage tracks sample lineage), `labels`, and `properties`. A blob is either *local* (`storage = 'local'`, the default: the bytes were uploaded to episcience) or *external* (`storage = 'external'`: the bytes stay where they are, see "External blobs" below). A local blob's bytes live on the filesystem at `EPISCIENCE_BLOB_DIR/{hash_hex[0:2]}/{hash_hex[2:4]}/{hash_hex}.blob` — a two-level fan-out keeps any one directory's entry count bounded as the dataset grows. An external blob has no bytes in `EPISCIENCE_BLOB_DIR`. The `uploader_id` FK is `ON DELETE RESTRICT`: an agent who has uploaded blobs cannot be hard-deleted without first reassigning or removing them, which is the right default for an ELN.
 
-Because storage is content-addressed by BLAKE3, uploading the same bytes twice produces one file on disk. The `blobs` row that records the upload may be inserted twice (different `filename`, different `properties`, different `sample_id`), but the underlying bytes are deduplicated. This matters for an ELN: the same microscope image cited by three experiments is stored once on disk and indexed three times in metadata — the storage cost is paid for the bytes, not the citations.
+Because local storage is content-addressed by BLAKE3, uploading the same bytes twice produces one file on disk. The `blobs` row that records the upload may be inserted twice (different `filename`, different `properties`, different `sample_id`), but the underlying bytes are deduplicated. This matters for an ELN: the same microscope image cited by three experiments is stored once on disk and indexed three times in metadata — the storage cost is paid for the bytes, not the citations.
 
 Constraints worth knowing:
 
@@ -175,13 +175,45 @@ A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fie
 }
 ```
 
+**External blobs.** Instrument and simulation outputs of gigabytes to terabytes cannot be uploaded into the blob directory, so migration `5043_external_blobs.sql` lets a blob be *registered* instead: a metadata row naming where the bytes live and their declared hash, with no bytes sent and none written. It adds these columns to `blobs`:
+
+- `storage` — `local` or `external`.
+- `location_uri` — `<scheme>://<rest>`, set exactly when `storage = 'external'`, at most 2048 bytes (UTF-8). The `javascript`, `vbscript` and `data` schemes are refused, because clients render the URI as a link.
+- `hash_algorithm` — `blake3` or `sha256`. A local blob is always `blake3`, because the server computed it.
+- `is_manifest` — the blob is a manifest (a list of files and their hashes), not one data file.
+- `verify_status`, `last_verified_at`, `last_verified_by`, `last_observed_hash` — the latest in-place check.
+
+Register one with `POST /api/v1/eln/blobs/external` (the MCP tool `register_external_blob` does the same). The body fields are:
+
+**Required fields:** `filename`, `size_bytes`, `content_hash` (64 hex digits), `hash_algorithm`, `location_uri`.
+
+**Optional fields:** `mime_type` (default application/octet-stream), `is_manifest`, `uploader_id` (it must be the caller), `sample_id`, `labels`, `properties`.
+
+For example:
+
+```json
+{
+  "filename": "run-0042-manifest.json",
+  "mime_type": "application/json",
+  "size_bytes": 48213,
+  "content_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "hash_algorithm": "sha256",
+  "location_uri": "s3://lab-data/runs/run-0042/manifest.json",
+  "is_manifest": true,
+  "sample_id": "0193a2b8-5c1e-7d2a-9f00-3b6c1d2e4f50",
+  "labels": ["run-0042"]
+}
+```
+
+The server never reads an external blob's bytes. `GET /api/v1/eln/blobs/:id/download` answers with the location (JSON, header `X-Blob-Storage: external`), not bytes. A worker that can reach the store checks the bytes in place and reports through `POST /api/v1/eln/blobs/:id/verification`, sending either `observed_hash` with its `hash_algorithm`, or `unreachable: true`. The server compares the observation with the row's own hash and records `ok`, `mismatch` or `unreachable`. `GET /api/v1/eln/blobs/:id/verify` shows that record, and `integrity_ok` is always null for an external blob. Any writer of the owner group may post a verification, including the registrant; `self_attested` in the response says when it did.
+
 **How claims reference blobs.** A claim does not have a foreign key into `blobs`; the link is by convention. The most common pattern is to embed the blob `id` (or the hex content hash) in the claim's content or properties JSON — e.g. `"AFM scan shows 87% well-formed tiles (see blob 01964c00-...)"`. Where a tighter binding is needed, the synthesis layer can wire a `synthesis_provo_edges` row with `target_kind = 'claim'` and discover the blob through the sample-claim junction. A first-class `claim_blobs` junction table is a likely future addition; until then, the convention plus the `idx_blobs_sample` and `idx_blobs_hash` indices covers the common queries (find all blobs for a sample, find a blob by hash, find duplicate uploads).
 
 Two further consequences of content addressing are worth flagging. First, the `content_hash` is the canonical identifier for the *bytes*; the `id` UUID is the canonical identifier for the *upload record*. Two records can share a hash; one record has exactly one hash. Second, an attacker who tampers with the file on disk cannot escape detection if any verifier rehashes — which is why blob fetch paths should rehash and compare before returning content in any high-stakes flow.
 
 **See also:**
-- Schema: [`migrations/legacy/5005_create_blobs.sql`](../../migrations/legacy/5005_create_blobs.sql)
-- Routes: [`crates/episcience-api/src/routes/blobs.rs`](../../crates/episcience-api/src/routes/blobs.rs) (`POST /api/v1/eln/blobs`, `GET /api/v1/eln/blobs/:id/download`)
+- Schema: [`migrations/legacy/5005_create_blobs.sql`](../../migrations/legacy/5005_create_blobs.sql); external blobs: [`migrations/5043_external_blobs.sql`](../../migrations/5043_external_blobs.sql)
+- Routes: [`crates/episcience-api/src/routes/blobs.rs`](../../crates/episcience-api/src/routes/blobs.rs) (`POST /api/v1/eln/blobs`, `POST /api/v1/eln/blobs/external`, `GET /api/v1/eln/blobs/:id/download`, `GET /api/v1/eln/blobs/:id/verify`, `POST /api/v1/eln/blobs/:id/verification`)
 
 ---
 
