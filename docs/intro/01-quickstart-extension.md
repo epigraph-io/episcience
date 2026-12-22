@@ -16,7 +16,7 @@ git clone https://github.com/epigraph-io/episcience.git
 cd episcience
 ```
 
-The workspace pins specific epigraph crates by git rev in the committed `Cargo.toml` (see lines 28-35). If you're hacking on the kernel locally too, override the pin in `~/.cargo/config.toml` — **not** in the committed workspace `Cargo.toml`:
+The workspace pins specific epigraph crates by git rev in the committed `Cargo.toml` (the `[workspace.dependencies]` block). If you're hacking on the kernel locally too, override the pin in `~/.cargo/config.toml` — **not** in the committed workspace `Cargo.toml`:
 
 ```toml
 [patch."https://github.com/epigraph-io/epigraph"]
@@ -24,9 +24,9 @@ epigraph-core       = { path = "/home/youruser/epigraph/crates/epigraph-core" }
 epigraph-crypto     = { path = "/home/youruser/epigraph/crates/epigraph-crypto" }
 epigraph-db         = { path = "/home/youruser/epigraph/crates/epigraph-db" }
 epigraph-engine     = { path = "/home/youruser/epigraph/crates/epigraph-engine" }
-epigraph-cli        = { path = "/home/youruser/epigraph/crates/epigraph-cli" }
+epigraph-interfaces = { path = "/home/youruser/epigraph/crates/epigraph-interfaces" }
+epigraph-service    = { path = "/home/youruser/epigraph/crates/epigraph-service" }
 epigraph-jobs       = { path = "/home/youruser/epigraph/crates/epigraph-jobs" }
-epigraph-events     = { path = "/home/youruser/epigraph/crates/epigraph-events" }
 epigraph-embeddings = { path = "/home/youruser/epigraph/crates/epigraph-embeddings" }
 ```
 
@@ -112,7 +112,7 @@ Notes on the env vars above:
   (`EPIGRAPH_CLIENT_ID`, `EPIGRAPH_CLIENT_SECRET`, `EPIGRAPH_SERVICE_TOKEN`, `EPIGRAPH_SERVICE_AGENT_ID`)
   make every binary refuse to start; `EPIGRAPH_API_URL` is no longer read.
 
-The server also accepts `EPISCIENCE_BLOB_DIR` (default `/var/lib/episcience/blobs`), `EPISCIENCE_MAX_UPLOAD_BYTES` (default 100 MB) and `EPISCIENCE_EMBED_MODE=openai` + `OPENAI_API_KEY` (defaults to a mock embedder, for its search route). The worker takes the model settings: `EPISCIENCE_LLM_MODE=anthropic` + `ANTHROPIC_API_KEY` (defaults to a mock LLM) and the same embedder variables. For the verification step below, the mock LLM and mock embedder are fine — no third-party API keys needed on the episcience side.
+The server also accepts `EPISCIENCE_BLOB_DIR` (default `/var/lib/episcience/blobs`), `EPISCIENCE_MAX_UPLOAD_BYTES` (default 100 MB) and `EPISCIENCE_EMBED_MODE=openai` + `OPENAI_API_KEY` (defaults to a mock embedder, for its search route). The worker takes the model settings: `EPISCIENCE_LLM_MODE=claude_cli` with a signed-in `claude` CLI (defaults to a mock LLM; the `anthropic` mode cannot read the default model's answers until the kernel pin includes the client fix, see `docs/deploy.md`) and the same embedder variables. For the verification step below, the mock LLM and mock embedder are fine — no third-party API keys needed on the episcience side.
 
 ## Step 5 — Register the MCP server with Claude Code
 
@@ -144,9 +144,11 @@ Read + synthesis:
 ELN writes (Phase 8 — surface parity with HTTP):
 
 - `propose_protocol` — insert a versioned `protocols` row. `authored_by` is the authenticated caller.
-- `add_observation` — insert a kernel claim + a `sample_claims` link to a sample the caller prepared, atomically. `agent_id` is the authenticated caller.
+- `add_observation` — record a kernel claim, a signed evidence row naming the observer and the sample, and a `sample_claims` link to a sample the caller prepared, atomically. The author is the authenticated caller; the server signs (needs `EPISCIENCE_SIGNING_KEY`). Returns `claim_id` and `evidence_id`.
 - `countersign` — append an Ed25519 countersignature to a claim. `signer_id` is the authenticated caller.
 - `attach_blob` — upload a content-addressed blob via base64 (MCP cannot do multipart). `uploader_id` is the authenticated caller (attaching to a sample requires having prepared it); enforces `EPISCIENCE_MAX_UPLOAD_BYTES` on the decoded payload. For a large file, give `content_hash` (its SHA-256) and `size_bytes` instead of the bytes: the tool returns an upload URL and a token valid for 9 minutes, and an HTTP `PUT` of the raw bytes to that URL stores the blob if they match (needs `EPISCIENCE_UPLOAD_TOKEN_KEY` on both servers). The `PUT` carries `X-Upload-Token` and the same agent's EpiGraph API access token (`aud=epigraph-api`, `claims:write`) as its bearer, like every REST call; an `aud=episcience` MCP token is refused there.
+- `attach_figure` — tie figure images or data files to EXISTING claims (a caption, a paragraph, a finding) with a typed link: `illustrates`, `is_figure_for` or `data_for`. Up to 25 figures per call, all or nothing; for new files on public claims say `visibility`: `public` or `group` (no default); each takes a stored `blob_id`, `file_bytes_base64`, or `content_hash` (SHA-256) and `size_bytes` for upload. One token uploads all the files of a call by `PUT /api/v1/eln/figures/upload`, sent as `Authorization: Bearer` in place of an access token (when the server has figure uploads turned on).
+- `list_figures` — the figures of given claims, or the claims a blob is attached to. Each names the group that owns the file and whether that is the claim's own group (`by_claim_owner`); those come first, and `next_cursor` continues a long list.
 
 Every tool takes its identity from the caller's validated token server-side — MCP clients cannot act as another agent, and there is no server-wide service identity.
 

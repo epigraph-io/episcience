@@ -9,8 +9,9 @@
 //! - the stamped [`ScopedPool`]: every read ([`EpiscienceDb::read_as`]) and
 //!   every write ([`EpiscienceDb::write_as`]) comes from it;
 //! - `RESOLVE_POOL` (unstamped): [`Viewer::resolve`], the operator-link
-//!   parity read and the access-token revocation lookup
-//!   ([`EpiscienceDb::access_token_is_revoked`]), exactly as the kernel's
+//!   parity read, the access-token revocation lookup
+//!   ([`EpiscienceDb::access_token_is_revoked`]) and, at boot, the signing
+//!   key's agent ([`EpiscienceDb::register_signer`]), exactly as the kernel's
 //!   bearer middleware runs them on its plain pool. It never reads or writes
 //!   an EpiScience table.
 //!
@@ -32,14 +33,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use epigraph_core::Agent;
+use epigraph_crypto::AgentSigner;
 use epigraph_db::{
     AgentRepository, RevokedAccessTokenRepository, ScopedPool, ScopedPoolOptions, ScopedRead,
-    ScopedTx, SessionGucMode, Viewer,
+    ScopedTx, SessionGucMode, SignerAgentType, Viewer,
 };
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::signing::RecordSigner;
 use crate::tenancy_contract;
 
 /// Why a request was refused before (or instead of) touching EpiScience data.
@@ -197,6 +201,54 @@ impl EpiscienceDb {
     /// caller must then refuse the token (fail closed), never admit it.
     pub async fn access_token_is_revoked(&self, jti: Uuid) -> Result<bool, epigraph_db::DbError> {
         RevokedAccessTokenRepository::is_revoked(&self.resolve_pool, jti).await
+    }
+
+    /// Bind `signer` to the agent its public key is registered to, registering
+    /// a `software_agent` for the key on first use. Run once at boot, on
+    /// `RESOLVE_POOL`; processes that share a key resolve to one agent.
+    ///
+    /// # Errors
+    /// The refusal, as text: the registry cannot be read or written, or the
+    /// key is registered as something other than an Ed25519 verifier (nothing
+    /// it signs would verify).
+    pub async fn register_signer(&self, signer: AgentSigner) -> Result<RecordSigner, String> {
+        let public_key = signer.public_key();
+        let find = || async {
+            AgentRepository::get_by_public_key(&self.resolve_pool, &public_key)
+                .await
+                .map_err(|e| format!("look up the signing key's agent: {e}"))
+        };
+        let agent = match find().await? {
+            Some(agent) => agent,
+            None => {
+                let new = Agent::new(public_key, Some("episcience-signer".to_string()));
+                match AgentRepository::create_signer(
+                    &self.resolve_pool,
+                    &new,
+                    SignerAgentType::SoftwareAgent,
+                )
+                .await
+                {
+                    Ok(agent) => agent,
+                    // Another process registered the same key first.
+                    Err(epigraph_db::DbError::DuplicateKey { .. }) => find()
+                        .await?
+                        .ok_or("the signing key's agent disappeared after a duplicate")?,
+                    Err(e) => return Err(format!("register the signing key's agent: {e}")),
+                }
+            }
+        };
+        let kind = AgentRepository::key_kind_of_public_key(&self.resolve_pool, &public_key)
+            .await
+            .map_err(|e| format!("read the signing key's kind: {e}"))?;
+        if kind.as_deref() != Some("ed25519") {
+            return Err(format!(
+                "the signing key's public half is registered as key_kind {}, not an Ed25519 \
+                 verifier",
+                kind.as_deref().unwrap_or("unknown")
+            ));
+        }
+        Ok(RecordSigner::new(signer, agent.id.as_uuid()))
     }
 
     /// A session stamped as `viewer`, for READS (the kernel's mode dispatch:

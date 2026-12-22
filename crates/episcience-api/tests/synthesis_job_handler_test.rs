@@ -37,11 +37,11 @@ mod testdb;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use epigraph_cli::enrichment::llm_client::MockLlmClient;
 use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
 use epigraph_jobs::JobResult;
+use epigraph_service::llm::MockLlmClient;
 use episcience_api::jobs::synthesis_job::RunError;
 use episcience_api::jobs::{
     resolve_skill_for_row, EmptyEdgeProvider, OwnerSession, StageSession, SynthesisJobHandler,
@@ -1197,7 +1197,7 @@ async fn the_row_records_the_model_this_attempts_calls_reported() {
     // so a row naming the attempt's model can only come from the per-call
     // report.
     assert_eq!(
-        epigraph_cli::enrichment::llm_client::LlmProvider::model_name(&*llm),
+        epigraph_interfaces::LlmProvider::model_name(&*llm),
         "another-jobs-model"
     );
     let calls = i32::try_from(llm.inner.calls()).expect("fits");
@@ -1240,7 +1240,7 @@ impl std::fmt::Debug for PerCallModelLlm {
 }
 
 #[async_trait]
-impl epigraph_cli::enrichment::llm_client::LlmProvider for PerCallModelLlm {
+impl epigraph_interfaces::LlmProvider for PerCallModelLlm {
     fn name(&self) -> &str {
         "per-call-mock"
     }
@@ -1252,7 +1252,7 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for PerCallModelLlm {
     async fn complete_json(
         &self,
         prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         let out = self.inner.complete_json(prompt).await;
         episcience_api::clients::call_model::report("this-attempts-model");
         *self.process_last.lock().unwrap() = "another-jobs-model";
@@ -1298,9 +1298,7 @@ impl<I> std::fmt::Debug for DeletingLlm<I> {
 }
 
 #[async_trait]
-impl<I: epigraph_cli::enrichment::llm_client::LlmProvider>
-    epigraph_cli::enrichment::llm_client::LlmProvider for DeletingLlm<I>
-{
+impl<I: epigraph_interfaces::LlmProvider> epigraph_interfaces::LlmProvider for DeletingLlm<I> {
     fn name(&self) -> &str {
         "deleting-mock"
     }
@@ -1312,7 +1310,7 @@ impl<I: epigraph_cli::enrichment::llm_client::LlmProvider>
     async fn complete_json(
         &self,
         prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         if !self.deleted.swap(true, std::sync::atomic::Ordering::SeqCst) {
             delete_as_owner(&self.pool, self.synthesis_id).await;
         }
@@ -1798,7 +1796,7 @@ async fn a_synthesis_deleted_while_its_narrative_is_embedded_gets_no_provenance(
 async fn run_deleted_at_9b(
     pool: &PgPool,
     synthesis_id: Uuid,
-    llm: Arc<dyn epigraph_cli::enrichment::llm_client::LlmProvider>,
+    llm: Arc<dyn epigraph_interfaces::LlmProvider>,
 ) -> Result<JobResult, RunError> {
     let tag = synthesis_id.simple().to_string();
     let func = format!("public.test_delete_at_9b_{tag}");
@@ -1857,7 +1855,7 @@ async fn a_synthesis_deleted_right_after_its_usage_is_recorded_is_neither_publis
     for path in ["accept", "reject"] {
         let synthesis_id = Uuid::now_v7();
         insert_synthesis_row(&pool, synthesis_id, "origami").await;
-        let llm: Arc<dyn epigraph_cli::enrichment::llm_client::LlmProvider> = match path {
+        let llm: Arc<dyn epigraph_interfaces::LlmProvider> = match path {
             "accept" => Arc::new(LiveStage5Llm::new(pool.clone(), synthesis_id)),
             _ => Arc::new(RejectedStage6Llm::new(pool.clone(), synthesis_id)),
         };
@@ -1987,12 +1985,11 @@ async fn run_deleted_before(
         LiveStage5Llm::new(pool.clone(), synthesis_id),
     ));
     let live = Arc::new(LiveStage5Llm::new(pool.clone(), synthesis_id));
-    let llm: Arc<dyn epigraph_cli::enrichment::llm_client::LlmProvider> =
-        if point == DeletedBefore::Narration {
-            deleting.clone()
-        } else {
-            live.clone()
-        };
+    let llm: Arc<dyn epigraph_interfaces::LlmProvider> = if point == DeletedBefore::Narration {
+        deleting.clone()
+    } else {
+        live.clone()
+    };
     let edges: Arc<dyn episcience_core::synthesis::traversal::EdgeProvider + Send + Sync> =
         if point == DeletedBefore::Snapshot {
             Arc::new(DeletingEdgeProvider {
@@ -2414,7 +2411,7 @@ impl std::fmt::Debug for UncitedNarrationLlm {
 }
 
 #[async_trait]
-impl epigraph_cli::enrichment::llm_client::LlmProvider for UncitedNarrationLlm {
+impl epigraph_interfaces::LlmProvider for UncitedNarrationLlm {
     fn name(&self) -> &str {
         "uncited-narration-mock"
     }
@@ -2426,7 +2423,7 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for UncitedNarrationLlm {
     async fn complete_json(
         &self,
         prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         self.prompts.lock().unwrap().push(prompt.to_string());
         if !prompt.contains("{{CLUSTER_") {
             return Ok(serde_json::json!({
@@ -2441,11 +2438,9 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for UncitedNarrationLlm {
         .bind(self.synthesis_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(
-            |e| epigraph_cli::enrichment::llm_client::LlmError::RequestFailed {
-                message: format!("UncitedNarrationLlm db query: {e}"),
-            },
-        )?;
+        .map_err(|e| epigraph_interfaces::LlmError::RequestFailed {
+            message: format!("UncitedNarrationLlm db query: {e}"),
+        })?;
         let mut narrative = String::from("# Synthesis\n\n");
         for n in 1..=rows.len() {
             narrative.push_str(&format!("{{{{CLUSTER_{n}}}}}\n"));
@@ -2496,7 +2491,7 @@ impl std::fmt::Debug for RejectedStage6Llm {
 }
 
 #[async_trait]
-impl epigraph_cli::enrichment::llm_client::LlmProvider for RejectedStage6Llm {
+impl epigraph_interfaces::LlmProvider for RejectedStage6Llm {
     fn name(&self) -> &str {
         "rejected-stage6-mock"
     }
@@ -2508,7 +2503,7 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for RejectedStage6Llm {
     async fn complete_json(
         &self,
         _prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         let n = {
             let mut c = self.call_count.lock().unwrap();
             *c += 1;
@@ -2523,11 +2518,9 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for RejectedStage6Llm {
         .bind(self.synthesis_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(
-            |e| epigraph_cli::enrichment::llm_client::LlmError::RequestFailed {
-                message: format!("RejectedStage6Llm db query: {e}"),
-            },
-        )?;
+        .map_err(|e| epigraph_interfaces::LlmError::RequestFailed {
+            message: format!("RejectedStage6Llm db query: {e}"),
+        })?;
 
         let n_clusters = rows.len() as u32;
         if n_clusters == 0 {
@@ -2603,7 +2596,7 @@ impl std::fmt::Debug for LiveStage5Llm {
 }
 
 #[async_trait]
-impl epigraph_cli::enrichment::llm_client::LlmProvider for LiveStage5Llm {
+impl epigraph_interfaces::LlmProvider for LiveStage5Llm {
     fn name(&self) -> &str {
         "live-stage5-mock"
     }
@@ -2615,7 +2608,7 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for LiveStage5Llm {
     async fn complete_json(
         &self,
         _prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         // Bump call count first so we know which stage we're servicing.
         let n = {
             let mut c = self.call_count.lock().unwrap();
@@ -2637,11 +2630,9 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for LiveStage5Llm {
         .bind(self.synthesis_id)
         .fetch_all(&self.pool)
         .await
-        .map_err(
-            |e| epigraph_cli::enrichment::llm_client::LlmError::RequestFailed {
-                message: format!("LiveStage5Llm db query: {e}"),
-            },
-        )?;
+        .map_err(|e| epigraph_interfaces::LlmError::RequestFailed {
+            message: format!("LiveStage5Llm db query: {e}"),
+        })?;
 
         // Heuristic: Stage 4 calls happen 1..=N where N == row count.
         // Stage 5 happens at call N+1. Stage 4 responses are per-cluster
@@ -2848,6 +2839,7 @@ async fn build_test_server(pool: PgPool) -> TestServer {
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let state = ElnState {
         db: testdb::app_db_for(&pool).await,
+        record_signer: None,
         blob_dir: std::path::PathBuf::from("/tmp/episcience-test-blobs"),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,

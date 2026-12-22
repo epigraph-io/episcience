@@ -3,7 +3,7 @@
 //! `catalog::DEFINERS` (brief 7.4), each owned by the kernel maintenance
 //! role, with `search_path` pinned and EXECUTE held by exactly its one role;
 //! no trigger on an EpiScience table runs a definer other than the
-//! statement-level propagation. `verify` also refuses row security that is
+//! statement-level propagations. `verify` also refuses row security that is
 //! not enabled and forced, table ACLs that differ from the grant matrix, a
 //! ledger schema that grants anything, and a sentinel-owned row.
 mod support;
@@ -32,6 +32,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
             "episcience_maint_unpublishable_public",
             "episcience_members_all_public",
             "episcience_owner_worklist",
+            "episcience_propagate_blob_tenancy",
             "episcience_propagate_parent_tenancy",
             "episcience_queue_claim",
             "episcience_queue_finish",

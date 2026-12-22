@@ -7,12 +7,13 @@ license.workspace = true
 description = "EpiScience ELN domain models — samples, protocols, notebook entries"
 
 [features]
-test-utils = ["dep:epigraph-cli"]
+test-utils = ["dep:epigraph-interfaces"]
 
 [dependencies]
 epigraph-core.workspace = true
 epigraph-crypto.workspace = true
-epigraph-cli = { workspace = true, optional = true }
+# The LLM trait only (`synthesis::mock_llm`); see `[features]`.
+epigraph-interfaces = { workspace = true, optional = true }
 epigraph-engine.workspace = true
 epigraph-embeddings.workspace = true
 serde.workspace = true
@@ -26,11 +27,11 @@ regex.workspace = true
 hex = "0.4"
 
 [dev-dependencies]
-# `synthesis::mock_llm` (gated by `test-utils`) imports the cli LlmClient, and
+# `synthesis::mock_llm` (gated by `test-utils`) imports the kernel `LlmProvider`, and
 # its inline `#[cfg(test)] mod tests` block exercises that wrapper at unit-test
 # time. Pipeline integration tests live in `episcience-db` since Stage 2+ need
 # DB persistence calls; the dev-dep here is purely for the mock_llm unit tests.
-epigraph-cli.workspace = true
+epigraph-interfaces.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread"] }
 async-trait.workspace = true
 # Property-based tests for `synthesis` data types (Phase 5 Task 5.1):

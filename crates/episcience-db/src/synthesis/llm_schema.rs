@@ -1,7 +1,6 @@
 //! The JSON Schemas the synthesis pipeline's LLM stages pass to
 //! `LlmProvider::complete_json_schema` (the kernel trait,
-//! `epigraph_interfaces::LlmProvider`, re-exported by
-//! `epigraph_cli::enrichment::llm_client`).
+//! `epigraph_interfaces::LlmProvider`).
 //!
 //! A provider that can constrain its answer to a schema (the `claude -p
 //! --json-schema` CLI) overrides that method and enforces it; the kernel's

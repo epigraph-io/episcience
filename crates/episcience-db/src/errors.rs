@@ -11,6 +11,11 @@ pub enum DbError {
     #[error("Constraint violation: {0}")]
     Constraint(String),
 
+    /// The request is well formed but what is already stored rules it out. The
+    /// text reaches the caller.
+    #[error("{0}")]
+    Conflict(String),
+
     #[error("IO error: {0}")]
     Io(String),
 

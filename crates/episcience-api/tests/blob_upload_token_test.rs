@@ -17,6 +17,7 @@ mod token;
 
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::StatusCode;
+use axum_test::multipart::{MultipartForm, Part};
 use axum_test::{TestResponse, TestServer};
 use epigraph_crypto::ContentHasher;
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
@@ -57,6 +58,7 @@ fn eln_state(pool_db: episcience_db::tenancy::EpiscienceDb, blob_dir: &Path) -> 
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     ElnState {
         db: pool_db,
+        record_signer: None,
         blob_dir: blob_dir.to_path_buf(),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,
@@ -70,6 +72,7 @@ async fn rest(pool: &PgPool, blob_dir: &Path) -> TestServer {
     TestServer::new(episcience_api::create_router_with_uploads(
         state,
         Some(key()),
+        None,
     ))
     .expect("build TestServer")
 }
@@ -101,6 +104,8 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 owner_id: None,
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+                token_jti: None,
+                token_exp: None,
             },
         )
         .await
@@ -144,6 +149,8 @@ fn grant(agent: Uuid, sample: Option<Uuid>, bytes: &[u8], ttl: i64) -> UploadGra
         blob_id: Uuid::now_v7(),
         agent_id: agent,
         sample_id: sample,
+        owner_group_id: None,
+        visibility: None,
         sha256: sha256_hex(bytes),
         size_bytes: bytes.len() as u64,
         exp: now() + ttl,
@@ -462,6 +469,7 @@ async fn the_size_cap_is_max_upload_bytes_not_axums_default() {
     let server = TestServer::new(episcience_api::create_router_with_uploads(
         state,
         Some(key()),
+        None,
     ))
     .unwrap();
     let h1 = principal(&db.admin, "h1").await;
@@ -686,4 +694,203 @@ async fn upload_mode_refusals() {
     );
     assert_eq!(stored["size_bytes"], json!(5));
     assert_eq!(rows_by(&db.admin, h1.agent).await, 1);
+}
+
+/// The four ways a blob is stored, by the caller `who`, with the tenancy the
+/// request names. The answer is the stored blob's id, or the refusal's text.
+struct Paths {
+    db: TestDb,
+    blobs: tempfile::TempDir,
+    server: TestServer,
+    tool: EpiscienceServer,
+    who: Principal,
+}
+
+const PATHS: [&str; 5] = [
+    "multipart",
+    "external",
+    "mcp inline",
+    "mcp upload",
+    "mcp external",
+];
+
+impl Paths {
+    async fn store(
+        &self,
+        path: &str,
+        sample: Option<Uuid>,
+        visibility: Option<&str>,
+        group: Option<Uuid>,
+    ) -> Result<Uuid, String> {
+        let bytes = Uuid::now_v7().as_bytes().to_vec();
+        let caller = as_caller(&self.tool, self.who.agent).await;
+        let uri = format!("pvc://vol/{}", Uuid::now_v7());
+        let sha = sha256_hex(&bytes);
+        let (hn, hv) = bearer(self.who.agent);
+        let rest = |r: TestResponse| {
+            if r.status_code() == StatusCode::OK {
+                Ok(r.json::<Value>()["id"].as_str().unwrap().parse().unwrap())
+            } else {
+                Err(format!("{} {}", r.status_code().as_u16(), r.text()))
+            }
+        };
+        let args = AttachBlobArgs {
+            visibility: visibility.map(Into::into),
+            owner_group_id: group,
+            ..upload_args(&bytes, sample)
+        };
+        match path {
+            "multipart" => {
+                let mut form =
+                    MultipartForm::new().add_part("file", Part::bytes(bytes).file_name("a.bin"));
+                for (k, v) in [
+                    ("sample_id", sample.map(|s| s.to_string())),
+                    ("visibility", visibility.map(Into::into)),
+                    ("owner_group_id", group.map(|g| g.to_string())),
+                ] {
+                    if let Some(v) = v {
+                        form = form.add_text(k, v);
+                    }
+                }
+                let r = self.server.post("/api/v1/eln/blobs");
+                rest(r.add_header(hn, hv).multipart(form).await)
+            }
+            "external" => {
+                let r = self.server.post("/api/v1/eln/blobs/external");
+                rest(
+                    r.add_header(hn, hv)
+                        .json(&json!({
+                            "filename": "a.bin", "size_bytes": 16, "content_hash": sha,
+                            "hash_algorithm": "sha256", "location_uri": uri,
+                            "sample_id": sample, "visibility": visibility,
+                            "owner_group_id": group,
+                        }))
+                        .await,
+                )
+            }
+            "mcp inline" => {
+                use base64::Engine;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                let args = AttachBlobArgs {
+                    file_bytes_base64: Some(b64),
+                    ..args
+                };
+                let r = self.tool.attach_blob(Parameters(args), caller).await;
+                r.map(|r| body_json(&r)["id"].as_str().unwrap().parse().unwrap())
+                    .map_err(|e| e.message.to_string())
+            }
+            "mcp upload" => {
+                let r = self.tool.attach_blob(Parameters(args), caller).await;
+                let issued = body_json(&r.map_err(|e| e.message.to_string())?);
+                let token = issued["token"].as_str().unwrap();
+                let stored = rest(put(&self.server, self.who.agent, token, &bytes).await)?;
+                let (group, visibility) = self.pair(stored).await;
+                assert_eq!(issued["owner_group_id"], json!(group), "announced group");
+                assert_eq!(issued["visibility"], json!(visibility), "announced");
+                Ok(stored)
+            }
+            "mcp external" => {
+                let args = serde_json::from_value(json!({
+                    "filename": "a.bin", "size_bytes": 16, "content_hash": sha,
+                    "hash_algorithm": "sha256", "location_uri": uri,
+                    "sample_id": sample, "visibility": visibility, "owner_group_id": group,
+                }))
+                .expect("args");
+                let r = self
+                    .tool
+                    .register_external_blob(Parameters(args), caller)
+                    .await;
+                r.map(|r| body_json(&r)["id"].as_str().unwrap().parse().unwrap())
+                    .map_err(|e| e.message.to_string())
+            }
+            other => panic!("unknown path {other}"),
+        }
+    }
+
+    /// The stored pair, read on the admin pool.
+    async fn pair(&self, id: Uuid) -> (Uuid, String) {
+        sqlx::query_as("SELECT owner_group_id, visibility::text FROM blobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&self.db.admin)
+            .await
+            .expect("blob row")
+    }
+
+    async fn read_status(&self, who: Uuid, id: Uuid) -> StatusCode {
+        let (n, v) = bearer(who);
+        let r = self.server.get(&format!("/api/v1/eln/blobs/{id}"));
+        r.add_header(n, v).await.status_code()
+    }
+}
+
+/// Every path stores the tenancy the request asked for or refuses the
+/// request; none answers a `group` request with a public blob. The default is
+/// still `public`. A blob on a sample takes the sample's pair: `group` on a
+/// public sample is refused, `public` on a group sample is `group`.
+/// Kills: a path that ignores `visibility` or `owner_group_id` (the field
+/// parsed but not passed on, or dropped from the upload grant), and one that
+/// stores a wider blob than was asked for.
+#[tokio::test]
+async fn every_path_honours_or_refuses_the_requested_tenancy() {
+    let (db, blobs, server, h1, h2) = setup().await;
+    let tool = mcp(&db.admin, blobs.path(), true).await;
+    let public = seed_sample(&db.admin, h1.agent, h1.personal_group, "public").await;
+    let grouped = seed_sample(&db.admin, h1.agent, h1.personal_group, "group").await;
+    let (mine, stranger) = (h1.personal_group, h2.agent);
+    let theirs = h2.personal_group;
+    let me = h1.agent;
+    let p = Paths {
+        db,
+        blobs,
+        server,
+        tool,
+        who: h1,
+    };
+    for path in PATHS {
+        // Without a sample.
+        let id = p.store(path, None, Some("group"), None).await.expect(path);
+        assert_eq!(p.pair(id).await, (mine, "group".into()), "{path}");
+        assert_eq!(p.read_status(me, id).await, StatusCode::OK, "{path}");
+        assert_eq!(
+            p.read_status(stranger, id).await,
+            StatusCode::NOT_FOUND,
+            "{path}"
+        );
+        let id = p
+            .store(path, None, Some("private"), Some(mine))
+            .await
+            .expect(path);
+        assert_eq!(p.pair(id).await, (mine, "group".into()), "{path}");
+        let id = p.store(path, None, None, None).await.expect(path);
+        assert_eq!(p.pair(id).await, (mine, "public".into()), "{path}");
+        assert_eq!(p.read_status(stranger, id).await, StatusCode::OK, "{path}");
+
+        // On a sample.
+        for asked in [None, Some("public"), Some("group")] {
+            let id = p.store(path, Some(grouped), asked, None).await.expect(path);
+            assert_eq!(p.pair(id).await, (mine, "group".into()), "{path} {asked:?}");
+        }
+
+        // Refused, with nothing stored.
+        let before = rows_by(&p.db.admin, me).await;
+        for (sample, visibility, group, says) in [
+            (Some(public), Some("group"), None, "public sample"),
+            (Some(grouped), None, Some(theirs), "sample's group"),
+            (None, Some("group"), Some(theirs), "owner_group_id"),
+            (None, Some("shared"), None, "retired"),
+        ] {
+            let e = p
+                .store(path, sample, visibility, group)
+                .await
+                .expect_err(path);
+            assert!(e.contains(says), "{path}: {e}");
+        }
+        for unknown in ["Group", "secret", ""] {
+            p.store(path, None, Some(unknown), None)
+                .await
+                .expect_err(path);
+        }
+        assert_eq!(rows_by(&p.db.admin, me).await, before, "{path}");
+    }
+    assert!(p.blobs.path().exists());
 }

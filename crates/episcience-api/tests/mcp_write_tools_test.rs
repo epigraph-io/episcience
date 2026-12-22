@@ -78,12 +78,15 @@ async fn build_server(pool: PgPool) -> (EpiscienceServer, AgentSigner, Uuid, Tem
     let embedder: Arc<dyn EmbeddingService> = mock;
 
     let blob_dir = TempDir::new().expect("create temp blob dir");
+    let db = testdb::app_db_for(&pool).await;
+    let record_signer = testdb::record_signer(&db).await;
     let server = EpiscienceServer::new(
-        testdb::app_db_for(&pool).await,
+        db,
         embedder,
         blob_dir.path().to_path_buf(),
         25 * 1024 * 1024,
-    );
+    )
+    .with_record_signer(record_signer);
     (server, signer, agent_id, blob_dir)
 }
 
@@ -100,6 +103,8 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 owner_id: None,
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+                token_jti: None,
+                token_exp: None,
             },
         )
         .await
@@ -505,6 +510,8 @@ async fn attach_blob_stores_payload_and_row() {
     let result = server
         .attach_blob(
             Parameters(AttachBlobArgs {
+                visibility: None,
+                owner_group_id: None,
                 file_bytes_base64: Some(payload_b64),
                 content_hash: None,
                 size_bytes: None,
@@ -627,6 +634,8 @@ async fn e2e_eln_turn_through_mcp_only() {
     let blob_result = server
         .attach_blob(
             Parameters(AttachBlobArgs {
+                visibility: None,
+                owner_group_id: None,
                 file_bytes_base64: Some(BASE64_STANDARD.encode(&payload)),
                 content_hash: None,
                 size_bytes: None,

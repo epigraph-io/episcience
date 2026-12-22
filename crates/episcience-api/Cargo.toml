@@ -35,7 +35,11 @@ ed25519-dalek.workspace = true
 epigraph-db.workspace = true
 epigraph-auth.workspace = true
 epigraph-jobs.workspace = true
-epigraph-cli.workspace = true
+# The LLM trait and error, and (feature `llm`) the kernel's concrete clients
+# (`providers.rs`). Nothing else of epigraph-service is used here: kernel DATA
+# access must not grow through this link (docs/kernel-pin.md).
+epigraph-interfaces.workspace = true
+epigraph-service.workspace = true
 epigraph-embeddings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -66,6 +70,9 @@ sha2 = "0.10"
 # Streams the out-of-band upload body (routes/blobs.rs); was a dev-dependency.
 futures-util = "0.3"
 printpdf.workspace = true
+# Glyph coverage and widths of the embedded PDF fonts (pdf_text.rs). Already in
+# the lockfile through printpdf, at the version it uses.
+ttf-parser = "0.19"
 async-trait.workspace = true
 base64 = { workspace = true }
 # Private (0700) per-call working directory for the `claude -p` child

@@ -40,9 +40,9 @@ use episcience_db::SynthesisPipeline;
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
+use epigraph_interfaces::{LlmError, LlmProvider};
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Test doubles

@@ -150,8 +150,8 @@ and bound to the calling principal, never consulted for access.
 | Class | Tables | Pair |
 |---|---|---|
 | ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
-| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample | always the parent's; follows the parent (propagation) |
-| CLAIM-ATTACH | membership, `sample_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample takes public claims only |
+| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation) |
+| CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only. That `attach_figure` and its upload take a public claim only from a caller who may write the claim's owner group is a rule of the application (`figures.rs::refuse_another_teams_public_claim`), not of the database |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |
 
 Row guards (5035) are SECURITY INVOKER and fire in name order: require /
@@ -197,7 +197,8 @@ or `R`) against the signer's registered signing key (`agents.key_kind =
 
 ## Row security and the definer set (migrations 5036, 5037)
 
-5036 enables AND forces row level security on all 14 tables. Every policy
+5036 enables AND forces row level security on the 14 tables of the baseline,
+and 5045 on the fifteenth, `blob_claims`. Every policy
 opens with the kernel's two bypass arms (`epigraph_bypass()`,
 `epigraph_definer_bypass()`), so the migration owner and the
 maintenance-owned definers pass, and calls no function outside the
@@ -205,14 +206,14 @@ contract-v1 helpers.
 
 | Kind | Tables | Policies |
 |---|---|---|
-| T-PUB | the ten ownership tables (`syntheses`, `samples`, `protocols`, `blobs`, the synthesis children except the job, `sample_claims`) | `<t>_tenancy` FOR ALL: read = public OR owned by a session group (the kernel viewer's order, so `/* {VISIBILITY:x} */` splices read the same rows); write = owned by a WRITABLE group. RESTRICTIVE `<t>_update_owner` and `<t>_delete_owner`: changing or removing a row needs write access to its current owner (a public row is readable by all, editable by its owners only) |
+| T-PUB | the eleven ownership tables (`syntheses`, `samples`, `protocols`, `blobs`, the synthesis children except the job, `sample_claims`, `blob_claims`) | `<t>_tenancy` FOR ALL: read = public OR owned by a session group (the kernel viewer's order, so `/* {VISIBILITY:x} */` splices read the same rows); write = owned by a WRITABLE group. RESTRICTIVE `<t>_update_owner` and `<t>_delete_owner`: changing or removing a row needs write access to its current owner (a public row is readable by all, editable by its owners only) |
 | T-PRIV | `synthesis_jobs` | read = owned by a session group (no public arm); insert = writable group AND the job acts as the session principal; UPDATE / DELETE: bypass arms only (the queue definers) |
 | T-APPEND | `countersignatures` | read and insert as T-PUB; UPDATE / DELETE: bypass arms only |
 | T-CTRL | `synthesis_shares`, `episcience_worker_state` | one FOR ALL policy, bypass arms only |
-| R | `synthesis_claim_membership`, `sample_claims`, `countersignatures`, `synthesis_provo_edges` (claim targets) | RESTRICTIVE `<t>_claim_visible`: the cited claim must be readable under the SESSION's own row security on `claims`, so a claim narrowed out of a reader's reach hides every row citing it at once |
+| R | `synthesis_claim_membership`, `sample_claims`, `blob_claims`, `countersignatures`, `synthesis_provo_edges` (claim targets) | RESTRICTIVE `<t>_claim_visible`: the cited claim must be readable under the SESSION's own row security on `claims`, so a claim narrowed out of a reader's reach hides every row citing it at once |
 
 Every write names a principal: a statement-level guard (`tenancy_05_principal`,
-SECURITY INVOKER) refuses (42501) any INSERT, UPDATE or DELETE on the 12
+SECURITY INVOKER) refuses (42501) any INSERT, UPDATE or DELETE on the 13
 tenancy tables by a non-privileged session that carries no principal, before
 any row is considered. Row security alone would let a session holding groups
 but no principal write by group, and would turn an unstamped UPDATE or DELETE
@@ -229,13 +230,13 @@ answers as for a row with no members, so it says nothing about rows the
 caller cannot read). The parent and prerequisite halves stay on the
 session's rows.
 
-Grant matrix (every other grantee holds nothing on the 14; the kernel's
+Grant matrix (every other grantee holds nothing on the 15; the kernel's
 default privileges are revoked first):
 
 | Tables | kernel app role | `episcience_rw` | kernel maintenance |
 |---|---|---|---|
 | the kept-SELECT set (the EpiScience tables the kernel's entity registry names; today `syntheses`) | SELECT | as below | as below |
-| the ten ownership tables | none (except kept-SELECT) | S, I, U, D | S, I, U, D |
+| the eleven ownership tables | none (except kept-SELECT) | S, I, U, D | S, I, U, D |
 | `synthesis_jobs`, `countersignatures` | none | S, I | S, I, U, D |
 | the two frozen tables | none | none | S, I, U, D |
 
@@ -248,6 +249,7 @@ revoked from PUBLIC and granted to exactly one role):
 |---|---|---|---|
 | `episcience_maint_backfill_owners`, `episcience_maint_backfill_reverse` | 5034 | `episcience_maint_ops` | the one-shot legacy re-own and its manifest-bound reverse |
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
+| `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
 | `episcience_queue_claim`, `_finish`, `_retry` | 5037 | `episcience_queue` | take the next due job (`SKIP LOCKED`); `running -> complete / failed`; `running -> queued` later, within the attempt limit; never a second job row |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
@@ -300,7 +302,7 @@ countersignature of the same claim carries), listing every finding.
 writer left out (rows written before 5037, by the previous binary while it
 still runs, or in an `e1e-undo` window); it runs as the migration owner
 because the hash is computed outside SQL.
-5036 to 5043 set a transaction-local lock timeout: on a busy table they give
+5036 to 5045 set a transaction-local lock timeout: on a busy table they give
 up (nothing applied) instead of queueing the service behind them; re-run. Ratchets R1-R5
 (`crates/episcience-db/tests/{tenancy_coverage,owner_scoped_writes,policy_arms,privilege_matrix,definers}.rs`)
 pin the same model from the tests' side; a future EpiScience table must be
@@ -309,7 +311,8 @@ fail.
 
 The running processes are still privileged until they move to their own
 logins, so row security changes nothing for them yet; the kernel application
-role loses write access to the 14 tables. `docs/runbooks/episcience-rls-undo.sql`
+role loses write access to the 14 baseline tables (the undo leaves
+`blob_claims` under row security). `docs/runbooks/episcience-rls-undo.sql`
 (row security off, pre-5036 grants back; refuses while an EpiScience login is
 connected) and `episcience-rls-redo.sql` are the tested compensating pair.
 Further back, `docs/runbooks/e1e-undo.sql` removes 5037 and 5036 entirely
@@ -351,6 +354,14 @@ every write route and MCP write tool goes through the stamped transaction
   observation's `agent_id`) are optional: absent means the caller; present
   and different is 403. A countersignature's `signer_id` is not an identity
   field: it names the key that signed, which may differ from the recorder.
+- **An observation's evidence is as private as its sample.** Evidence takes
+  its claim's visibility, and an observation's evidence names the sample and
+  the observer, so an observation of a `group` sample reuses only a claim of
+  that same group. A public claim with the same text is not reused: the group
+  gets its own claim. This holds until the claim is published: the kernel's
+  `epigraph_publicize_claims` makes the claim's evidence public with it, so
+  publishing an observation's claim also publishes who observed it and the id
+  of the sample. The sample itself stays `group`.
 - **Boot refusals** (both binaries): `DATABASE_URL` is read from the unit
   environment only (no `.env` file); a privileged DSN variable in the
   environment (`MAINTENANCE_DATABASE_URL`,
@@ -391,7 +402,7 @@ it.
 
 | Residual | Effect | Closed by |
 |---|---|---|
-| Revocation lag (B-S1) | narrowed: an ACCESS token revoked at the kernel (`POST /oauth/revoke` with that token, which puts its `jti` on kernel migration 141's denylist) is refused by both EpiScience listeners from its next request (401; 503 while the denylist cannot be read; the boot probe's C15 refuses to start on a kernel without the denylist or without the application role's SELECT on it). Revoking only the refresh token, or retiring the client, revokes no access token already issued: those keep working at EpiScience until their expiry (at most one hour). On the MCP listener, `tools/call` accepts only `aud = episcience` tokens by default (`mcp/http.rs` `EXTENSION_AUDIENCE`; 2f3b6a0, #78): the kernel gateway obtains one per call through the kernel's RFC 8693 token-exchange grant, which refuses a subject token whose `jti` is on the denylist or whose client is no longer active and mints the token for at most 5 minutes (its own `jti`): an access-token revocation or a client that is retired or suspended therefore reaches `tools/call` at the next exchange, and an exchanged token already issued within 5 minutes. Revoking only the refresh token leaves the subject access token exchangeable, so on `tools/call` too it keeps working until its expiry (at most one hour). Kernel-audience tokens still initialize and list tools there, and reach `tools/call` while the deploy-transition switch `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` is set. The REST listener accepts only the kernel audience (`middleware.rs` `EXPECTED_AUDIENCE` = `epigraph-api`) and keeps the up-to-one-hour window of a kernel token: ACCEPTED, as on the kernel itself (backlog 3f5f5b16) | REST requiring an audience-scoped EpiScience token (not planned) |
+| Revocation lag (B-S1) | narrowed: an ACCESS token revoked at the kernel (`POST /oauth/revoke` with that token, which puts its `jti` on kernel migration 141's denylist) is refused by both EpiScience listeners from its next request (401; 503 while the denylist cannot be read; the boot probe's C15 refuses to start on a kernel without the denylist or without the application role's SELECT on it). Revoking only the refresh token, or retiring the client, revokes no access token already issued: those keep working at EpiScience until their expiry (at most one hour). On the MCP listener, `tools/call` accepts only `aud = episcience` tokens by default (`mcp/http.rs` `EXTENSION_AUDIENCE`; 2f3b6a0, #78): the kernel gateway obtains one per call through the kernel's RFC 8693 token-exchange grant, which refuses a subject token whose `jti` is on the denylist or whose client is no longer active and mints the token for at most 5 minutes (its own `jti`): an access-token revocation or a client that is retired or suspended therefore reaches `tools/call` at the next exchange, and an exchanged token already issued within 5 minutes (a figure token issued under one ends no later than it does). Revoking only the refresh token leaves the subject access token exchangeable, so on `tools/call` too it keeps working until its expiry (at most one hour). Kernel-audience tokens still initialize and list tools there, and reach `tools/call` while the deploy-transition switch `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` is set. The REST listener accepts only the kernel audience (`middleware.rs` `EXPECTED_AUDIENCE` = `epigraph-api`) and keeps the up-to-one-hour window of a kernel token: ACCEPTED, as on the kernel itself (backlog 3f5f5b16) | REST requiring an audience-scoped EpiScience token (not planned) |
 | Application-asserted session settings (B-S3) | the database-side principal checks catch EpiScience bugs; a compromised application or worker login could stamp any group on kernel tables. Only the maintenance login is narrow | not closable by EpiScience alone (kernel design) |
 | Shared token secret | EpiScience verifies kernel tokens by the kernel's JWK Set (`EPIGRAPH_JWT_JWKS`, its Ed25519 public keys: verify-only, it can mint nothing) and also accepts any HS256 token signed with the shared secret (`EPIGRAPH_JWT_SECRET`) while the accept window is open (87c47c3, #89; backlog 1a8bde83). The window is kept for tokens minted before the kernel signed EdDSA, but nothing checks when a token was minted: a holder of the secret can mint tokens, with either audience, that both listeners accept until the secret is removed. Until the JWK Set is configured the shared secret alone is the verifier. The tenancy series confines the secret to the server and MCP units' environment | retiring the HS256 accept window: an operator removes `EPIGRAPH_JWT_SECRET` from both units once the JWK Set is configured and the tokens minted under the secret have expired (then rotates it on the kernel; `docs/deploy.md`) |
 | Narrowing lag (RS4 class) | a public synthesis or sample whose input is narrowed out of band stays public until the narrowing sweep runs (the maintenance timer, every 2 minutes, from the worker split); text already copied into a narrative is not retracted | by design (privatization is not retroactive) |
@@ -407,10 +418,12 @@ it.
 | Edges of a failed attempt | a retried job re-plans its stage-6 outbox from scratch: every unwritten row of the earlier attempt that the principal's session can see, pending or deferred, is discarded. A row naming a claim that has left the principal's reach survives the replan unseen (row security filters the DELETE), but it is never written: before writing or deferring anything, the in-process writer discards every unwritten row whose claim no cluster of the synthesis cites, the first time a session can see the row (rows accumulated before the replan rule are discarded the same way). A kernel PROV edge that the earlier attempt already WROTE for a claim the retry no longer cites stays (it names the synthesis and a public claim; the application role cannot delete kernel edges) | by design (kernel rows; admin-only removal) |
 | Membership rows hidden from a retry | stage 2's membership replace runs on the same row-secured session, so a membership row naming a claim that has left the principal's reach survives a retry unseen. While hidden it makes the synthesis non-publishable (the publishability rule counts every membership row: fails safe, the synthesis completes `group`); if the claim becomes readable again, the row reappears in the synthesis' membership although the narrative no longer cites the claim. No kernel edge follows from it (the writer checks the clusters) | a maintenance-owned discard of a synthesis' hidden derived rows, if the stale member matters |
 | Legacy PROV edges | kernel PROV edges written before the tenancy series are world-owned and unsigned | not re-owned (kernel rows) |
+| Figures of a narrowed claim | a public blob linked to a public claim (`attach_figure`) stays public when the claim is later narrowed: the link disappears at once for everyone who cannot read the claim (the claim-visible policy), but a caller who already holds the blob's id can still read the file | by design (privatization is not retroactive); a file on public claims is public only when the caller asks for it (`visibility`, no default) |
+| Figure token as a credential | whoever holds a figure token can upload, without an access token, the files it lists (by SHA-256 and size) onto the claims it lists, as the agent it was issued to. It has no revocation of its own: it lives at most 10 minutes and ends no later than the access token it was issued under. The agent's write access is decided again at the upload, and the file is refused (409) when the claims no longer give it the owner and visibility it was announced with | by design (an MCP session holds no token the REST API accepts); off unless `EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY` is set (its own key, not the blob upload key; its holder can sign for any agent) |
 | Blob hash oracle | the content-addressed blob store reveals whether content with a given hash exists | open |
-| External blob locations | an external blob's `location_uri` is part of its row, so every reader of the blob sees it (metadata, the `/download` answer): for a PUBLIC external blob, or one on a public sample, that is every token holder, and the URI can name an instrument host, a volume or a bucket | by design (the location is what the blob is); register a blob whose location names infrastructure as `group`, or behind a sample that is not public |
+| External blob locations | an external blob's `location_uri` is part of its row, so every reader of the blob sees it (metadata, the `/download` answer): for a PUBLIC external blob, or one on a public sample, that is every token holder, and the URI can name an instrument host, a volume or a bucket | by design (the location is what the blob is); register a blob whose location names infrastructure with `visibility: group`, or on a sample that is `group` |
 | Self-attested external verification | any writer of an external blob's owner group may post an observation (`POST /api/v1/eln/blobs/{id}/verification`), including the agent that registered it, with no access to the store; the server only compares the posted hash with the row's. `GET .../verify` therefore never answers `integrity_ok` for an external blob (always null: the server re-hashed nothing) and shows the attestation instead: `verify_status`, `last_verified_by`, `uploader_id` and `self_attested` | accepted (operator 2026-11-17, backlog b7a15c4f): `integrity_ok` is never set for external blobs; a consumer that needs an independent attestation checks `self_attested` and `last_verified_by` |
-| Kernel foreign keys (RS6) | `countersignatures.claim_id` (RESTRICT) and `sample_claims` (CASCADE) reference kernel claims | open |
+| Kernel foreign keys (RS6) | `countersignatures.claim_id` (RESTRICT) and `sample_claims` and `blob_claims` (CASCADE) reference kernel claims | open |
 | Public-only seeding | until the engine offers connection-scoped reads, the worker seeds and scores public claims only, so a principal's private claims do not join their new syntheses (fails safe). A wiki article's theme seed is public-only too, so `wiki_generate_article` counts only a theme's public members | kernel engine stamped reads, then the EpiScience follow-up (including widening the wiki gate in `KernelClaimRepository::theme_for_wiki_as`, whose doc gives the predicate) |
 | Recall audit rows | the kernel's pool-based recall entry point writes an instance-wide audit row carrying the query text and the returned claim ids | the same follow-up (stage 1 on the connection-scoped recall) |
 | Suspended-client jobs | jobs already queued by a since-suspended OAuth client run until the job age cap (24 hours) | the age cap |

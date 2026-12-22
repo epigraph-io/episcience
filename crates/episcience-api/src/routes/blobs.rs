@@ -11,7 +11,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::auth::tenancy::bound_identity;
+use crate::auth::tenancy::{bound_identity, RequestedOwnership, RequestedVisibility};
 use crate::auth::upload_token::{UploadTokenKey, UPLOAD_PATH, UPLOAD_TOKEN_HEADER};
 use crate::errors::ApiError;
 use crate::middleware::{AuthContext, CallerViewer};
@@ -32,7 +32,7 @@ pub fn upload_body_limit(max_upload_bytes: usize) -> DefaultBodyLimit {
     DefaultBodyLimit::max(max_upload_bytes.saturating_add(MULTIPART_OVERHEAD_BYTES))
 }
 
-fn stage_error(e: BlobStageError) -> ApiError {
+pub(crate) fn stage_error(e: BlobStageError) -> ApiError {
     match e {
         BlobStageError::TooLarge { .. } => ApiError::Validation(e.to_string()),
         BlobStageError::HashMismatch { .. } => ApiError::Conflict(e.to_string()),
@@ -63,7 +63,7 @@ pub async fn stage_file_field(
 }
 
 /// Cap on each non-file multipart field (`content_hash`, `uploader_id`,
-/// `sample_id`, `labels`, `properties`). The route's body limit is sized for
+/// `sample_id`, `owner_group_id`, `visibility`, `labels`, `properties`). The route's body limit is sized for
 /// the file, so without this a body with no file could hold ~`max_upload_bytes`
 /// of `labels` or `properties` in memory, and then expand it further when
 /// splitting or parsing it.
@@ -109,8 +109,9 @@ fn parse_declared_hash(text: &str) -> Result<[u8; 32], ApiError> {
 //
 // Fields: `file` (required, capped at `max_upload_bytes` as it streams),
 // `content_hash` (optional: the BLAKE3 the uploader expects, 64 hex; 409 when
-// the received bytes differ), `uploader_id`, `sample_id`, `labels`,
-// `properties` (each capped at `MAX_TEXT_FIELD_BYTES`).
+// the received bytes differ), `uploader_id`, `sample_id`, `owner_group_id`,
+// `visibility` (`public`, the default, or `group`; see `blob_ownership`),
+// `labels`, `properties` (each capped at `MAX_TEXT_FIELD_BYTES`).
 
 async fn upload_blob(
     State(state): State<ElnState>,
@@ -124,6 +125,8 @@ async fn upload_blob(
     let mut mime_type: Option<String> = None;
     let mut uploader_id: Option<Uuid> = None;
     let mut sample_id: Option<Uuid> = None;
+    let mut owner_group_id: Option<Uuid> = None;
+    let mut visibility: Option<String> = None;
     let mut labels: Vec<String> = Vec::new();
     let mut properties: serde_json::Value = serde_json::Value::Object(Default::default());
 
@@ -164,6 +167,18 @@ async fn upload_blob(
                         })?);
                 }
             }
+            "owner_group_id" => {
+                let text =
+                    read_text_field(&mut field, "owner_group_id", MAX_TEXT_FIELD_BYTES).await?;
+                owner_group_id =
+                    Some(text.trim().parse::<Uuid>().map_err(|e| {
+                        ApiError::Validation(format!("invalid owner_group_id: {e}"))
+                    })?);
+            }
+            "visibility" => {
+                let text = read_text_field(&mut field, "visibility", MAX_TEXT_FIELD_BYTES).await?;
+                visibility = Some(text.trim().to_string());
+            }
             "labels" => {
                 let text = read_text_field(&mut field, "labels", MAX_TEXT_FIELD_BYTES).await?;
                 labels = text
@@ -191,6 +206,7 @@ async fn upload_blob(
         staged.check_declared(&declared).map_err(stage_error)?;
     }
 
+    let requested = RequestedOwnership::parse(owner_group_id, visibility.as_deref())?;
     let fname = filename.unwrap_or_else(|| "unnamed".to_string());
     let mtype = mime_type.unwrap_or_else(|| "application/octet-stream".to_string());
     // Optional: absent means the authenticated caller; different is 403.
@@ -205,7 +221,8 @@ async fn upload_blob(
         }
         None => None,
     };
-    let owner = crate::auth::tenancy::blob_ownership(&mut tx, &viewer, sample.as_ref()).await?;
+    let owner =
+        crate::auth::tenancy::blob_ownership(&mut tx, &viewer, sample.as_ref(), requested).await?;
 
     let blob = BlobRepository::store_staged(
         &mut tx,
@@ -321,7 +338,16 @@ async fn upload_with_token(
         }
         None => None,
     };
-    let owner = crate::auth::tenancy::blob_ownership(&mut tx, &viewer, sample.as_ref()).await?;
+    let owner = crate::auth::tenancy::blob_ownership(
+        &mut tx,
+        &viewer,
+        sample.as_ref(),
+        RequestedOwnership {
+            owner_group_id: grant.owner_group_id,
+            visibility: grant.visibility,
+        },
+    )
+    .await?;
     let blob = BlobRepository::store_staged_with_id(
         &mut tx,
         &state.blob_dir,
@@ -526,6 +552,13 @@ struct RegisterExternalBody {
     uploader_id: Option<Uuid>,
     #[serde(default)]
     sample_id: Option<Uuid>,
+    /// The owning group (one the caller may write); default: the sample's
+    /// group, else the caller's default group.
+    #[serde(default)]
+    owner_group_id: Option<Uuid>,
+    /// `public` (default) or `group`; a blob on a sample takes the sample's.
+    #[serde(default)]
+    visibility: Option<RequestedVisibility>,
     #[serde(default)]
     labels: Vec<String>,
     #[serde(default)]
@@ -549,6 +582,7 @@ async fn register_external_blob(
         &body.location_uri,
     )
     .map_err(ApiError::Validation)?;
+    let requested = RequestedOwnership::new(body.owner_group_id, body.visibility)?;
     let uid = bound_identity("uploader_id", body.uploader_id, auth.agent_id)?;
     let properties = match body.properties {
         None | Some(serde_json::Value::Null) => serde_json::Value::Object(Default::default()),
@@ -564,7 +598,8 @@ async fn register_external_blob(
         }
         None => None,
     };
-    let owner = crate::auth::tenancy::blob_ownership(&mut tx, &viewer, sample.as_ref()).await?;
+    let owner =
+        crate::auth::tenancy::blob_ownership(&mut tx, &viewer, sample.as_ref(), requested).await?;
     let blob = BlobRepository::register_external(
         &mut *tx,
         &NewExternalBlob {

@@ -62,6 +62,43 @@ impl RequestedVisibility {
     }
 }
 
+/// The tenancy a request asked for, before it is checked against the caller's
+/// groups or a parent row. A field the request left out is `None`, never a
+/// default, so that what was asked can be told apart from what applies when
+/// nothing was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestedOwnership {
+    pub owner_group_id: Option<Uuid>,
+    pub visibility: Option<Visibility>,
+}
+
+impl RequestedOwnership {
+    /// # Errors
+    /// 410 for the retired `shared`.
+    pub fn new(
+        owner_group_id: Option<Uuid>,
+        visibility: Option<RequestedVisibility>,
+    ) -> Result<Self, ApiError> {
+        Ok(Self {
+            owner_group_id,
+            visibility: visibility.map(RequestedVisibility::resolve).transpose()?,
+        })
+    }
+
+    /// [`Self::new`] for a surface that carries the visibility as a plain
+    /// string (MCP, multipart).
+    ///
+    /// # Errors
+    /// 422 for an unknown visibility, 410 for the retired `shared`.
+    pub fn parse(owner_group_id: Option<Uuid>, visibility: Option<&str>) -> Result<Self, ApiError> {
+        let visibility = visibility
+            .map(RequestedVisibility::parse)
+            .transpose()
+            .map_err(ApiError::Validation)?;
+        Self::new(owner_group_id, visibility)
+    }
+}
+
 /// A body identity field (`prepared_by`, `authored_by`, `uploader_id`,
 /// `agent_id`): optional, and when present it must be the authenticated
 /// caller (403 otherwise). The database binds the author to the principal
@@ -211,20 +248,40 @@ pub async fn observation_decl(
 }
 
 /// The pair of a blob: a blob attached to a sample takes the sample's pair
-/// (the database enforces the same); an unattached blob is a root, `public`
-/// in the caller's default group.
+/// (the database enforces the same); an unattached blob is a root, taking the
+/// requested pair (`public` and the caller's default group when the request
+/// names none).
+///
+/// A request is never answered with a WIDER blob than it asked for. A `group`
+/// blob on a `public` sample cannot be stored, so it is refused (422), as is
+/// an owner group other than the sample's (403). A `public` blob on a `group`
+/// sample is `group`.
 pub async fn blob_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
     sample: Option<&Sample>,
+    requested: RequestedOwnership,
 ) -> Result<Ownership, ApiError> {
-    match sample {
-        Some(s) => match (s.owner_group_id, s.visibility) {
-            (Some(g), Some(v)) => Ok(Ownership::new(g, v)),
-            _ => Err(ApiError::NotFound(format!("sample {} not found", s.id))),
-        },
-        None => root_ownership(conn, viewer, None, Visibility::Public).await,
+    let Some(s) = sample else {
+        let visibility = requested.visibility.unwrap_or(Visibility::Public);
+        return root_ownership(conn, viewer, requested.owner_group_id, visibility).await;
+    };
+    let (Some(group), Some(visibility)) = (s.owner_group_id, s.visibility) else {
+        return Err(ApiError::NotFound(format!("sample {} not found", s.id)));
+    };
+    if requested.owner_group_id.is_some_and(|g| g != group) {
+        return Err(ApiError::Forbidden(
+            "a blob attached to a sample is owned by the sample's group".into(),
+        ));
     }
+    if requested.visibility == Some(Visibility::Group) && visibility == Visibility::Public {
+        return Err(ApiError::Validation(
+            "a blob attached to a public sample is public: attach it to a group sample, or \
+             store it without a sample, to keep it to the group"
+                .into(),
+        ));
+    }
+    Ok(Ownership::new(group, visibility))
 }
 
 /// The pair of a protocol. A new protocol (a root) takes the requested

@@ -39,6 +39,7 @@ use epigraph_embeddings::EmbeddingService;
 pub mod blobs;
 pub mod countersigns;
 pub mod errors;
+pub mod figures;
 pub mod http;
 pub mod list_countersignatures;
 pub mod observations;
@@ -51,6 +52,7 @@ use crate::auth::scopes::mcp_required_scope;
 use crate::mcp::blobs::{AttachBlobArgs, RegisterExternalBlobArgs};
 use crate::mcp::countersigns::CountersignArgs;
 use crate::mcp::errors::{invalid_request, McpError};
+use crate::mcp::figures::{AttachFigureArgs, ListFiguresArgs};
 use crate::mcp::http::{
     KernelAudienceOnCall, McpCaller, TokenAudience, EXTENSION_AUDIENCE, EXTENSION_AUDIENCE_REQUIRED,
 };
@@ -92,9 +94,16 @@ pub struct EpiscienceServer {
     /// (`EPISCIENCE_UPLOAD_TOKEN_KEY`, the REST server's too). `None`: upload
     /// mode is refused.
     pub(crate) upload_tokens: Option<crate::auth::upload_token::UploadTokenKey>,
+    /// The key `attach_figure` signs figure tokens with
+    /// (`EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY`). `None`: it takes no upload
+    /// figures.
+    pub(crate) figure_tokens: Option<crate::auth::upload_token::FigureTokenKey>,
     /// The REST server's origin for the upload URL
     /// (`EPISCIENCE_UPLOAD_BASE_URL`); `None` returns the path alone.
     pub(crate) upload_base_url: Option<String>,
+    /// Signs the observations `add_observation` records (mirrors
+    /// `ElnState::record_signer`). `None`: the tool refuses.
+    pub(crate) record_signer: Option<episcience_db::RecordSigner>,
 }
 
 #[tool_router]
@@ -117,8 +126,17 @@ impl EpiscienceServer {
             blob_dir,
             max_upload_bytes,
             upload_tokens: None,
+            figure_tokens: None,
             upload_base_url: None,
+            record_signer: None,
         }
+    }
+
+    /// Turn on `add_observation`: records are signed with `signer`.
+    #[must_use]
+    pub fn with_record_signer(mut self, signer: Option<episcience_db::RecordSigner>) -> Self {
+        self.record_signer = signer;
+        self
     }
 
     /// Turn on `attach_blob`'s upload mode: tokens signed with `key` for
@@ -132,6 +150,18 @@ impl EpiscienceServer {
     ) -> Self {
         self.upload_tokens = key;
         self.upload_base_url = base_url.filter(|b| !b.trim().is_empty());
+        self
+    }
+
+    /// Turn on `attach_figure`'s upload figures: tokens signed with `key` for
+    /// `PUT /api/v1/eln/figures/upload` on [`Self::with_upload_tokens`]'s
+    /// base. The REST server must hold the same key.
+    #[must_use]
+    pub fn with_figure_tokens(
+        mut self,
+        key: Option<crate::auth::upload_token::FigureTokenKey>,
+    ) -> Self {
+        self.figure_tokens = key;
         self
     }
 
@@ -252,7 +282,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "Attach a free-text observation claim to an existing sample. Inserts a claims row (truth_value=0.5) + a sample_claims link row in one transaction. The claim's agent_id is the authenticated caller. relationship defaults to 'observation'. Returns {claim_id, sample_id, relationship}."
+        description = "Attach a free-text observation claim to an existing sample. In one transaction, records a claim (truth_value=0.5) authored by the authenticated caller, a signed evidence row naming the observer and the sample, and the sample link; the server signs the claim and the evidence. Repeating the same observation returns the same ids. relationship defaults to 'observation'. Returns {claim_id, evidence_id, sample_id, relationship}."
     )]
     pub async fn add_observation(
         &self,
@@ -288,7 +318,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "Store a content-addressed blob, in one of two modes. INLINE (small files): pass file_bytes_base64; the blob is stored at once and the result is its id + content_hash (BLAKE3 hex). UPLOAD (large files, keeps the bytes out of the conversation): pass content_hash = the file's SHA-256 as 64 hex digits (e.g. from sha256sum) and size_bytes instead of file_bytes_base64; nothing is stored yet, and the result is {upload_url, method: PUT, token_header, token, expires_at, blob_id}. Then send the raw file bytes as the body of an HTTP PUT to upload_url within 9 minutes, with the token in the token_header header and an 'Authorization: Bearer' header carrying an EpiGraph API access token (aud 'epigraph-api', scope claims:write) for the same agent: the REST API does not accept an 'episcience'-audience MCP token (e.g. curl -X PUT -H 'Authorization: Bearer <EpiGraph API access token>' -H 'X-Upload-Token: <token>' --data-binary @file <upload_url>); the PUT stores the blob under blob_id only if the bytes match the declared SHA-256 and size, and returns it (its content_hash is BLAKE3). Repeating the PUT with the same token and bytes returns the same blob. filename, mime_type, sample_id, labels and properties apply in both modes. The blob's uploader_id is the authenticated caller; attaching to a sample needs write access to it (checked again at the PUT). Server enforces EPISCIENCE_MAX_UPLOAD_BYTES on the file size."
+        description = "Store a content-addressed blob, in one of two modes. INLINE (small files): pass file_bytes_base64; the blob is stored at once and the result is its id + content_hash (BLAKE3 hex). UPLOAD (large files, keeps the bytes out of the conversation): pass content_hash = the file's SHA-256 as 64 hex digits (e.g. from sha256sum) and size_bytes instead of file_bytes_base64; nothing is stored yet, and the result is {upload_url, method: PUT, token_header, token, expires_at, blob_id}. Then send the raw file bytes as the body of an HTTP PUT to upload_url within 9 minutes, with the token in the token_header header and an 'Authorization: Bearer' header carrying an EpiGraph API access token (aud 'epigraph-api', scope claims:write) for the same agent: the REST API does not accept an 'episcience'-audience MCP token (e.g. curl -X PUT -H 'Authorization: Bearer <EpiGraph API access token>' -H 'X-Upload-Token: <token>' --data-binary @file <upload_url>); the PUT stores the blob under blob_id only if the bytes match the declared SHA-256 and size, and returns it (its content_hash is BLAKE3). Repeating the PUT with the same token and bytes returns the same blob. filename, mime_type, sample_id, visibility (public, the default, or group), owner_group_id, labels and properties apply in both modes. The blob's uploader_id is the authenticated caller; attaching to a sample needs write access to it (checked again at the PUT). Server enforces EPISCIENCE_MAX_UPLOAD_BYTES on the file size."
     )]
     pub async fn attach_blob(
         &self,
@@ -300,7 +330,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "Register data that stays where it is (an external blob): its location_uri (<scheme>://<location>), its content_hash (64 hex) and hash_algorithm (blake3 or sha256), size_bytes and filename. No bytes are sent. The blob's uploader_id is the authenticated caller. Optionally attach to a sample. A worker with access to the store verifies it later (REST POST /api/v1/eln/blobs/{id}/verification). Returns id + storage + location."
+        description = "Register data that stays where it is (an external blob): its location_uri (<scheme>://<location>), its content_hash (64 hex) and hash_algorithm (blake3 or sha256), size_bytes and filename. No bytes are sent. The blob's uploader_id is the authenticated caller. Optionally attach to a sample. visibility is public (default) or group; location_uri is readable by everyone who can read the blob, so pass group when it names infrastructure. A worker with access to the store verifies it later (REST POST /api/v1/eln/blobs/{id}/verification). Returns id + storage + location."
     )]
     pub async fn register_external_blob(
         &self,
@@ -309,6 +339,32 @@ impl EpiscienceServer {
     ) -> Result<CallToolResult, McpError> {
         let (auth, viewer) = caller(&extensions)?;
         blobs::handle_register_external(self, &auth, &viewer, args).await
+    }
+
+    // ── Figures of existing claims (backlog d2ab4f4e) ────────────────────────
+
+    #[tool(
+        description = "Attach figure images or data files to EXISTING claims (a caption, a paragraph, a finding; paper paragraphs are claims, so pass their claim id). No claim is created. Up to 25 figures per call, all or nothing; each has links [{claim_id, relation: illustrates | is_figure_for | data_for}], optional figure_label, source_page, bounding_box [x0,y0,x1,y1], source_url, and ONE source: blob_id (a stored blob you may write), file_bytes_base64 (small files), or content_hash (the file's SHA-256, 64 hex digits) + size_bytes for upload, which keeps the bytes out of the conversation. For upload figures the result has upload {upload_url, method: PUT, token, expires_at}: before expires_at (at most 9 minutes away, and never later than your session's token) send each file's raw bytes, complete by then, as the body of its own HTTP PUT with the header Authorization: Bearer <token>, the SAME token for all. The token is a secret: keep it off command lines. Write that header line to a file only you can read (umask 077) and run curl -X PUT -H @header.txt --data-binary @figure.png <upload_url>, then delete the header file. The server matches each body to its figure by SHA-256; the file and its links are stored only then. If the token would be too large, split the batch. Ownership: a file linked to a group claim belongs to that claim's group and stays readable only there; for a file linked only to public claims you MUST choose visibility: public (everyone can read it, and no tool makes it private again) or group (its owner group only); it is owned by owner_group_id or, without it, by the claims' own group. You must be able to write the group that owns each claim. Repeating a call or a PUT changes nothing: the first name, type, label and page stay, and the result (for an upload, the answer to its PUT) shows what is stored, not what was sent. Returns per figure blob_id, content_hash (BLAKE3), sha256, filename, mime_type, size_bytes, owner_group_id, visibility and links (created: false for one that was already there)."
+    )]
+    pub async fn attach_figure(
+        &self,
+        Parameters(args): Parameters<AttachFigureArgs>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let (auth, viewer) = caller(&extensions)?;
+        figures::handle(self, &auth, &viewer, args).await
+    }
+
+    #[tool(
+        description = "List the figures and data files attached to claims (claim_ids, up to 50) or the claims a blob is attached to (blob_id). Only links whose file and claim the authenticated caller can both read are returned. Each has blob_id, claim_id, relation, figure_label, source_page, bounding_box, source_url, sha256, filename, mime_type, size_bytes, content_hash, owner_group_id (the group that owns the file) and by_claim_owner: false means the file belongs to another group than the claim, so do not take its label or content as the claim owner's. The claim owners' files come first. When more match than limit, next_cursor is given: pass it as cursor for the next page."
+    )]
+    pub async fn list_figures(
+        &self,
+        Parameters(args): Parameters<ListFiguresArgs>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let (auth, viewer) = caller(&extensions)?;
+        figures::handle_list(self, &auth, &viewer, args).await
     }
 }
 
@@ -382,6 +438,8 @@ pub fn authorize_tool_call(
         owner_id: caller.owner_id,
         client_type: caller.client_type.clone(),
         scopes: caller.scopes.clone(),
+        token_jti: Some(caller.jti),
+        token_exp: Some(caller.exp),
     };
     if !auth.has_scope(required) {
         return Err(invalid_request(format!(
@@ -408,7 +466,7 @@ impl ServerHandler for EpiscienceServer {
                  countersignatures). Tools: synthesize, wiki_generate_article, \
                  recall_synthesis, get_synthesis, list_syntheses, propose_protocol, \
                  add_observation, countersign, list_countersignatures, attach_blob, \
-                 register_external_blob. Every \
+                 register_external_blob, attach_figure, list_figures. Every \
                  tool acts as the authenticated caller.",
             )
     }
@@ -484,6 +542,8 @@ mod tests {
             owner_id: None,
             client_type: "human".to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            jti: Uuid::new_v4(),
+            exp: 1_800_000_000,
             audience: TokenAudience::Extension,
             kernel_audience_on_call: KernelAudienceOnCall::Refuse,
         }

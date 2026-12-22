@@ -38,7 +38,7 @@ Conceptually, an *experiment* is the run-time instantiation of a protocol agains
 
 On the episcience side the protocol used is referenced by convention in claim content, labels, or properties; nothing links a `sample_claims` row to a kernel `experiments` row. This is enough to reconstruct an experiment for auditing — *who prepared the sample, who observed it, against which protocol version* — but it does not enforce the relationships at write time. In particular, nothing today stops a claim from citing a `sample` that has been `disposed`, or a `protocol` that was later superseded.
 
-The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, which atomically inserts a claim plus a `sample_claims` row tying the new claim to the sample. The `relationship` defaults to `observation`; pass `measurement`, `characterization`, or `preparation_note` to refine. The handler enforces `auth.agent_id == agent_id` so observations are always self-attested:
+The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, which atomically records a claim, an `observation` evidence row (signed, naming the observer, the sample and the relationship) and a `sample_claims` row tying the claim to the sample. The caller is the author; the server signs the claim and the evidence with `EPISCIENCE_SIGNING_KEY`, and refuses the observation (503) without one. The `relationship` defaults to `observation`; pass `measurement`, `characterization`, or `preparation_note` to refine. The handler enforces `auth.agent_id == agent_id` so observations are always self-attested:
 
 ```json
 {
@@ -48,7 +48,7 @@ The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, 
 }
 ```
 
-The response carries the new `claim_id`, the `sample_id` the observation is tied to, and the relationship. The kernel-side belief on that claim defaults to a neutral starting point; later edges from peer claims, refutations, or syntheses will move BetP up or down as evidence accumulates.
+The response carries the `claim_id`, the `evidence_id`, the `sample_id` the observation is tied to, and the relationship. A claim with the same text is reused when it has the same visibility (public, or the same group), so two samples can share a claim, each with its own evidence row; repeating the same observation returns the same ids. The evidence row has the visibility of the claim: publishing a group claim later also publishes who observed it and the id of the sample, while the sample itself stays private to its group. The evidence row adds no belief of its own. The kernel-side belief on that claim defaults to a neutral starting point; later edges from peer claims, refutations, or syntheses will move BetP up or down as evidence accumulates.
 
 The recommended episcience pattern is: prepare the sample with `POST /api/v1/eln/samples`, attach raw data with blob uploads (see §4), file each observation via `POST /api/v1/eln/samples/:id/observations`, and then drive a synthesis (see §6) when enough observations have accumulated to merit narration. Every step is a kernel-claim write, so kernel tools — recall, BetP, frame propagation — work end-to-end. A client that also wants the protocol-and-status side of the loop records it through the kernel's experiment routes above.
 
@@ -159,7 +159,9 @@ Constraints worth knowing:
 - `blobs_filename_not_empty` — empty filenames are rejected.
 - `sample_id` is nullable with `ON DELETE SET NULL`. A blob can outlive its sample, but the link is broken when the sample is removed.
 
-A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fields: `file`, `uploader_id`, optional `sample_id`, `labels`, `properties`). The handler streams the bytes, computes the BLAKE3 hash, writes to disk if the hash isn't already present, and inserts a `blobs` row. A typical row looks like:
+**Who can read a blob.** `visibility` is `public` (the default: every token holder) or `group` (members of `owner_group_id`, by default the caller's own group). Every way of storing a blob takes both: the multipart upload, `POST /api/v1/eln/blobs/external`, and the MCP tools `attach_blob` and `register_external_blob`. A blob attached to a sample always has the sample's visibility and owner group: asking for `group` on a public sample is refused (422), and `public` on a group sample is stored as `group`.
+
+A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fields: `file`, `uploader_id`, optional `sample_id`, `visibility`, `owner_group_id`, `labels`, `properties`). The handler streams the bytes, computes the BLAKE3 hash, writes to disk if the hash isn't already present, and inserts a `blobs` row. A typical row looks like:
 
 ```json
 {
@@ -174,6 +176,8 @@ A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fie
   "properties": {"instrument": "afm-bruker-3", "scan_size_nm": 500}
 }
 ```
+
+**Figures of claims.** A blob can be tied to claims that already exist, without creating one: `blob_claims` (migration `5045_blob_claims.sql`) holds one typed link per blob, claim and relation (`illustrates`, `is_figure_for`, `data_for`), with the figure label, the source page and bounding box or URL, and the SHA-256 of the source file. A paper's paragraphs and captions are claims, so they take figures by claim id. A file linked to a group claim is owned by that claim's group. Write links with the MCP tool `attach_figure`, read them with `list_figures`.
 
 **External blobs.** Instrument and simulation outputs of gigabytes to terabytes cannot be uploaded into the blob directory, so migration `5043_external_blobs.sql` lets a blob be *registered* instead: a metadata row naming where the bytes live and their declared hash, with no bytes sent and none written. It adds these columns to `blobs`:
 
@@ -583,7 +587,7 @@ The shape is deliberately thin. A `workflow_run` sample's `name` is the workflow
 }
 ```
 
-The handler enforces `auth.agent_id == prepared_by` (no third-party run reporting), bypasses the generic `SampleRepository::create` path (which stamps `preparation_date = NOW()` unconditionally) so the caller's `started_at` is honoured verbatim, computes a BLAKE3 `content_hash` over `canonical_name || workflow_id_bytes || started_at_rfc3339`, appends `"workflow_run"` to the supplied labels, and inserts a row in `status = 'prepared'`. The response carries the new `sample_id`, the canonicalised `sample_type`, and the original `workflow_id` for round-trip convenience. From here the run is just another sample: observation claims attach via §1's `POST /api/v1/eln/samples/:id/observations`, blobs via §4's `POST /api/v1/eln/blobs`, and a synthesis (typically the per-workflow skill of §13) can be enqueued naming the run in its query.
+The handler enforces `auth.agent_id == prepared_by` (no third-party run reporting), bypasses the generic `SampleRepository::create` path (which stamps `preparation_date = NOW()` unconditionally) so the caller's `started_at` is honoured verbatim, computes a BLAKE3 `content_hash` over `canonical_name || workflow_id_bytes || started_at_rfc3339`, appends `"workflow_run"` to the supplied labels, and inserts a row in `status = 'prepared'`. The response carries the new `sample_id`, the canonicalised `sample_type`, and the original `workflow_id` for round-trip convenience, and the run's `visibility` and `owner_group_id`. A run is `public` in the caller's default group unless the request names `"visibility": "group"` or an `owner_group_id`; re-posting a run that is already recorded as `public` and asking for `group` (or for another owner group) is a 409, not a silent 200. From here the run is just another sample: observation claims attach via §1's `POST /api/v1/eln/samples/:id/observations`, blobs via §4's `POST /api/v1/eln/blobs`, and a synthesis (typically the per-workflow skill of §13) can be enqueued naming the run in its query.
 
 The point of giving workflow runs first-class sample identity is that *every other ELN affordance still works against them*. A countersignature on a `workflow_run` sample's observation claim attests "I, agent X, agree this run produced what it claims to have produced," and the same chain rules (§5) apply. A frame can be drawn around the runs of one campaign and BetP propagated normally. A synthesis can cluster across runs and the existing `sample_claims` junction is enough to ground the claims. Nothing in the science layer needs to know that the upstream cause was a cron schedule rather than a lab technician at a bench.
 

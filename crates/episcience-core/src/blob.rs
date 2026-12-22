@@ -171,6 +171,32 @@ impl std::str::FromStr for VerifyStatus {
     }
 }
 
+/// What a stored file is to the claim it is linked to
+/// (`blob_claims.relation`, migration 5045).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlobClaimRelation {
+    /// A picture of what the claim says.
+    Illustrates,
+    /// The figure the claim describes (its caption, or the paragraph that
+    /// discusses it).
+    IsFigureFor,
+    /// The data behind the claim.
+    DataFor,
+}
+
+impl BlobClaimRelation {
+    pub const ALL: [Self; 3] = [Self::Illustrates, Self::IsFigureFor, Self::DataFor];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Illustrates => "illustrates",
+            Self::IsFigureFor => "is_figure_for",
+            Self::DataFor => "data_for",
+        }
+    }
+}
+
 /// The longest `location_uri` accepted (migration 5043's CHECK).
 pub const MAX_LOCATION_URI_BYTES: usize = 2048;
 

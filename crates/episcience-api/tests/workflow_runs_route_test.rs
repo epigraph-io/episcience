@@ -49,6 +49,7 @@ async fn build_test_server(pool: PgPool) -> TestServer {
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let state = ElnState {
         db: testdb::app_db_for(&pool).await,
+        record_signer: None,
         blob_dir: std::path::PathBuf::from("/tmp/episcience-test-blobs"),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,
@@ -359,6 +360,91 @@ async fn replaying_a_workflow_run_returns_the_existing_sample() {
         cleanup_sample(&pool, id).await;
     }
     cleanup_agent(&pool, agent).await;
+}
+
+/// A run is recorded with the tenancy the request asks for, and a replay
+/// never answers a `group` request with a public row. Kills: the route
+/// ignoring `visibility` or `owner_group_id`, on the insert or on the replay.
+#[tokio::test]
+async fn a_workflow_run_honours_the_requested_tenancy() {
+    use axum::http::StatusCode;
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let agent = seed_agent(&pool).await;
+    let stranger = seed_agent(&pool).await;
+    let post = |workflow: Uuid, extra: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "workflow_id": workflow,
+            "canonical_name": "test/wf-tenancy",
+            "started_at": "2026-11-27T10:00:00Z",
+        });
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (hn, hv) = bearer(&mint_test_jwt(agent));
+        let request = server
+            .post("/api/v1/eln/workflow_runs")
+            .add_header(hn, hv)
+            .json(&body);
+        async move {
+            let r = request.await;
+            let json: serde_json::Value = serde_json::from_str(&r.text()).unwrap_or_default();
+            (r.status_code(), json)
+        }
+    };
+    let group = serde_json::json!({ "visibility": "group" });
+    let none = serde_json::json!({});
+
+    // Recorded as group: the row is group, a stranger cannot read it, and
+    // every replay that does not ask for something narrower returns it.
+    let wf = Uuid::now_v7();
+    let (status, run) = post(wf, group.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    assert_eq!(run["visibility"], "group");
+    let id: Uuid = run["sample_id"].as_str().unwrap().parse().unwrap();
+    let stored: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM samples WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "group");
+    assert_eq!(run["owner_group_id"], serde_json::json!(stored.1));
+    for (who, want) in [(agent, StatusCode::OK), (stranger, StatusCode::NOT_FOUND)] {
+        let (hn, hv) = bearer(&mint_test_jwt(who));
+        let r = server
+            .get(&format!("/api/v1/eln/samples/{id}"))
+            .add_header(hn, hv)
+            .await;
+        assert_eq!(r.status_code(), want);
+    }
+    for ask in [
+        &group,
+        &none,
+        &serde_json::json!({ "visibility": "public" }),
+    ] {
+        let (status, replay) = post(wf, ask.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{replay}");
+        assert_eq!(replay["sample_id"], run["sample_id"]);
+        assert_eq!(replay["visibility"], "group");
+    }
+
+    // Recorded as public (the default): asking for group, or for another
+    // owner, is a conflict and changes nothing.
+    let wf = Uuid::now_v7();
+    let (status, run) = post(wf, none.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{run}");
+    assert_eq!(run["visibility"], "public");
+    let (status, _) = post(wf, group.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let other = serde_json::json!({ "owner_group_id": Uuid::now_v7() });
+    assert_eq!(post(wf, other.clone()).await.0, StatusCode::CONFLICT);
+    assert_eq!(run_rows(&pool, wf).await.len(), 1);
+
+    // A new run under a group the caller cannot write is refused.
+    let wf = Uuid::now_v7();
+    assert_eq!(post(wf, other).await.0, StatusCode::FORBIDDEN);
+    assert!(run_rows(&pool, wf).await.is_empty());
 }
 
 /// The key is per calling agent: another agent POSTing the exact same run

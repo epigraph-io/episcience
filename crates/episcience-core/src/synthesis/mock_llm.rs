@@ -1,8 +1,8 @@
-//! Test-only recording wrapper around any LlmClient. Exposed via the
+//! Test-only recording wrapper around any `LlmProvider`. Exposed via the
 //! `test-utils` feature so phase-2/phase-5 integration tests in other
 //! crates can pull it in.
 //!
-//! NOTE: The real `LlmClient` trait (epigraph-cli) uses:
+//! NOTE: The real trait (`epigraph_interfaces::LlmProvider`) uses:
 //!   `complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError>`
 //!   `model_name(&self) -> &str`
 //! The plan's prototype used `complete -> anyhow::Result<String>`; this impl
@@ -11,7 +11,7 @@
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
+use epigraph_interfaces::{LlmError, LlmProvider};
 
 #[derive(Debug, Clone)]
 pub struct LlmCall {

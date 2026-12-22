@@ -1,13 +1,24 @@
 use chrono::Utc;
-use epigraph_core::TenancyDecl;
-use epigraph_db::Viewer;
+use epigraph_core::{AgentId, Claim, ClaimId, Evidence, EvidenceType, TenancyDecl, TruthValue};
+use epigraph_crypto::{ContentHasher, SignedEntity};
+use epigraph_db::{ClaimRepository, EvidenceEdge, EvidenceRepository, Viewer};
 use episcience_core::{Ownership, Quantity, Sample, SampleStatus, SampleType, Visibility};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::errors::DbError;
+use crate::signing::RecordSigner;
 
 pub struct SampleRepository;
+
+/// What [`SampleRepository::add_observation`] recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordedObservation {
+    /// The claim that states the observation (new, or reused by content).
+    pub claim_id: Uuid,
+    /// The signed evidence row that names its observer and sample.
+    pub evidence_id: Uuid,
+}
 
 /// The columns every sample read returns (aliased `s`).
 const SAMPLE_COLS: &str = "s.id, s.name, s.sample_type, s.status, s.parent_sample_id, \
@@ -233,17 +244,33 @@ impl SampleRepository {
         Ok(())
     }
 
-    /// Add an observation claim to a sample: the KERNEL claim through the
-    /// kernel's own `ClaimRepository::create_conn` with an explicit tenancy
-    /// declaration, and the `sample_claims` link, in one transaction.
+    /// Record an observation of a sample, in one transaction: the KERNEL claim
+    /// that states it, one `observation` evidence row that says who observed
+    /// what on which sample, the evidence's `supports` edge, and the
+    /// `sample_claims` link. The claim's author is `agent_id`; the claim, the
+    /// evidence and the edge are signed by `signer`.
     ///
     /// `decl` is the caller's: the sample's own pair when the sample is
     /// `group` (the observation is as private as the sample), otherwise
-    /// `public` owned by the author's default group. The kernel deduplicates
-    /// by content hash; a duplicate returns the existing claim, which is then
-    /// linked.
+    /// `public` owned by the author's default group. A claim with the same
+    /// content is reused only at that tenancy: a public one for a public
+    /// observation, one of the same group for a group observation. (Evidence
+    /// takes its claim's visibility, so evidence naming a group sample must
+    /// never land on a public claim.) A reused claim is left as it is, unsigned
+    /// if it was written unsigned; the new evidence row is signed either way.
     ///
-    /// Returns the claim id.
+    /// Repeating an observation (same agent, sample, relationship and content)
+    /// returns the evidence row already recorded.
+    ///
+    /// The kernel stores no belief for this evidence: the claim keeps its
+    /// neutral 0.5 until something bears on it.
+    ///
+    /// # Errors
+    /// [`DbError::TenancyRefused`] when the claim may not attach to the
+    /// sample; [`DbError::Conflict`] when the same evidence is already stored
+    /// unsigned; [`DbError::Constraint`] when the kernel stored a new claim
+    /// without its signature; otherwise the failing statement's error. Nothing
+    /// is written on any error.
     pub async fn add_observation(
         conn: &mut sqlx::PgConnection,
         sample_id: Uuid,
@@ -251,30 +278,17 @@ impl SampleRepository {
         content: &str,
         relationship: &str,
         decl: TenancyDecl,
-    ) -> Result<Uuid, DbError> {
-        let claim = epigraph_core::Claim::new(
-            content.to_string(),
-            epigraph_core::AgentId::from_uuid(agent_id),
-            [0u8; 32],
-            epigraph_core::TruthValue::new(0.5)
-                .map_err(|e| DbError::Constraint(format!("truth value: {e}")))?,
-        );
-
+        signer: &RecordSigner,
+    ) -> Result<RecordedObservation, DbError> {
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        let stored = epigraph_db::ClaimRepository::create_conn(&mut tx, &claim, decl)
-            .await
-            .map_err(DbError::Kernel)?;
-        let claim_id: Uuid = stored.id.into();
+        let claim_id = Self::observation_claim(&mut tx, agent_id, content, decl, signer).await?;
 
-        // The kernel deduplicates claims by content across owners, so the
-        // claim returned may be an EXISTING one of another group. The
-        // claim-attach rule (the 5035 guard's, applied here as well so it
+        // The claim-attach rule (the 5035 guard's, applied here as well so it
         // holds before that guard exists): a claim attaches only if it is
-        // public, or owned by the sample's group while the sample is
-        // `group`. A refused link writes nothing and returns no id, with the
-        // guard's own words (the refusal still tells the caller that a
-        // non-public claim with this exact content exists: a residual of the
-        // kernel's global content dedup, recorded in docs/tenancy-contract.md).
+        // public, or owned by the sample's group while the sample is `group`.
+        // The kernel's content dedup can still answer a public declaration
+        // with a group claim the caller can read. A refused link writes
+        // nothing and returns no id, with the guard's own words.
         let (claim_vis, claim_owner): (String, Option<Uuid>) =
             sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
                 .bind(claim_id)
@@ -299,21 +313,157 @@ impl SampleRepository {
             }
         }
 
-        sqlx::query(
-            r#"
-            INSERT INTO sample_claims (sample_id, claim_id, relationship)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (sample_id, claim_id) DO NOTHING
-            "#,
+        let evidence_id = Self::observation_evidence(
+            &mut tx,
+            claim_id,
+            sample_id,
+            agent_id,
+            content,
+            relationship,
+            signer,
         )
-        .bind(sample_id)
-        .bind(claim_id)
-        .bind(relationship)
-        .execute(&mut *tx)
         .await?;
+        Self::link_claim(&mut *tx, sample_id, claim_id, relationship).await?;
 
         tx.commit().await?;
-        Ok(claim_id)
+        Ok(RecordedObservation {
+            claim_id,
+            evidence_id,
+        })
+    }
+
+    /// The claim an observation states: one already stored with this content
+    /// at `decl`'s tenancy (a current one first), else a new signed one.
+    async fn observation_claim(
+        conn: &mut sqlx::PgConnection,
+        agent_id: Uuid,
+        content: &str,
+        decl: TenancyDecl,
+        signer: &RecordSigner,
+    ) -> Result<Uuid, DbError> {
+        let digest = ContentHasher::hash(content.as_bytes());
+        let is_public = decl.visibility_bind() == Some("public");
+        // The lock every kernel claim writer takes before its deciding find.
+        ClaimRepository::lock_content_hash_agent(&mut *conn, &digest, agent_id)
+            .await
+            .map_err(DbError::Kernel)?;
+        let existing: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM claims \
+              WHERE content_hash = $1 AND visibility::text = $2 \
+                AND ($2 = 'public' OR owner_group_id = $3) \
+              ORDER BY COALESCE(is_current, true) DESC, created_at, id \
+              LIMIT 1",
+        )
+        .bind(&digest[..])
+        .bind(decl.visibility_bind())
+        .bind(decl.owner_group_bind())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(id) = existing {
+            return Ok(id);
+        }
+
+        let mut claim = Claim::new(
+            content.to_string(),
+            AgentId::from_uuid(agent_id),
+            signer.public_key(),
+            TruthValue::new(0.5).map_err(|e| DbError::Constraint(format!("truth value: {e}")))?,
+        );
+        claim.content_hash = digest;
+        claim.signature = Some(signer.sign(SignedEntity::Claim, &digest));
+        let signer_id = Some(signer.agent_id());
+        // `create_strict_signed` never answers with another tenancy's claim.
+        let (stored, created) = if is_public {
+            ClaimRepository::create_signed_reporting_conn(&mut *conn, &claim, decl, signer_id).await
+        } else {
+            ClaimRepository::create_strict_signed(&mut *conn, &claim, decl, signer_id)
+                .await
+                .map(|c| (c, true))
+        }
+        .map_err(DbError::Kernel)?;
+        let id: Uuid = stored.id.into();
+
+        // The kernel stores a signature it cannot verify as NULL, silently.
+        if created {
+            let signed: bool =
+                sqlx::query_scalar("SELECT signature IS NOT NULL FROM claims WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            if !signed {
+                return Err(DbError::Constraint(
+                    "the kernel stored the observation claim without its signature".into(),
+                ));
+            }
+        }
+        Ok(id)
+    }
+
+    /// The signed evidence row of an observation, or the identical one already
+    /// recorded. Its text is the canonical JSON of the whole statement, so the
+    /// signature covers the sample and the observer, not the prose alone.
+    async fn observation_evidence(
+        conn: &mut sqlx::PgConnection,
+        claim_id: Uuid,
+        sample_id: Uuid,
+        agent_id: Uuid,
+        content: &str,
+        relationship: &str,
+        signer: &RecordSigner,
+    ) -> Result<Uuid, DbError> {
+        let body = epigraph_crypto::to_canonical_json(&serde_json::json!({
+            "type": "episcience.observation.v1",
+            "sample_id": sample_id,
+            "observed_by": agent_id,
+            "relationship": relationship,
+            "content": content,
+        }))
+        .map_err(|e| DbError::Serialization(format!("observation evidence: {e}")))?;
+        let digest = ContentHasher::hash(body.as_bytes());
+        // `Evidence::agent_id` is stored as `evidence.signer_id`.
+        let mut evidence = Evidence::new(
+            AgentId::from_uuid(signer.agent_id()),
+            signer.public_key(),
+            digest,
+            EvidenceType::Observation {
+                // The time of recording: the request carries no bench time.
+                observed_at: chrono::Utc::now(),
+                method: relationship.to_string(),
+                location: None,
+            },
+            Some(body),
+            ClaimId::from_uuid(claim_id),
+        );
+        evidence.signature = Some(signer.sign(SignedEntity::Evidence, &digest));
+
+        match EvidenceRepository::create(
+            &mut *conn,
+            &evidence,
+            EvidenceEdge::supports(Some(signer.edge_key())),
+        )
+        .await
+        {
+            Ok(stored) => Ok(stored.id.into()),
+            Err(epigraph_db::DbError::DuplicateKey { .. }) => sqlx::query_scalar(
+                "SELECT id FROM evidence \
+                  WHERE claim_id = $1 AND content_hash = $2 AND signature IS NOT NULL \
+                  ORDER BY created_at, id LIMIT 1",
+            )
+            .bind(claim_id)
+            .bind(&digest[..])
+            .fetch_optional(&mut *conn)
+            .await?
+            // The kernel refuses a second row whether or not the first one is
+            // signed; an unsigned one is not passed off as this observation.
+            .ok_or_else(|| {
+                DbError::Conflict(
+                    "this observation is already stored without a signature, so it cannot be \
+                     recorded again"
+                        .into(),
+                )
+            }),
+            Err(e) => Err(DbError::Kernel(e)),
+        }
     }
 }
 

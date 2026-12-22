@@ -26,7 +26,7 @@
 //! - `kernel_object`: no DDL, DML or grant on a kernel table, and no function
 //!   other than `public.episcience_*` is created, altered, dropped or granted
 //!   on (this covers "no `CREATE OR REPLACE FUNCTION public.epigraph_`").
-//!   EpiScience tables are the 14 of `ledger::EPISCIENCE_TABLES` plus any
+//!   EpiScience tables are the 15 of `ledger::EPISCIENCE_TABLES` plus any
 //!   table a top-level migration creates; an index may be altered or dropped
 //!   only if a migration of this repository created it. Comma-separated
 //!   object lists (GRANT / REVOKE, TRUNCATE, DROP, LOCK) are read in full, and
@@ -735,7 +735,7 @@ fn build_object_patterns() -> Vec<Pattern> {
 }
 
 /// What the migrations of this repository create: every table a top-level
-/// statement creates (plus the 14 of the baseline) and every index created on
+/// statement creates (plus `EPISCIENCE_TABLES`) and every index created on
 /// one of those tables.
 struct Known {
     tables: BTreeSet<String>,

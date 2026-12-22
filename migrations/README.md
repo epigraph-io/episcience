@@ -89,6 +89,15 @@ reason every object an EpiScience migration creates or references is
   an external blob exists, and first in a session that cannot see every
   `blobs` row; the step before `5042-undo.sql`):
   `docs/runbooks/5043-undo.sql`.
+- `5045_blob_claims.sql` — the table `blob_claims`: a typed link
+  (`illustrates` | `is_figure_for` | `data_for`) from a stored file to an
+  existing kernel claim, with the figure label, the page and bounding box or
+  URL it was taken from and the source bytes' SHA-256. A link's tenancy pair is
+  its blob's; a group claim takes a file only from a group blob of its own
+  group. Adds the propagation trigger on `blobs` that keeps links on their
+  blob's pair. (5044 is reserved for another change.) No existing row changes.
+  Undo (operator request only; refuses while a link exists; the step before
+  `5043-undo.sql`): `docs/runbooks/5045-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.

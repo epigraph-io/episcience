@@ -49,6 +49,7 @@ async fn rest_server(pool: PgPool) -> TestServer {
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let state = ElnState {
         db: testdb::app_db_for(&pool).await,
+        record_signer: None,
         blob_dir: std::env::temp_dir().join("episcience-viewer-splice-blobs"),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024,
@@ -330,6 +331,8 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 owner_id: None,
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+                token_jti: None,
+                token_exp: None,
             },
         )
         .await

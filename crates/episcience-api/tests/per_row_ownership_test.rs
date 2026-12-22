@@ -48,8 +48,10 @@ const REST_UPLOAD_CAP: usize = 3 * 1024 * 1024;
 async fn rest_server(pool: PgPool, blob_dir: &std::path::Path) -> TestServer {
     let embedder: Arc<dyn EmbeddingService> =
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
+    let db = testdb::app_db_for(&pool).await;
     let state = ElnState {
-        db: testdb::app_db_for(&pool).await,
+        record_signer: testdb::record_signer(&db).await,
+        db,
         blob_dir: blob_dir.to_path_buf(),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         // Above axum's 2 MB default body limit, so the upload tests prove the

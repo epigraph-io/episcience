@@ -191,6 +191,20 @@ pub async fn app_db_for(pool: &PgPool) -> episcience_db::tenancy::EpiscienceDb {
     .unwrap_or_else(|e| panic!("the application login passes every boot refusal: {e}"))
 }
 
+/// The servers' signing key in tests, registered through the production boot
+/// step. One fixed key: suites that share a database share its agent.
+#[allow(dead_code)]
+pub async fn record_signer(
+    db: &episcience_db::tenancy::EpiscienceDb,
+) -> Option<episcience_db::RecordSigner> {
+    let key = epigraph_crypto::AgentSigner::from_bytes(&[0x5e; 32]).expect("a fixed test seed");
+    Some(
+        db.register_signer(key)
+            .await
+            .unwrap_or_else(|e| panic!("register the test signing key: {e}")),
+    )
+}
+
 /// One throwaway clone of the template.
 pub struct TestDb {
     /// Superuser pool on the clone. Fixtures and catalog reads, and (until the
@@ -798,7 +812,7 @@ impl Policy {
 /// `(table, policy, command, permissive, USING, WITH CHECK)` as read.
 type PolicyRow = (String, String, String, bool, Option<String>, Option<String>);
 
-/// Every policy on the 14 EpiScience tables.
+/// Every policy on the 15 EpiScience tables.
 pub async fn policies(pool: &PgPool) -> Vec<Policy> {
     let rows: Vec<PolicyRow> = sqlx::query_as(
         "SELECT c.relname::text, p.polname::text, p.polcmd::text, p.polpermissive, \
