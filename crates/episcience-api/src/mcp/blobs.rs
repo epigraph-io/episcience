@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use episcience_db::BlobRepository;
 
+use crate::auth::tenancy::RequestedOwnership;
 use crate::auth::upload_token::{normalize_sha256_hex, upload_url, UploadGrant, UploadTokenKey};
 use crate::mcp::errors::{internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::EpiscienceServer;
@@ -90,6 +91,23 @@ pub struct AttachBlobArgs {
     #[serde(default)]
     pub sample_id: Option<Uuid>,
 
+    /// `public` (default) or `group` (`private` is its alias). A blob on a
+    /// sample takes the sample's visibility; `group` on a public sample is
+    /// refused.
+    #[schemars(
+        description = "Visibility: public | group (\"private\" = group). Default: public. A group blob is readable only by members of its owner group. A blob on a sample takes the sample's visibility: group on a public sample is refused, public on a group sample is stored as group."
+    )]
+    #[serde(default)]
+    pub visibility: Option<String>,
+
+    /// The owning group (a group the caller may write). Default: the
+    /// sample's group, else the caller's own default group.
+    #[schemars(
+        description = "Optional owner group id (a group the caller may write); default: the sample's group if sample_id is given (naming another is refused), else the caller's own group."
+    )]
+    #[serde(default)]
+    pub owner_group_id: Option<Uuid>,
+
     /// Tag-style labels for the blob.
     #[schemars(description = "Tag-style labels")]
     #[serde(default)]
@@ -109,6 +127,10 @@ pub struct AttachBlobResult {
     pub filename: String,
     pub mime_type: String,
     pub sample_id: Option<Uuid>,
+    /// As stored.
+    pub visibility: Option<episcience_core::Visibility>,
+    /// As stored.
+    pub owner_group_id: Option<Uuid>,
 }
 
 /// Upload mode's answer: where and how to send the bytes.
@@ -126,6 +148,10 @@ pub struct AttachBlobUpload {
     pub sha256: String,
     pub size_bytes: u64,
     pub sample_id: Option<Uuid>,
+    /// The visibility the PUT will store.
+    pub visibility: episcience_core::Visibility,
+    /// The group the PUT will store it under.
+    pub owner_group_id: Uuid,
 }
 
 /// The display filename and MIME type, defaulted as both modes store them.
@@ -147,6 +173,13 @@ fn name_and_mime(args: &AttachBlobArgs) -> (String, String) {
     (filename, mime_type)
 }
 
+fn requested_ownership(
+    owner_group_id: Option<Uuid>,
+    visibility: Option<&str>,
+) -> Result<RequestedOwnership, McpError> {
+    RequestedOwnership::parse(owner_group_id, visibility).map_err(crate::mcp::errors::from_api)
+}
+
 /// The blob's ownership, after checking that a sample (if any) is one the
 /// caller may write; a sample it cannot write gets the same answer as a
 /// missing one.
@@ -154,6 +187,7 @@ async fn sample_and_owner(
     conn: &mut sqlx::PgConnection,
     viewer: &epigraph_db::Viewer,
     sample_id: Option<Uuid>,
+    requested: RequestedOwnership,
 ) -> Result<episcience_core::Ownership, McpError> {
     let sample = match sample_id {
         Some(sample_id) => Some(
@@ -168,7 +202,7 @@ async fn sample_and_owner(
         ),
         None => None,
     };
-    crate::auth::tenancy::blob_ownership(conn, viewer, sample.as_ref())
+    crate::auth::tenancy::blob_ownership(conn, viewer, sample.as_ref(), requested)
         .await
         .map_err(crate::mcp::errors::from_api)
 }
@@ -219,6 +253,7 @@ async fn handle_inline(
     }
 
     let (filename, mime_type) = name_and_mime(&args);
+    let requested = requested_ownership(args.owner_group_id, args.visibility.as_deref())?;
 
     // Attaching to a sample requires write access to its owner group.
     let mut tx = server
@@ -226,7 +261,7 @@ async fn handle_inline(
         .write_as(viewer)
         .await
         .map_err(crate::mcp::from_refusal)?;
-    let owner = sample_and_owner(&mut tx, viewer, args.sample_id).await?;
+    let owner = sample_and_owner(&mut tx, viewer, args.sample_id, requested).await?;
 
     let properties = if args.properties.is_null() {
         serde_json::Value::Object(Default::default())
@@ -258,6 +293,8 @@ async fn handle_inline(
         filename: blob.filename,
         mime_type: blob.mime_type,
         sample_id: blob.sample_id,
+        visibility: blob.visibility,
+        owner_group_id: blob.owner_group_id,
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
@@ -292,6 +329,7 @@ async fn handle_upload(
     }
 
     let (filename, mime_type) = name_and_mime(&args);
+    let requested = requested_ownership(args.owner_group_id, args.visibility.as_deref())?;
 
     // Fail now, not after the upload, when the caller may not write the
     // sample (or no group). The PUT checks again; this transaction writes
@@ -301,7 +339,7 @@ async fn handle_upload(
         .write_as(viewer)
         .await
         .map_err(crate::mcp::from_refusal)?;
-    sample_and_owner(&mut tx, viewer, args.sample_id).await?;
+    let owner = sample_and_owner(&mut tx, viewer, args.sample_id, requested).await?;
     tx.rollback()
         .await
         .map_err(|e| internal_error(format!("rollback: {e}")))?;
@@ -317,6 +355,8 @@ async fn handle_upload(
         blob_id: Uuid::now_v7(),
         agent_id: auth.agent_id,
         sample_id: args.sample_id,
+        owner_group_id: requested.owner_group_id,
+        visibility: requested.visibility,
         sha256: sha256.clone(),
         size_bytes,
         exp,
@@ -338,6 +378,8 @@ async fn handle_upload(
         sha256,
         size_bytes,
         sample_id: grant.sample_id,
+        visibility: owner.visibility,
+        owner_group_id: owner.owner_group_id,
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
@@ -385,6 +427,23 @@ pub struct RegisterExternalBlobArgs {
     #[serde(default)]
     pub sample_id: Option<Uuid>,
 
+    /// `public` (default) or `group` (`private` is its alias). A blob on a
+    /// sample takes the sample's visibility; `group` on a public sample is
+    /// refused.
+    #[schemars(
+        description = "Visibility: public | group (\"private\" = group). Default: public. A group blob is readable only by members of its owner group. A blob on a sample takes the sample's visibility: group on a public sample is refused, public on a group sample is stored as group."
+    )]
+    #[serde(default)]
+    pub visibility: Option<String>,
+
+    /// The owning group (a group the caller may write). Default: the
+    /// sample's group, else the caller's own default group.
+    #[schemars(
+        description = "Optional owner group id (a group the caller may write); default: the sample's group if sample_id is given (naming another is refused), else the caller's own group."
+    )]
+    #[serde(default)]
+    pub owner_group_id: Option<Uuid>,
+
     /// Tag-style labels for the blob.
     #[schemars(description = "Tag-style labels")]
     #[serde(default)]
@@ -405,6 +464,10 @@ pub struct RegisterExternalBlobResult {
     pub hash_algorithm: episcience_core::HashAlgorithm,
     pub size_bytes: i64,
     pub sample_id: Option<Uuid>,
+    /// As stored.
+    pub visibility: Option<episcience_core::Visibility>,
+    /// As stored.
+    pub owner_group_id: Option<Uuid>,
 }
 
 /// Register data that stays where it is: one metadata row, no bytes. The
@@ -425,28 +488,14 @@ pub async fn handle_register_external(
         &args.location_uri,
     )
     .map_err(invalid_params)?;
+    let requested = requested_ownership(args.owner_group_id, args.visibility.as_deref())?;
 
     let mut tx = server
         .db
         .write_as(viewer)
         .await
         .map_err(crate::mcp::from_refusal)?;
-    let sample = match args.sample_id {
-        Some(sample_id) => Some(
-            episcience_db::SampleRepository::get_writable(&mut *tx, sample_id, viewer)
-                .await
-                .map_err(|e| match e {
-                    episcience_db::errors::DbError::NotFound { .. } => {
-                        invalid_request(format!("sample {sample_id} not found"))
-                    }
-                    other => internal_error(format!("sample lookup: {other}")),
-                })?,
-        ),
-        None => None,
-    };
-    let owner = crate::auth::tenancy::blob_ownership(&mut tx, viewer, sample.as_ref())
-        .await
-        .map_err(crate::mcp::errors::from_api)?;
+    let owner = sample_and_owner(&mut tx, viewer, args.sample_id, requested).await?;
     let properties = if args.properties.is_null() {
         serde_json::Value::Object(Default::default())
     } else {
@@ -482,6 +531,8 @@ pub async fn handle_register_external(
         hash_algorithm: blob.hash_algorithm,
         size_bytes: blob.size_bytes,
         sample_id: blob.sample_id,
+        visibility: blob.visibility,
+        owner_group_id: blob.owner_group_id,
     };
     let text = serde_json::to_string_pretty(&body).map_err(internal_error)?;
     Ok(CallToolResult::success(vec![ContentBlock::text(text)]))

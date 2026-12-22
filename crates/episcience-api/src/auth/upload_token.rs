@@ -24,6 +24,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
+use episcience_core::Visibility;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
@@ -79,6 +80,12 @@ pub struct UploadGrant {
     pub agent_id: Uuid,
     /// The sample the blob attaches to; write access is rechecked at upload.
     pub sample_id: Option<Uuid>,
+    /// The owner group asked for, if any; write access is checked at upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<Uuid>,
+    /// The visibility asked for, if any; applied at upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
     /// SHA-256 of the bytes, 64 lowercase hex digits.
     pub sha256: String,
     /// Exact size of the bytes.
@@ -257,6 +264,8 @@ mod tests {
             blob_id: Uuid::now_v7(),
             agent_id: Uuid::now_v7(),
             sample_id: Some(Uuid::now_v7()),
+            owner_group_id: None,
+            visibility: None,
             sha256: "ab".repeat(32),
             size_bytes: 42,
             exp,
@@ -270,6 +279,20 @@ mod tests {
     #[test]
     fn a_signed_grant_verifies_to_itself() {
         let g = grant(NOW + 300);
+        let t = key().sign(&g).unwrap();
+        assert_eq!(key().verify(&t, NOW).unwrap(), g);
+    }
+
+    /// A grant that asks for no tenancy is spelled as it was before the
+    /// fields existed, so the issuing and verifying processes need not be
+    /// upgraded together; one that asks keeps what it asked.
+    #[test]
+    fn requested_tenancy_is_optional_in_the_grant() {
+        let mut g = grant(NOW + 300);
+        let plain = serde_json::to_value(&g).unwrap();
+        assert!(plain.get("visibility").is_none() && plain.get("owner_group_id").is_none());
+        g.visibility = Some(Visibility::Group);
+        g.owner_group_id = Some(Uuid::now_v7());
         let t = key().sign(&g).unwrap();
         assert_eq!(key().verify(&t, NOW).unwrap(), g);
     }
