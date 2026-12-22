@@ -72,7 +72,7 @@ pub fn check_source(source: FigureSource) -> Result<FigureSource, String> {
         let rest = u
             .strip_prefix("https://")
             .or_else(|| u.strip_prefix("http://"));
-        if rest.is_none_or(str::is_empty)
+        if rest.unwrap_or_default().is_empty()
             || u.chars().count() > MAX_SOURCE_URL_CHARS
             || u.chars().any(|c| c.is_whitespace() || c.is_control())
         {
