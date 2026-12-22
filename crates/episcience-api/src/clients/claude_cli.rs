@@ -57,7 +57,7 @@
 //! private, empty, per-call working directory.
 
 use async_trait::async_trait;
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
+use epigraph_interfaces::{LlmError, LlmProvider};
 use std::time::Duration;
 use tokio::process::Command;
 

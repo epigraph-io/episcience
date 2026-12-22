@@ -11,7 +11,7 @@
 //! tiny newtype that delegates to the inner trait object:
 //!
 //! - [`ArcLlm`]   wraps `Arc<dyn LlmClient + Send + Sync>` and re-implements
-//!   [`epigraph_cli::enrichment::llm_client::LlmClient`] (incl. `Debug`,
+//!   [`epigraph_interfaces::LlmProvider`] (incl. `Debug`,
 //!   which is a supertrait).
 //! - [`ArcEdgeProvider`] wraps `Arc<dyn EdgeProvider + Send + Sync>` and
 //!   re-implements [`episcience_core::synthesis::traversal::EdgeProvider`].
@@ -46,8 +46,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
 use epigraph_embeddings::EmbeddingService;
+use epigraph_interfaces::{LlmError, LlmProvider};
 use epigraph_jobs::{JobError, JobResult, JobResultMetadata};
 use episcience_core::synthesis::errors::SynthesisError;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};

@@ -40,9 +40,10 @@ use episcience_db::SynthesisPipeline;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider, MockLlmClient};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
+use epigraph_interfaces::{LlmError, LlmProvider};
+use epigraph_service::llm::MockLlmClient;
 use episcience_core::synthesis::skill::{SynthesisSkill, SynthesisStage};
 use episcience_core::synthesis::skills::wiki_article::WikiArticleSkill;
 

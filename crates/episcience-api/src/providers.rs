@@ -5,8 +5,9 @@
 
 use std::sync::Arc;
 
-use epigraph_cli::enrichment::llm_client::{AnthropicClient, LlmProvider, MockLlmClient};
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider, OpenAiProvider};
+use epigraph_interfaces::LlmProvider;
+use epigraph_service::llm::{AnthropicClient, MockLlmClient};
 
 use crate::clients::claude_cli::ClaudeCliProvider;
 

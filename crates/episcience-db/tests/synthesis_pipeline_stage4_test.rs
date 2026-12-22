@@ -8,7 +8,7 @@
 //! (`pipeline::fetch_claim_contents` as the owner, `narrate_cluster`, then
 //! `pipeline::stage4_persist` on one transaction) against an LLM-mock that returns
 //! a queue of canned responses. The mock is the upstream
-//! `epigraph_cli::enrichment::llm_client::MockLlmClient::with_responses(...)`
+//! `epigraph_service::llm::MockLlmClient::with_responses(...)`
 //! which we use directly — no need to reimplement.
 //!
 //! # Tests
@@ -44,9 +44,10 @@ use episcience_db::{SynthesisClustersRepository, SynthesisPipeline};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use epigraph_cli::enrichment::llm_client::{LlmProvider, MockLlmClient};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
+use epigraph_interfaces::LlmProvider;
+use epigraph_service::llm::MockLlmClient;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Test doubles for L (we use upstream MockLlmClient directly), Embedder, and P.
@@ -414,7 +415,7 @@ struct RecordingLlm {
 }
 
 #[async_trait]
-impl epigraph_cli::enrichment::llm_client::LlmProvider for RecordingLlm {
+impl epigraph_interfaces::LlmProvider for RecordingLlm {
     fn name(&self) -> &str {
         "recording"
     }
@@ -426,7 +427,7 @@ impl epigraph_cli::enrichment::llm_client::LlmProvider for RecordingLlm {
     async fn complete_json(
         &self,
         prompt: &str,
-    ) -> Result<serde_json::Value, epigraph_cli::enrichment::llm_client::LlmError> {
+    ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
         self.prompts.lock().unwrap().push(prompt.to_string());
         let summary: Vec<String> = self.cite.iter().map(|m| format!("[{m}]")).collect();
         Ok(serde_json::json!({"title": "t", "summary": summary.join(" ")}))
