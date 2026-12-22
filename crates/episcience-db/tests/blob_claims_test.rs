@@ -490,6 +490,36 @@ async fn links_follow_their_blob_and_a_group_claims_blob_is_not_widened() {
     assert_eq!(link_pair(a, b, team_claim).await.0, "group");
 }
 
+/// A link to a group claim waits for a publication of its blob that is under
+/// way, and is then refused, instead of copying the pair that is about to
+/// change. Kills: the inherit trigger reading the blob without a lock (the
+/// link commits at once, and a public blob is left on a group claim).
+#[tokio::test]
+async fn a_link_waits_for_a_change_of_its_blobs_visibility() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let who = &w.writer;
+    let c = group_claim(a, w.owner.agent, w.team).await;
+    let b = blob(a, who.agent, "group", w.team).await;
+    let v = viewer_of(a, who.agent).await;
+    let mut publishing = w.app.write_as(&v).await.unwrap();
+    sqlx::query("UPDATE blobs SET visibility = 'public' WHERE id = $1")
+        .bind(b)
+        .execute(&mut *publishing)
+        .await
+        .unwrap();
+
+    let new = new_link(b, c, who.agent);
+    let link = link_as(&w, who, &new);
+    tokio::pin!(link);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut link).await;
+    assert!(early.is_err(), "the link did not wait: {early:?}");
+    publishing.commit().await.unwrap();
+    let (code, msg) = link.await.expect_err("the blob is public now");
+    assert_eq!(code, "42501", "{msg}");
+    assert!(msg.contains("group blob of the claim's own group"), "{msg}");
+}
+
 /// A link of a sample's blob follows the sample: the propagation from samples
 /// reaches blobs, whose own reaches the links. Kills: a blobs trigger that
 /// does not fire for the propagation's own UPDATE.

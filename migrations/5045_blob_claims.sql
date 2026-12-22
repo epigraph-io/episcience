@@ -122,7 +122,11 @@ CREATE POLICY blob_claims_claim_visible ON public.blob_claims AS RESTRICTIVE FOR
 
 -- ─── Row guards ─────────────────────────────────────────────────────────────
 
--- A link's pair is its blob's, whatever the statement declared.
+-- A link's pair is its blob's, whatever the statement declared. FOR SHARE: a
+-- change of the blob's pair that is under way is waited for, and none starts
+-- until the link commits, when the propagation below sees it. A plain read
+-- could copy a pair that is about to change, and leave a public blob on a
+-- group claim. The lock needs what linking needs, write access to the blob.
 CREATE FUNCTION public.episcience_inherit_from_blob()
 RETURNS trigger
 LANGUAGE plpgsql SECURITY INVOKER
@@ -131,7 +135,14 @@ DECLARE
     v_owner uuid;
     v_vis   text;
 BEGIN
-    SELECT p.owner_group_id, p.visibility INTO v_owner, v_vis FROM blobs p WHERE p.id = NEW.blob_id;
+    SELECT p.owner_group_id, p.visibility INTO v_owner, v_vis
+      FROM blobs p WHERE p.id = NEW.blob_id FOR SHARE;
+    IF NOT FOUND THEN
+        -- Missing, or visible but not writable. For the second, copy the pair
+        -- unlocked: the policy above then refuses the row.
+        SELECT p.owner_group_id, p.visibility INTO v_owner, v_vis
+          FROM blobs p WHERE p.id = NEW.blob_id;
+    END IF;
     IF NOT FOUND THEN
         RAISE EXCEPTION 'blob % is not visible', NEW.blob_id USING ERRCODE = '23503';
     END IF;
