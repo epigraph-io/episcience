@@ -18,8 +18,8 @@ pub const MAX_LABEL_CHARS: usize = 200;
 /// Longest source URL (characters), as the table's CHECK.
 pub const MAX_SOURCE_URL_CHARS: usize = 2048;
 
-/// The refusal when only public claims are named and none of the caller's
-/// groups follows from them: the owner is asked for, never guessed.
+/// The refusal when only public claims are named, of more than one group: the
+/// owner is asked for, never guessed.
 pub const NAME_AN_OWNER: &str = "the claims do not determine an owner for the file: name an \
      owner_group_id the caller may write (admin or writer)";
 
@@ -99,9 +99,10 @@ fn trimmed(v: Option<String>) -> Option<String> {
 ///   claims of different groups cannot share a file). The caller must be able
 ///   to write that group, and may not name another.
 /// * Public claims only: `public` (or `group` with `group_only`), owned by the
-///   named group, or without one by the claims' single owner if the caller may
-///   write it. Otherwise refused with [`NAME_AN_OWNER`]: the caller's personal
-///   group is never assumed for a team's figures.
+///   named group, or without one by the claims' single owner. Otherwise
+///   refused with [`NAME_AN_OWNER`]: the caller's personal group is never
+///   assumed for a team's figures. The caller must be able to write the owner
+///   of each claim ([`refuse_another_teams_public_claim`]).
 ///
 /// A claim the caller cannot read is reported like a missing one.
 pub async fn new_file_ownership(
@@ -188,15 +189,39 @@ pub async fn check_stored_file(
     Ok(())
 }
 
+/// A claim's `(visibility, owner group)`, for a caller about to attach to it.
+/// Every attach path reads its claims here.
 async fn claim_pair(
     conn: &mut PgConnection,
     viewer: &Viewer,
     id: Uuid,
 ) -> Result<(String, Uuid), ApiError> {
-    KernelClaimRepository::content_and_pair_as(&mut *conn, viewer, id)
+    let (visibility, owner) = KernelClaimRepository::content_and_pair_as(&mut *conn, viewer, id)
         .await?
         .map(|(_, visibility, owner)| (visibility, owner))
-        .ok_or_else(|| ApiError::NotFound(format!("claim {id} not found")))
+        .ok_or_else(|| ApiError::NotFound(format!("claim {id} not found")))?;
+    refuse_another_teams_public_claim(viewer, id, &visibility, owner)?;
+    Ok((visibility, owner))
+}
+
+/// WHO MAY ATTACH TO A PUBLIC CLAIM: only someone who may write the group that
+/// owns it. A policy choice, held here and nowhere else: without this one
+/// call, anyone who can read a public claim may attach a file their own group
+/// owns, and everything else still holds (`list_figures` tells such a file
+/// apart and lists it last). Group claims have their own rule
+/// ([`new_file_ownership`], [`check_stored_file`] and the table's guard).
+fn refuse_another_teams_public_claim(
+    viewer: &Viewer,
+    id: Uuid,
+    visibility: &str,
+    owner: Uuid,
+) -> Result<(), ApiError> {
+    if visibility == "public" && !viewer.writable_groups().contains(&owner) {
+        return Err(ApiError::Forbidden(format!(
+            "attaching a file to public claim {id} needs write access to the group that owns it"
+        )));
+    }
+    Ok(())
 }
 
 /// The id a figure's blob is stored under: the same file attached again by

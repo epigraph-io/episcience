@@ -64,7 +64,7 @@ impl From<FigureRelation> for BlobClaimRelation {
 
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct FigureLinkArg {
-    #[schemars(description = "An existing claim you can read")]
+    #[schemars(description = "An existing claim whose owner group you may write")]
     pub claim_id: Uuid,
     #[schemars(description = "illustrates | is_figure_for | data_for")]
     pub relation: FigureRelation,
@@ -115,7 +115,7 @@ pub struct AttachFigureArgs {
     #[schemars(description = "The figures to attach (1 to 25)")]
     pub figures: Vec<FigureArg>,
     #[schemars(
-        description = "Owner group of the new files, when their claims are all public (default: the claims' own group, if you may write it). Not used with blob_id"
+        description = "Owner group of the new files, when their claims are all public (default: the claims' own group, if they share one). Not used with blob_id"
     )]
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,

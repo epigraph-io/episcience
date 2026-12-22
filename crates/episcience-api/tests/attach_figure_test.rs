@@ -530,9 +530,10 @@ async fn a_group_claims_figure_belongs_to_the_claims_group() {
     assert_eq!(fx.count("blobs").await, 1);
 }
 
-// Public claims: the file goes to the claims' own group when the caller writes
-// it, else to a named group; without either the call is refused, not defaulted
-// to the caller's personal group. `group_only` keeps it to that group.
+// Public claims: the file goes to the claims' own group, or to a named group
+// when the claims have several; without either the call is refused, not
+// defaulted to the caller's personal group. `group_only` keeps it to that
+// group.
 // Kills: a personal-group default; a named group taken without the writable
 // check; `group_only` ignored.
 #[tokio::test]
@@ -540,7 +541,8 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
     let fx = setup().await;
     let team = team_group(&fx.db.admin, &fx.h2, &[(fx.h1.agent, "writer")]).await;
     let of_team = fx.public_claim(&fx.h2, team).await;
-    let of_h2 = fx.public_claim(&fx.h2, fx.h2.personal_group).await;
+    let of_h1 = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
+    let both = [of_team, of_h1];
 
     let v = fx
         .attach(fx.h1.agent, one(inline(b"evident", &[of_team])))
@@ -551,19 +553,17 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
         (team, "public".to_string())
     );
 
-    for claims in [vec![of_h2], vec![of_team, of_h2]] {
-        let e = fx
-            .attach(fx.h1.agent, one(inline(b"ambiguous", &claims)))
-            .await
-            .unwrap_err();
-        assert!(e.contains("name an owner_group_id"), "{e}");
-    }
+    let e = fx
+        .attach(fx.h1.agent, one(inline(b"ambiguous", &both)))
+        .await
+        .unwrap_err();
+    assert!(e.contains("name an owner_group_id"), "{e}");
     let e = fx
         .attach(
             fx.h1.agent,
             AttachFigureArgs {
                 owner_group_id: Some(fx.h2.personal_group),
-                ..one(inline(b"ambiguous", &[of_h2]))
+                ..one(inline(b"ambiguous", &both))
             },
         )
         .await
@@ -576,7 +576,7 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
             AttachFigureArgs {
                 owner_group_id: Some(team),
                 group_only: true,
-                ..one(inline(b"ambiguous", &[of_h2]))
+                ..one(inline(b"ambiguous", &both))
             },
         )
         .await
@@ -586,8 +586,63 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
         (team, "group".to_string())
     );
     let outsider = principal(&fx.db.admin, "outsider").await;
-    assert_eq!(fx.figures_of(fx.h2.agent, of_h2).await.len(), 1);
-    assert!(fx.figures_of(outsider.agent, of_h2).await.is_empty());
+    assert_eq!(fx.figures_of(fx.h2.agent, of_h1).await.len(), 1);
+    assert!(fx.figures_of(outsider.agent, of_h1).await.is_empty());
+}
+
+// Someone who can read a public claim but not write its owner group attaches
+// nothing to it: not inline, not by upload, not with a stored blob, not with a
+// token that names it, and not by naming a group of their own as owner. The
+// same calls succeed on their own claim.
+// Kills: the ownership check removed from any of the paths.
+#[tokio::test]
+async fn another_teams_public_claim_takes_no_files() {
+    let fx = setup().await;
+    let team = team_group(&fx.db.admin, &fx.h2, &[]).await;
+    let theirs = fx.public_claim(&fx.h2, team).await;
+    let mine = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
+    let stored = fx
+        .attach(fx.h1.agent, one(inline(b"stored", &[mine])))
+        .await
+        .expect("a file of my own");
+    let stored = id_of(&stored["figures"][0]["blob_id"]);
+    let ways = |claim: Uuid| {
+        [
+            inline(b"inline", &[claim]),
+            upload(b"uploaded", &[claim]),
+            FigureArg {
+                links: links(&[claim]),
+                blob_id: Some(stored),
+                ..Default::default()
+            },
+        ]
+        .map(|figure| AttachFigureArgs {
+            owner_group_id: Some(fx.h1.personal_group),
+            ..one(figure)
+        })
+    };
+    for args in ways(theirs) {
+        let label = format!("{args:?}");
+        let e = fx.attach(fx.h1.agent, args).await.unwrap_err();
+        assert!(e.contains("the group that owns it"), "{label}: {e}");
+    }
+    let bytes = b"by token".to_vec();
+    let put_on = |claim: Uuid| {
+        let g = FigureGrant {
+            owner_group_id: Some(fx.h1.personal_group),
+            ..grant(fx.h1.agent, claim, &bytes, 300)
+        };
+        key().sign_figures(&g).unwrap()
+    };
+    let r = put(&fx.rest, &put_on(theirs), &bytes).await;
+    assert_eq!(r.status_code(), StatusCode::FORBIDDEN, "{}", r.text());
+    assert!(fx.figures_of(fx.h2.agent, theirs).await.is_empty());
+
+    for args in ways(mine) {
+        fx.attach(fx.h1.agent, args).await.expect("control");
+    }
+    let r = put(&fx.rest, &put_on(mine), &bytes).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
 }
 
 // `list_figures` pages with its own cursor, names the owner of each file, and
