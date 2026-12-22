@@ -25,7 +25,7 @@ use epigraph_crypto::ContentHasher;
 use epigraph_db::RevokedAccessTokenRepository;
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
 use episcience_api::auth::upload_token::{
-    FigureGrant, FigureGrantItem, FigureSource, UploadGrant, UploadTokenKey,
+    FigureGrant, FigureGrantItem, FigureSource, FigureTokenKey, UploadGrant, UploadTokenKey,
 };
 use episcience_api::mcp::figures::{
     AttachFigureArgs, FigureArg, FigureLinkArg, FigureRelation, ListFiguresArgs,
@@ -50,8 +50,15 @@ use uuid::Uuid;
 const KEY: &[u8] = b"test-upload-token-key-0123456789abcdef";
 const UPLOAD: &str = "/api/v1/eln/figures/upload";
 
-fn key() -> UploadTokenKey {
-    UploadTokenKey::new(KEY).expect("a 38-byte key")
+/// The figure token key.
+fn key() -> FigureTokenKey {
+    FigureTokenKey::new(KEY).expect("a 38-byte key")
+}
+
+/// The blob upload key, always configured next to the figure one: it must turn
+/// nothing on here.
+fn blob_key() -> UploadTokenKey {
+    UploadTokenKey::new(b"test-blob-upload-key-0123456789abcdef").expect("a 37-byte key")
 }
 
 fn embedder() -> Arc<dyn EmbeddingService> {
@@ -68,6 +75,7 @@ async fn rest(pool: &PgPool, blob_dir: &Path, with_key: bool) -> TestServer {
     };
     TestServer::new(episcience_api::create_router_with_uploads(
         state,
+        Some(blob_key()),
         with_key.then(key),
     ))
     .expect("build TestServer")
@@ -80,7 +88,11 @@ async fn mcp(pool: &PgPool, blob_dir: &Path) -> EpiscienceServer {
         blob_dir.to_path_buf(),
         1024 * 1024,
     )
-    .with_upload_tokens(Some(key()), Some("https://eln.example.test".to_string()))
+    .with_upload_tokens(
+        Some(blob_key()),
+        Some("https://eln.example.test".to_string()),
+    )
+    .with_figure_tokens(Some(key()))
 }
 
 async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
@@ -675,8 +687,10 @@ async fn a_batch_is_all_or_nothing() {
 
 // The token is the route's whole authority, so every way it can be wrong is
 // refused and stores nothing: missing, rewritten, expired, a blob upload
-// token. Without a key the route is off. The control grant succeeds.
-// Kills: the MAC, expiry or kind check removed; the route on without a key.
+// token. With only the blob upload key set the route is off and MCP issues no
+// figure token. The control grant succeeds.
+// Kills: the MAC, expiry or kind check removed; the route, or the tool's
+// upload figures, turned on by the blob upload key.
 #[tokio::test]
 async fn only_a_valid_figure_token_uploads() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -692,7 +706,7 @@ async fn only_a_valid_figure_token_uploads() {
     let forged =
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant(fx.h2.agent, c, &bytes, 300)).unwrap());
     let parts: Vec<&str> = good.split('.').collect();
-    let blob_token = key()
+    let blob_token = blob_key()
         .sign(&UploadGrant {
             blob_id: Uuid::now_v7(),
             agent_id: fx.h1.agent,
@@ -728,6 +742,15 @@ async fn only_a_valid_figure_token_uploads() {
     let off = rest(&fx.db.admin, fx.blobs.path(), false).await;
     let r = put(&off, &good, &bytes).await;
     assert_eq!(r.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    let tool = mcp(&fx.db.admin, fx.blobs.path())
+        .await
+        .with_figure_tokens(None);
+    let ext = as_caller(&tool, fx.h1.agent).await;
+    let e = tool
+        .attach_figure(Parameters(one(upload(&bytes, &[c]))), ext)
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("not configured"), "{}", e.message);
     assert_eq!(fx.count("blobs").await, 0);
 
     let r = put(&fx.rest, &good, &bytes).await;

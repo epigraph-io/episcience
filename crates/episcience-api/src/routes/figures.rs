@@ -21,7 +21,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::auth::upload_token::{UploadTokenKey, FIGURE_TOKEN_HEADER, FIGURE_UPLOAD_PATH};
+use crate::auth::upload_token::{FigureTokenKey, FIGURE_TOKEN_HEADER, FIGURE_UPLOAD_PATH};
 use crate::errors::ApiError;
 use crate::figures::{figure_blob_id, link_all, new_file_ownership, FigureView};
 use crate::middleware::refuse_revoked;
@@ -34,13 +34,13 @@ const TOKEN_REFUSED: &str = "figure token invalid or expired";
 
 async fn upload_figure(
     State(state): State<ElnState>,
-    Extension(key): Extension<Option<UploadTokenKey>>,
+    Extension(key): Extension<Option<FigureTokenKey>>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Json<FigureView>, ApiError> {
     let Some(key) = key else {
         return Err(ApiError::ServiceUnavailable(
-            "out-of-band upload is not configured on this server".into(),
+            "figure upload is not configured on this server".into(),
         ));
     };
     let token = headers
@@ -154,7 +154,7 @@ async fn upload_figure(
 }
 
 /// The bearerless figure upload route; without `key` it answers 503.
-pub fn router(state: ElnState, key: Option<UploadTokenKey>) -> Router {
+pub fn router(state: ElnState, key: Option<FigureTokenKey>) -> Router {
     Router::new()
         .route(FIGURE_UPLOAD_PATH, put(upload_figure))
         .layer(Extension(key))

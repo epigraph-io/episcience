@@ -22,9 +22,11 @@
 //! Unset, the feature is off: MCP issues no token and the route refuses every
 //! upload.
 //!
-//! MCP `attach_figure` (backlog d2ab4f4e) uses the same key and format for a
-//! second kind of token, a signed [`FigureGrant`] for [`FIGURE_UPLOAD_PATH`],
-//! under its own MAC domain: neither kind verifies as the other. A figure
+//! MCP `attach_figure` (backlog d2ab4f4e) uses the same format for a second
+//! kind of token, a signed [`FigureGrant`] for [`FIGURE_UPLOAD_PATH`], under
+//! its own MAC domain and its own key ([`FIGURE_TOKEN_KEY_VAR`], a
+//! [`FigureTokenKey`]): neither kind verifies as the other, and setting the
+//! blob upload key does not turn figure uploads on. A figure
 //! token is a bearer capability (its route takes no `Authorization` header),
 //! so it never outlives the MCP access token it was issued under
 //! ([`UploadTokenKey::issued_exp_within`]). It has no revocation of its own:
@@ -43,6 +45,13 @@ use uuid::Uuid;
 /// The HMAC key of upload tokens. Both the REST server (which accepts them)
 /// and the MCP server (which issues them) read it; unset, neither does.
 pub const UPLOAD_TOKEN_KEY_VAR: &str = "EPISCIENCE_UPLOAD_TOKEN_KEY";
+
+/// The HMAC key of figure tokens, a different value from
+/// [`UPLOAD_TOKEN_KEY_VAR`]'s. Unset (the default), `attach_figure` issues no
+/// token and [`FIGURE_UPLOAD_PATH`] refuses every upload. Whoever holds this
+/// key can sign a grant for ANY agent, so it stands for all of them on that
+/// route.
+pub const FIGURE_TOKEN_KEY_VAR: &str = "EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY";
 
 /// The REST server's externally reachable origin (e.g. `https://eln.example`),
 /// which MCP puts in front of the upload path. Unset, MCP returns the path
@@ -200,9 +209,13 @@ impl UploadTokenKey {
     /// # Errors
     /// A shorter key.
     pub fn new(bytes: &[u8]) -> Result<Self, String> {
+        Self::named(bytes, UPLOAD_TOKEN_KEY_VAR)
+    }
+
+    fn named(bytes: &[u8], var: &str) -> Result<Self, String> {
         if bytes.len() < MIN_KEY_BYTES {
             return Err(format!(
-                "{UPLOAD_TOKEN_KEY_VAR} is refused: {} bytes, at least {MIN_KEY_BYTES} required",
+                "{var} is refused: {} bytes, at least {MIN_KEY_BYTES} required",
                 bytes.len()
             ));
         }
@@ -255,19 +268,6 @@ impl UploadTokenKey {
         )
     }
 
-    /// Sign a figure grant as it is.
-    ///
-    /// # Errors
-    /// A grant larger than [`MAX_FIGURE_GRANT_BYTES`].
-    pub fn sign_figures(&self, grant: &FigureGrant) -> Result<String, String> {
-        self.sign_payload(
-            FIGURE_DOMAIN,
-            grant,
-            MAX_FIGURE_GRANT_BYTES,
-            "attach fewer figures per call",
-        )
-    }
-
     fn sign_payload<G: Serialize>(
         &self,
         domain: &[u8],
@@ -299,14 +299,6 @@ impl UploadTokenKey {
     /// The [`TokenRefusal`].
     pub fn verify(&self, token: &str, now: i64) -> Result<UploadGrant, TokenRefusal> {
         self.verify_payload(DOMAIN, token, now, |g: &UploadGrant| g.exp)
-    }
-
-    /// As [`Self::verify`], for a figure token.
-    ///
-    /// # Errors
-    /// The [`TokenRefusal`].
-    pub fn verify_figures(&self, token: &str, now: i64) -> Result<FigureGrant, TokenRefusal> {
-        self.verify_payload(FIGURE_DOMAIN, token, now, |g: &FigureGrant| g.exp)
     }
 
     fn verify_payload<G: DeserializeOwned>(
@@ -344,6 +336,65 @@ impl UploadTokenKey {
             return Err(TokenRefusal::LifetimeTooLong);
         }
         Ok(grant)
+    }
+}
+
+/// The key of figure tokens ([`FIGURE_TOKEN_KEY_VAR`]); a type of its own, so
+/// the blob upload key cannot be passed in its place.
+#[derive(Clone, Debug)]
+pub struct FigureTokenKey(UploadTokenKey);
+
+impl FigureTokenKey {
+    /// A key of at least [`MIN_KEY_BYTES`] bytes.
+    ///
+    /// # Errors
+    /// A shorter key.
+    pub fn new(bytes: &[u8]) -> Result<Self, String> {
+        UploadTokenKey::named(bytes, FIGURE_TOKEN_KEY_VAR).map(Self)
+    }
+
+    /// The key from the environment value: `None` when unset or empty (figure
+    /// upload is off).
+    ///
+    /// # Errors
+    /// A set key (refuse boot) that is too short, or is the blob upload key
+    /// `blob_key`: a holder of that one must not gain this one's power.
+    pub fn from_env_value(
+        value: Option<String>,
+        blob_key: Option<&UploadTokenKey>,
+    ) -> Result<Option<Self>, String> {
+        let Some(v) = value.filter(|v| !v.is_empty()) else {
+            return Ok(None);
+        };
+        let key = Self::new(v.as_bytes())?;
+        if blob_key.is_some_and(|b| b.0 == key.0 .0) {
+            return Err(format!(
+                "{FIGURE_TOKEN_KEY_VAR} is refused: it must differ from {UPLOAD_TOKEN_KEY_VAR}"
+            ));
+        }
+        Ok(Some(key))
+    }
+
+    /// Sign a figure grant as it is.
+    ///
+    /// # Errors
+    /// A grant larger than [`MAX_FIGURE_GRANT_BYTES`].
+    pub fn sign_figures(&self, grant: &FigureGrant) -> Result<String, String> {
+        self.0.sign_payload(
+            FIGURE_DOMAIN,
+            grant,
+            MAX_FIGURE_GRANT_BYTES,
+            "attach fewer figures per call",
+        )
+    }
+
+    /// As [`UploadTokenKey::verify`], for a figure token.
+    ///
+    /// # Errors
+    /// The [`TokenRefusal`].
+    pub fn verify_figures(&self, token: &str, now: i64) -> Result<FigureGrant, TokenRefusal> {
+        self.0
+            .verify_payload(FIGURE_DOMAIN, token, now, |g: &FigureGrant| g.exp)
     }
 }
 
@@ -390,6 +441,32 @@ mod tests {
 
     fn key() -> UploadTokenKey {
         UploadTokenKey::new(&[7u8; 32]).unwrap()
+    }
+
+    /// A figure key of the SAME bytes as [`key`], so that only the MAC domain
+    /// tells the two kinds of token apart.
+    fn figure_key() -> FigureTokenKey {
+        FigureTokenKey(key())
+    }
+
+    // Kills: the figure key defaulting to the blob key, a short one accepted,
+    // or one value accepted for both.
+    #[test]
+    fn the_figure_key_is_its_own_and_off_by_default() {
+        let from = |v: Option<&str>, blob: Option<&UploadTokenKey>| {
+            FigureTokenKey::from_env_value(v.map(String::from), blob)
+        };
+        let shared = "k".repeat(32);
+        let blob = UploadTokenKey::new(shared.as_bytes()).unwrap();
+        assert!(from(None, Some(&blob)).unwrap().is_none());
+        assert!(from(Some(""), Some(&blob)).unwrap().is_none());
+        let short = from(Some("short"), None).unwrap_err();
+        assert!(short.contains(FIGURE_TOKEN_KEY_VAR), "{short}");
+        assert!(from(Some(&shared), None).unwrap().is_some());
+        let same = from(Some(&shared), Some(&blob)).unwrap_err();
+        assert!(same.contains("must differ"), "{same}");
+        assert!(!same.contains(&shared), "the key is not printed");
+        assert!(from(Some(&"f".repeat(32)), Some(&blob)).unwrap().is_some());
     }
 
     fn grant(exp: i64) -> UploadGrant {
@@ -555,12 +632,12 @@ mod tests {
     #[test]
     fn token_kinds_are_not_interchangeable() {
         let g = figure_grant(1);
-        let figures = key().sign_figures(&g).unwrap();
-        assert_eq!(key().verify_figures(&figures, NOW).unwrap(), g);
+        let figures = figure_key().sign_figures(&g).unwrap();
+        assert_eq!(figure_key().verify_figures(&figures, NOW).unwrap(), g);
         assert_eq!(key().verify(&figures, NOW), Err(TokenRefusal::BadSignature));
         let blob = key().sign(&grant(NOW + 300)).unwrap();
         assert_eq!(
-            key().verify_figures(&blob, NOW),
+            figure_key().verify_figures(&blob, NOW),
             Err(TokenRefusal::BadSignature)
         );
     }
@@ -569,11 +646,11 @@ mod tests {
     // larger grant is refused with what to do about it.
     #[test]
     fn a_figure_token_fits_one_header_line() {
-        assert!(key().sign_figures(&figure_grant(15)).is_ok());
+        assert!(figure_key().sign_figures(&figure_grant(15)).is_ok());
         let mut n = 1;
         let mut longest = 0;
         let refusal = loop {
-            match key().sign_figures(&figure_grant(n)) {
+            match figure_key().sign_figures(&figure_grant(n)) {
                 Ok(t) => longest = longest.max(t.len()),
                 Err(e) => break e,
             }

@@ -290,9 +290,9 @@ pub async fn handle(
     let signer = if declared.is_empty() {
         None
     } else {
-        let key = server.upload_tokens.as_ref().ok_or_else(|| {
+        let key = server.figure_tokens.as_ref().ok_or_else(|| {
             invalid_request(
-                "upload is not configured on this server; send the bytes inline as \
+                "figure upload is not configured on this server; send the bytes inline as \
                  file_bytes_base64",
             )
         })?;

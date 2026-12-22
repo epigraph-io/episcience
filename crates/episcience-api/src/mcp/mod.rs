@@ -94,6 +94,10 @@ pub struct EpiscienceServer {
     /// (`EPISCIENCE_UPLOAD_TOKEN_KEY`, the REST server's too). `None`: upload
     /// mode is refused.
     pub(crate) upload_tokens: Option<crate::auth::upload_token::UploadTokenKey>,
+    /// The key `attach_figure` signs figure tokens with
+    /// (`EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY`). `None`: it takes no upload
+    /// figures.
+    pub(crate) figure_tokens: Option<crate::auth::upload_token::FigureTokenKey>,
     /// The REST server's origin for the upload URL
     /// (`EPISCIENCE_UPLOAD_BASE_URL`); `None` returns the path alone.
     pub(crate) upload_base_url: Option<String>,
@@ -119,6 +123,7 @@ impl EpiscienceServer {
             blob_dir,
             max_upload_bytes,
             upload_tokens: None,
+            figure_tokens: None,
             upload_base_url: None,
         }
     }
@@ -134,6 +139,18 @@ impl EpiscienceServer {
     ) -> Self {
         self.upload_tokens = key;
         self.upload_base_url = base_url.filter(|b| !b.trim().is_empty());
+        self
+    }
+
+    /// Turn on `attach_figure`'s upload figures: tokens signed with `key` for
+    /// `PUT /api/v1/eln/figures/upload` on [`Self::with_upload_tokens`]'s
+    /// base. The REST server must hold the same key.
+    #[must_use]
+    pub fn with_figure_tokens(
+        mut self,
+        key: Option<crate::auth::upload_token::FigureTokenKey>,
+    ) -> Self {
+        self.figure_tokens = key;
         self
     }
 
