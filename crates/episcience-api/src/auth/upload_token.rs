@@ -27,8 +27,8 @@
 //! its own MAC domain and its own key ([`FIGURE_TOKEN_KEY_VAR`], a
 //! [`FigureTokenKey`]): neither kind verifies as the other, and setting the
 //! blob upload key does not turn figure uploads on. A figure
-//! token is a bearer capability (its route takes no `Authorization` header),
-//! so it never outlives the MCP access token it was issued under
+//! token is a bearer capability (its route takes it as `Authorization: Bearer`,
+//! in place of an access token), so it never outlives the MCP access token it was issued under
 //! ([`UploadTokenKey::issued_exp_within`]). It has no revocation of its own:
 //! its short life is what limits it.
 
@@ -84,9 +84,6 @@ pub const UPLOAD_TOKEN_HEADER: &str = "x-upload-token";
 
 /// The upload route's path.
 pub const UPLOAD_PATH: &str = "/api/v1/eln/blobs/upload";
-
-/// The header that carries the token on the figure upload route.
-pub const FIGURE_TOKEN_HEADER: &str = "x-figure-token";
 
 /// The figure upload route's path.
 pub const FIGURE_UPLOAD_PATH: &str = "/api/v1/eln/figures/upload";
@@ -665,7 +662,7 @@ mod tests {
         assert!(refusal.contains("fewer figures"), "{refusal}");
         assert!(longest > 6000, "the loop reached the cap: {longest}");
         let most = MAX_FIGURE_GRANT_BYTES.div_ceil(3) * 4 + VERSION.len() + 2 + 43;
-        assert!(most + FIGURE_TOKEN_HEADER.len() + 4 <= 8192, "{most}");
+        assert!(most + "authorization: Bearer \r\n".len() <= 8192, "{most}");
     }
 
     #[test]

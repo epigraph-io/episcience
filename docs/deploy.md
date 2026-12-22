@@ -49,7 +49,7 @@ in `EPISCIENCE_MCP_ALLOWED_HOSTS`. A unix-socket listener has no `Host` check.
 | `EPISCIENCE_MCP_ALLOWED_HOSTS` | - | optional | Comma-separated hostnames or `host:port` authorities the TCP MCP listener serves besides loopback and its listen address (see above). |
 | `EPISCIENCE_BLOB_DIR`, `EPISCIENCE_MAX_UPLOAD_BYTES` | optional | optional | Both processes must agree on the blob directory. The MCP transport reads a request body of at most the base64 size of `EPISCIENCE_MAX_UPLOAD_BYTES` plus 1 MiB (never below 4 MiB), and answers a larger one with 413. |
 | `EPISCIENCE_UPLOAD_TOKEN_KEY` | optional | optional | Out-of-band blob upload (MCP `attach_blob` upload mode, then `PUT /api/v1/eln/blobs/upload`). The HMAC key of the upload tokens: set the SAME value (at least 32 bytes) on both units. Unset or empty = off (MCP issues no token, the route answers 503); set but shorter than 32 bytes refuses boot. Tokens live at most 10 minutes (MCP issues them for 9, so the two units' clocks may differ by up to 60 s); rotating the key invalidates the outstanding ones. It does not turn figure uploads on. |
-| `EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY` | optional | optional | Turns on `PUT /api/v1/eln/figures/upload` (MCP `attach_figure` with files declared for upload), a route that takes NO access token: a signed figure token is its whole authority. **Whoever holds this key can act as any agent on that route**: sign a token in that agent's name, then store files and attach them to claims wherever that agent may write. Keep it as closely as a token-signing key, on these two units only, and leave it unset unless the route is wanted. Unset or empty (default) = off: MCP issues no figure token, the route answers 503, and `attach_figure` still takes stored blobs and inline base64. To turn it on, set the SAME value (at least 32 bytes) on both units; a shorter value, or the value of `EPISCIENCE_UPLOAD_TOKEN_KEY`, refuses boot. Both units log at boot whether it is on. Figure tokens live at most 10 minutes and never longer than the MCP access token they were issued under; rotating or unsetting the key ends the outstanding ones. |
+| `EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY` | optional | optional | Turns on `PUT /api/v1/eln/figures/upload` (MCP `attach_figure` with files declared for upload), a route that takes NO access token: a signed figure token, sent as `Authorization: Bearer`, is its whole authority. **Whoever holds this key can act as any agent on that route**: sign a token in that agent's name, then store files and attach them to claims wherever that agent may write. Keep it as closely as a token-signing key, on these two units only, and leave it unset unless the route is wanted. Unset or empty (default) = off: MCP issues no figure token, the route answers 503, and `attach_figure` still takes stored blobs and inline base64. To turn it on, set the SAME value (at least 32 bytes) on both units; a shorter value, or the value of `EPISCIENCE_UPLOAD_TOKEN_KEY`, refuses boot. Both units log at boot whether it is on. Figure tokens live at most 10 minutes and never longer than the MCP access token they were issued under; rotating or unsetting the key ends the outstanding ones. |
 | `EPISCIENCE_UPLOAD_BASE_URL` | - | optional | The REST server's origin as an uploading client reaches it (e.g. `https://<eln host>`), put in front of `/api/v1/eln/blobs/upload` and `/api/v1/eln/figures/upload` in the upload URL MCP returns. Unset = the path alone. |
 | `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` | - | transition only | Unset/empty/`0/false/off` (default) = strict: `tools/call` needs an `aud = "episcience"` token. `1/true/on` = `tools/call` also accepts a kernel-audience (`aud = "epigraph-api"`) token, warned at boot; set it only while the deployed kernel gateway still forwards the caller's kernel token (before it exchanges tokens), then unset it. Any other value refuses boot. |
 | `EPISCIENCE_ALLOW_UNAUTHENTICATED_HTTP` | - | dev only | Mutually exclusive with `EPIGRAPH_JWT_SECRET` and `EPIGRAPH_JWT_JWKS`; loopback or unix listener only. The server can initialize and list tools; **every `tools/call` is refused**. |
@@ -454,9 +454,17 @@ refuses it (a version and a table it does not know).
 Attaching files without their bytes passing through the conversation is off by default. It needs
 `EPISCIENCE_FIGURE_UPLOAD_TOKEN_KEY` on both units (read its row above first: its holder can act as any agent on
 the upload route) and `EPISCIENCE_UPLOAD_BASE_URL` on the MCP unit. The proxy
-in front of the REST server must also pass `PUT /api/v1/eln/figures/upload` with its `X-Figure-Token` header
-(up to 8 KiB) and a body of up to `EPISCIENCE_MAX_UPLOAD_BYTES`. That route takes NO bearer: the token, issued
-to an authenticated MCP caller, is the credential.
+in front of the REST server must also pass `PUT /api/v1/eln/figures/upload` with its `Authorization` header
+unchanged (up to 8 KiB) and a body of up to `EPISCIENCE_MAX_UPLOAD_BYTES`. The bearer on that route is the figure
+token, issued to an authenticated MCP caller; an access token is refused there. Sending it from a file keeps it
+out of process lists and shell history:
+
+```sh
+umask 077
+printf 'Authorization: Bearer %s\n' "$(cat figure-token)" > header.txt
+curl -X PUT -H @header.txt --data-binary @figure.png "https://<eln host>/api/v1/eln/figures/upload"
+rm header.txt
+```
 
 Rollback, on an explicit decision only: install the pre-5045 binaries and restart the MCP server and the
 server, export and delete the rows of `blob_claims` (count them as the migration owner, as for 5043 above),

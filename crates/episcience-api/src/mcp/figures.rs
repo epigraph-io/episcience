@@ -38,7 +38,6 @@ pub const MAX_LIST_CLAIMS: usize = 50;
 const DEFAULT_LIST_LIMIT: i64 = 100;
 const MAX_LIST_LIMIT: i64 = 500;
 const MAX_NAME_CHARS: usize = 255;
-const FIGURE_TOKEN_HEADER_NAME: &str = "X-Figure-Token";
 
 /// How a file relates to the claim it is attached to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -163,7 +162,7 @@ struct FigureResult {
 struct FigureUpload {
     upload_url: String,
     method: &'static str,
-    token_header: &'static str,
+    /// Sent as `Authorization: Bearer <token>`.
     token: String,
     expires_at: chrono::DateTime<chrono::Utc>,
 }
@@ -455,7 +454,6 @@ pub async fn handle(
             Some(FigureUpload {
                 upload_url: figure_upload_url(server.upload_base_url.as_deref()),
                 method: "PUT",
-                token_header: FIGURE_TOKEN_HEADER_NAME,
                 token,
                 expires_at: chrono::DateTime::from_timestamp(exp, 0).unwrap_or(now),
             })

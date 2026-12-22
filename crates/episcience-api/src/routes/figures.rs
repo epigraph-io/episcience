@@ -1,9 +1,10 @@
 //! `PUT /api/v1/eln/figures/upload`: the second step of MCP `attach_figure`'s
-//! upload mode (backlog d2ab4f4e). The body is one file's bytes; the
-//! `X-Figure-Token` header is the token MCP issued for the batch.
+//! upload mode (backlog d2ab4f4e). The body is one file's bytes; the token
+//! MCP issued for the batch is sent as `Authorization: Bearer`, the header
+//! that proxies, clients and logs already treat as a secret.
 //!
-//! The route is OUTSIDE the bearer gate: an MCP session has no token this API
-//! accepts, so the figure token is the whole authority. It is signed, allows
+//! The route is OUTSIDE the access-token gate: an MCP session has no token
+//! this API accepts, so the figure token is the whole authority. It is signed, allows
 //! only the files (by SHA-256 and size) and links it lists, and lives at most
 //! ten minutes and never longer than the access token it was issued under,
 //! which is what ends it: it has no revocation of its own. (The `jti` it names
@@ -22,7 +23,7 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::auth::upload_token::{FigureTokenKey, FIGURE_TOKEN_HEADER, FIGURE_UPLOAD_PATH};
+use crate::auth::upload_token::{FigureTokenKey, FIGURE_UPLOAD_PATH};
 use crate::errors::ApiError;
 use crate::figures::{figure_blob_id, link_all, new_file_ownership, FigureView};
 use crate::middleware::refuse_revoked;
@@ -35,7 +36,7 @@ use episcience_db::BlobRepository;
 const CLAIMS_CHANGED: &str = "the claims of this file changed since its token was issued, and \
      with them who would own or read it; nothing was stored: call attach_figure again";
 
-/// 403 text for every token refusal: which check failed is not disclosed.
+/// 401 text for every token refusal: which check failed is not disclosed.
 const TOKEN_REFUSED: &str = "figure token invalid or expired";
 
 async fn upload_figure(
@@ -50,12 +51,15 @@ async fn upload_figure(
         ));
     };
     let token = headers
-        .get(FIGURE_TOKEN_HEADER)
+        .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError::Forbidden(format!("{FIGURE_TOKEN_HEADER} is required")))?;
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ApiError::Unauthorized("send the figure token as Authorization: Bearer".into())
+        })?;
     let grant = key
         .verify_figures(token, chrono::Utc::now().timestamp())
-        .map_err(|_| ApiError::Forbidden(TOKEN_REFUSED.into()))?;
+        .map_err(|_| ApiError::Unauthorized(TOKEN_REFUSED.into()))?;
     refuse_revoked(&state.db, grant.session_jti).await?;
     let viewer = state.db.resolve_principal(Some(grant.agent_id)).await?;
 
@@ -168,7 +172,7 @@ async fn upload_figure(
     }))
 }
 
-/// The bearerless figure upload route; without `key` it answers 503.
+/// The figure upload route, outside the access-token gate; without `key` it answers 503.
 pub fn router(state: ElnState, key: Option<FigureTokenKey>) -> Router {
     Router::new()
         .route(FIGURE_UPLOAD_PATH, put(upload_figure))

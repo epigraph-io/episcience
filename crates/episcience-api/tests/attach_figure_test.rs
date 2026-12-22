@@ -16,7 +16,7 @@ mod token;
 #[path = "support/mcp_http.rs"]
 mod mcp_http;
 
-use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::header::{HeaderValue, AUTHORIZATION};
 use axum::http::StatusCode;
 use axum_test::{TestResponse, TestServer};
 use base64::Engine;
@@ -45,7 +45,7 @@ use sqlx::PgPool;
 use std::path::Path;
 use std::sync::Arc;
 use testdb::{claim, claim_pair, principal, team_group, Principal, TestDb};
-use token::{jwt_secret_bytes, mcp_jwt, mint, TokenSpec};
+use token::{jwt_secret_bytes, mcp_jwt, mint, mint_test_jwt, TokenSpec};
 use uuid::Uuid;
 
 const KEY: &[u8] = b"test-upload-token-key-0123456789abcdef";
@@ -301,13 +301,13 @@ fn id_of(v: &Value) -> Uuid {
     v.as_str().expect("an id").parse().expect("a uuid")
 }
 
-/// The PUT as an MCP session's shell sends it: the figure token, no bearer.
+/// The PUT as an MCP session's shell sends it: the figure token as the bearer.
 async fn put(server: &TestServer, token: &str, bytes: &[u8]) -> TestResponse {
     server
         .put(UPLOAD)
         .add_header(
-            HeaderName::from_static("x-figure-token"),
-            HeaderValue::from_str(token).expect("token header"),
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("token header"),
         )
         .bytes(bytes.to_vec().into())
         .await
@@ -335,11 +335,11 @@ fn grant(by: &Principal, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
 }
 
 // The whole flow over MCP HTTP: one call declares two figures of a paper, one
-// token uploads both WITHOUT an Authorization header, and the links are on the
+// token uploads both with no access token, and the links are on the
 // existing claims with every source field. No claim is created. A repeated PUT
 // and a repeated call add nothing. A body the token does not list is refused.
 // A figure token whose session `jti` is on the denylist is refused.
-// Kills: the route behind the bearer gate; the grant dropping a source field;
+// Kills: the route behind the access-token gate; the grant dropping a source field;
 // a random blob id (a replay makes a second blob); the session's jti not
 // carried from the bearer, or not checked at the PUT.
 #[tokio::test]
@@ -376,7 +376,6 @@ async fn an_mcp_session_uploads_a_batch_with_its_figure_token_alone() {
         issued["upload"]["upload_url"],
         json!(format!("https://eln.example.test{UPLOAD}"))
     );
-    assert_eq!(issued["upload"]["token_header"], json!("X-Figure-Token"));
     assert_eq!(fx.count("blobs").await, 0, "nothing stored before the PUT");
     let token = issued["upload"]["token"].as_str().unwrap().to_string();
 
@@ -849,7 +848,7 @@ async fn a_batch_is_all_or_nothing() {
 
 // The token is the route's whole authority, so every way it can be wrong is
 // refused and stores nothing: missing, rewritten, expired, a blob upload
-// token. With only the blob upload key set the route is off and MCP issues no
+// token, the agent's own valid access token. With only the blob upload key set the route is off and MCP issues no
 // figure token. The control grant succeeds.
 // Kills: the MAC, expiry or kind check removed; the route, or the tool's
 // upload figures, turned on by the blob upload key.
@@ -862,7 +861,7 @@ async fn only_a_valid_figure_token_uploads() {
     let good = key().sign_figures(&grant(&fx.h1, c, &bytes, 300)).unwrap();
 
     let none = fx.rest.put(UPLOAD).bytes(bytes.clone().into()).await;
-    assert_eq!(none.status_code(), StatusCode::FORBIDDEN);
+    assert_eq!(none.status_code(), StatusCode::UNAUTHORIZED);
     let forged =
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant(&fx.h2, c, &bytes, 300)).unwrap());
     let parts: Vec<&str> = good.split('.').collect();
@@ -887,11 +886,12 @@ async fn only_a_valid_figure_token_uploads() {
             key().sign_figures(&grant(&fx.h1, c, &bytes, -1)).unwrap(),
         ),
         ("a blob token", blob_token),
+        ("an access token", mint_test_jwt(fx.h1.agent)),
     ] {
         let r = put(&fx.rest, &token, &bytes).await;
         assert_eq!(
             r.status_code(),
-            StatusCode::FORBIDDEN,
+            StatusCode::UNAUTHORIZED,
             "{what}: {}",
             r.text()
         );
