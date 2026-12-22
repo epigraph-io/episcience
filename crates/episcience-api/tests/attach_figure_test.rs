@@ -16,7 +16,7 @@ mod token;
 #[path = "support/mcp_http.rs"]
 mod mcp_http;
 
-use axum::http::header::{HeaderValue, AUTHORIZATION};
+use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::StatusCode;
 use axum_test::{TestResponse, TestServer};
 use base64::Engine;
@@ -857,10 +857,12 @@ async fn a_batch_is_all_or_nothing() {
 }
 
 // The token is the route's whole authority, so every way it can be wrong is
-// refused and stores nothing: missing, rewritten, expired, a blob upload
-// token, the agent's own valid access token. With only the blob upload key set the route is off and MCP issues no
-// figure token. The control grant succeeds.
-// Kills: the MAC, expiry or kind check removed; the route, or the tool's
+// refused and stores nothing: missing, sent valid in the X-Figure-Token header
+// instead of Authorization, rewritten, expired, a blob upload token, the
+// agent's own valid access token. With only the blob upload key set the route
+// is off and MCP issues no figure token. The control grant succeeds.
+// Kills: X-Figure-Token accepted beside Authorization; the MAC, expiry or kind
+// check removed; the route, or the tool's
 // upload figures, turned on by the blob upload key.
 #[tokio::test]
 async fn only_a_valid_figure_token_uploads() {
@@ -872,6 +874,16 @@ async fn only_a_valid_figure_token_uploads() {
 
     let none = fx.rest.put(UPLOAD).bytes(bytes.clone().into()).await;
     assert_eq!(none.status_code(), StatusCode::UNAUTHORIZED);
+    let other_header = fx
+        .rest
+        .put(UPLOAD)
+        .add_header(
+            HeaderName::from_static("x-figure-token"),
+            HeaderValue::from_str(&good).unwrap(),
+        )
+        .bytes(bytes.clone().into())
+        .await;
+    assert_eq!(other_header.status_code(), StatusCode::UNAUTHORIZED);
     let forged =
         URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant(&fx.h2, c, &bytes, 300)).unwrap());
     let parts: Vec<&str> = good.split('.').collect();
