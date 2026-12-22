@@ -1,0 +1,140 @@
+//! `blob_claims` (migration 5045): typed links from a stored file to an
+//! existing kernel claim. A link's pair is its blob's and is never declared
+//! here; the database's guards decide which claim a blob may be linked to.
+
+use chrono::{DateTime, Utc};
+use epigraph_db::Viewer;
+use episcience_core::BlobClaimRelation;
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::errors::DbError;
+
+pub struct BlobClaimRepository;
+
+/// A link to write. `source_sha256` is the SHA-256 of the file as it was
+/// taken from its source (the blob's own `content_hash` is BLAKE3).
+#[derive(Debug, Clone)]
+pub struct NewBlobClaim<'a> {
+    pub blob_id: Uuid,
+    pub claim_id: Uuid,
+    pub relation: BlobClaimRelation,
+    pub figure_label: Option<&'a str>,
+    pub source_page: Option<i32>,
+    /// `[x0, y0, x1, y1]` on the source page.
+    pub bounding_box: Option<[f64; 4]>,
+    pub source_url: Option<&'a str>,
+    pub source_sha256: Option<&'a [u8; 32]>,
+    pub attached_by: Uuid,
+}
+
+/// A link with the metadata of its blob, as a reader sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlobClaimLink {
+    pub id: Uuid,
+    pub blob_id: Uuid,
+    pub claim_id: Uuid,
+    pub relation: String,
+    pub figure_label: Option<String>,
+    pub source_page: Option<i32>,
+    pub bounding_box: Option<Vec<f64>>,
+    pub source_url: Option<String>,
+    pub source_sha256: Option<Vec<u8>>,
+    pub attached_by: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub content_hash: Vec<u8>,
+    pub hash_algorithm: String,
+    pub storage: String,
+}
+
+impl BlobClaimRepository {
+    /// Write a link; `false` when the same blob already has a link of this
+    /// relation to this claim (that link is left as it is).
+    pub async fn link<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        new: &NewBlobClaim<'_>,
+    ) -> Result<bool, DbError> {
+        let done = sqlx::query(
+            "INSERT INTO blob_claims (blob_id, claim_id, relation, figure_label, source_page, \
+                 bounding_box, source_url, source_sha256, attached_by) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+             ON CONFLICT (blob_id, claim_id, relation) DO NOTHING",
+        )
+        .bind(new.blob_id)
+        .bind(new.claim_id)
+        .bind(new.relation.as_str())
+        .bind(new.figure_label)
+        .bind(new.source_page)
+        .bind(new.bounding_box.map(|b| b.to_vec()))
+        .bind(new.source_url)
+        .bind(new.source_sha256.map(|h| &h[..]))
+        .bind(new.attached_by)
+        .execute(executor)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The links of any of `claim_ids` and, when given, of `blob_id`, that
+    /// `viewer` can read: the link, its blob and its claim must each be
+    /// readable. An empty `claim_ids` matches every claim, so at least one
+    /// filter is required (`Constraint` otherwise). Ordered by claim, then
+    /// page, then age; at most `limit` rows.
+    pub async fn list_readable<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        claim_ids: &[Uuid],
+        blob_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<BlobClaimLink>, DbError> {
+        if claim_ids.is_empty() && blob_id.is_none() {
+            return Err(DbError::Constraint(
+                "listing links needs a claim or a blob".into(),
+            ));
+        }
+        let sql = viewer.splice(
+            "SELECT l.id, l.blob_id, l.claim_id, l.relation, l.figure_label, l.source_page, \
+                    l.bounding_box, l.source_url, l.source_sha256, l.attached_by, l.created_at, \
+                    b.filename, b.mime_type, b.size_bytes, b.content_hash, b.hash_algorithm, \
+                    b.storage \
+               FROM blob_claims l \
+               JOIN blobs b ON b.id = l.blob_id \
+               JOIN claims c ON c.id = l.claim_id \
+              WHERE (cardinality($1::uuid[]) = 0 OR l.claim_id = ANY($1)) \
+                AND ($2::uuid IS NULL OR l.blob_id = $2) \
+                /* {VISIBILITY:l} */ /* {VISIBILITY:b} */ /* {VISIBILITY:c} */ \
+              ORDER BY l.claim_id, l.source_page NULLS LAST, l.created_at, l.id \
+              LIMIT $3",
+            4,
+        );
+        let mut q = sqlx::query(&sql).bind(claim_ids).bind(blob_id).bind(limit);
+        if let Some(groups) = viewer.group_bind() {
+            q = q.bind(groups);
+        }
+        let rows = q.fetch_all(executor).await?;
+        Ok(rows
+            .iter()
+            .map(|r| BlobClaimLink {
+                id: r.get("id"),
+                blob_id: r.get("blob_id"),
+                claim_id: r.get("claim_id"),
+                relation: r.get("relation"),
+                figure_label: r.get("figure_label"),
+                source_page: r.get("source_page"),
+                bounding_box: r.get("bounding_box"),
+                source_url: r.get("source_url"),
+                source_sha256: r.get("source_sha256"),
+                attached_by: r.get("attached_by"),
+                created_at: r.get("created_at"),
+                filename: r.get("filename"),
+                mime_type: r.get("mime_type"),
+                size_bytes: r.get("size_bytes"),
+                content_hash: r.get("content_hash"),
+                hash_algorithm: r.get("hash_algorithm"),
+                storage: r.get("storage"),
+            })
+            .collect())
+    }
+}

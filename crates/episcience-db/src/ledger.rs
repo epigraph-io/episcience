@@ -44,9 +44,28 @@ pub const FOREIGN_VERSION_FLOOR: i64 = 5000;
 /// `DATABASE_URL`.
 pub const MIGRATION_URL_VAR: &str = "EPISCIENCE_MIGRATION_DATABASE_URL";
 
-/// The 14 tables EpiScience owns (the kernel owns `experiments` and
+/// The 14 tables of the 5032 baseline (the kernel owns `experiments` and
 /// `experiment_results`, which legacy file 001 also created).
-pub const EPISCIENCE_TABLES: [&str; 14] = [
+pub const BASELINE_TABLES: [&str; 14] = [
+    "blobs",
+    "countersignatures",
+    "episcience_worker_state",
+    "protocols",
+    "sample_claims",
+    "samples",
+    "syntheses",
+    "synthesis_claim_membership",
+    "synthesis_clusters",
+    "synthesis_embeddings",
+    "synthesis_jobs",
+    "synthesis_provo_edges",
+    "synthesis_shares",
+    "synthesis_staleness_events",
+];
+
+/// The 15 tables EpiScience owns: the baseline's, plus `blob_claims` (5045).
+pub const EPISCIENCE_TABLES: [&str; 15] = [
+    "blob_claims",
     "blobs",
     "countersignatures",
     "episcience_worker_state",
@@ -183,7 +202,7 @@ pub async fn ledger_rows(conn: &mut PgConnection) -> Result<Vec<(i64, bool)>, Le
 /// and a read-only runner given [`fingerprint_sql_inline`] therefore produce
 /// the same lines.
 pub async fn fingerprint(conn: &mut PgConnection) -> Result<Vec<String>, LedgerError> {
-    let tables: Vec<String> = EPISCIENCE_TABLES.iter().map(|s| s.to_string()).collect();
+    let tables: Vec<String> = BASELINE_TABLES.iter().map(|s| s.to_string()).collect();
     let mut set: Vec<String> = sqlx::query_scalar(FINGERPRINT_SQL)
         .bind(&tables)
         .fetch_all(&mut *conn)
@@ -199,7 +218,7 @@ pub async fn fingerprint(conn: &mut PgConnection) -> Result<Vec<String>, LedgerE
 /// exact query that `adopt-baseline` runs.
 #[must_use]
 pub fn fingerprint_sql_inline() -> String {
-    let names: Vec<String> = EPISCIENCE_TABLES.iter().map(|t| format!("'{t}'")).collect();
+    let names: Vec<String> = BASELINE_TABLES.iter().map(|t| format!("'{t}'")).collect();
     FINGERPRINT_SQL.replace(
         "$1::text[]",
         &format!("ARRAY[{}]::text[]", names.join(", ")),
@@ -506,6 +525,10 @@ pub const WIKI_ARTICLE_COLUMNS_VERSION: i64 = 5042;
 /// data registered by URI and hash, with no bytes uploaded.
 pub const EXTERNAL_BLOBS_VERSION: i64 = 5043;
 
+/// `blob_claims`: typed links from a stored file to an existing claim
+/// (slot 5044 is reserved for another change).
+pub const BLOB_CLAIMS_VERSION: i64 = 5045;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -517,7 +540,7 @@ pub const EXTERNAL_BLOBS_VERSION: i64 = 5043;
 /// 4. The tenancy catalog ([`crate::catalog::findings`]): the SECURITY
 ///    DEFINER set is exactly the closed set (owner, pinned path, EXECUTE
 ///    grantee) and no trigger runs another definer; row security is enabled
-///    and forced on all 14 tables; the table ACLs are exactly the grant
+///    and forced on all 15 tables; the table ACLs are exactly the grant
 ///    matrix; the ledger schema grants nothing; no row is owned by the world
 ///    or seed sentinel. Every finding is listed in the refusal.
 /// 5. The countersignature links ([`crate::countersign_links::findings`]):
@@ -628,7 +651,8 @@ mod tests {
                 SHARED_EVIDENCE_DETACH_VERSION,
                 WIKI_SKILL_NAME_VERSION,
                 WIKI_ARTICLE_COLUMNS_VERSION,
-                EXTERNAL_BLOBS_VERSION
+                EXTERNAL_BLOBS_VERSION,
+                BLOB_CLAIMS_VERSION
             ]
         );
     }
@@ -645,7 +669,7 @@ mod tests {
                     .map(str::to_string)
             })
             .collect();
-        let want: BTreeSet<String> = EPISCIENCE_TABLES.iter().map(|s| s.to_string()).collect();
+        let want: BTreeSet<String> = BASELINE_TABLES.iter().map(|s| s.to_string()).collect();
         assert_eq!(tables, want);
     }
 

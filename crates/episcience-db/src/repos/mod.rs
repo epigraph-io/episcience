@@ -1,4 +1,5 @@
 pub mod blob;
+pub mod blob_claim;
 pub mod countersign;
 pub mod kernel_claims;
 pub mod notebook;
