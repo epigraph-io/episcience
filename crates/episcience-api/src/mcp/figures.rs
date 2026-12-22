@@ -296,10 +296,10 @@ pub async fn handle(
                  file_bytes_base64",
             )
         })?;
-        let jti = auth.token_jti.ok_or_else(|| {
+        let session = auth.token_jti.zip(auth.token_exp).ok_or_else(|| {
             invalid_request("upload needs a session whose access token can be identified")
         })?;
-        Some((key, jti))
+        Some((key, session))
     };
 
     let mut tx = server.db.write_as(viewer).await.map_err(from_refusal)?;
@@ -424,9 +424,10 @@ pub async fn handle(
     // Signed before the commit: a batch too large for a token stores nothing.
     let upload = match signer {
         None => None,
-        Some((key, session_jti)) => {
+        Some((key, (session_jti, session_exp))) => {
             let now = chrono::Utc::now();
-            let exp = UploadTokenKey::issued_exp(now.timestamp());
+            let exp = UploadTokenKey::issued_exp_within(now.timestamp(), session_exp)
+                .ok_or_else(|| invalid_request("the session's access token has expired"))?;
             let token = key
                 .sign_figures(&FigureGrant {
                     agent_id: auth.agent_id,

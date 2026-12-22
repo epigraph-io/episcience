@@ -26,8 +26,9 @@
 //! second kind of token, a signed [`FigureGrant`] for [`FIGURE_UPLOAD_PATH`],
 //! under its own MAC domain: neither kind verifies as the other. A figure
 //! token is a bearer capability (its route takes no `Authorization` header),
-//! so it also names the MCP session's token (`session_jti`), and the route
-//! refuses it once that token is revoked.
+//! so it never outlives the MCP access token it was issued under
+//! ([`UploadTokenKey::issued_exp_within`]). It has no revocation of its own:
+//! its short life is what limits it.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
@@ -145,7 +146,7 @@ pub struct FigureSource {
 }
 
 /// What a figure token allows: this agent to store exactly these files and
-/// link each to the named claims, while the session that asked is not revoked.
+/// link each to the named claims.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FigureGrant {
@@ -231,6 +232,13 @@ impl UploadTokenKey {
     #[must_use]
     pub fn issued_exp(now: i64) -> i64 {
         now + ISSUED_TOKEN_LIFETIME_SECS
+    }
+
+    /// [`Self::issued_exp`], but no later than `session_exp`, the expiry of
+    /// the access token the caller called with. `None` when that has passed.
+    #[must_use]
+    pub fn issued_exp_within(now: i64, session_exp: i64) -> Option<i64> {
+        Some(Self::issued_exp(now).min(session_exp)).filter(|exp| *exp > now)
     }
 
     /// Sign `grant` as it is (the caller sets `exp`, normally to
@@ -466,6 +474,19 @@ mod tests {
             key().verify(&t, NOW - CLOCK_SKEW_SLACK_SECS - 1),
             Err(TokenRefusal::LifetimeTooLong)
         );
+    }
+
+    // Kills: the session's expiry ignored, or a token issued already dead.
+    #[test]
+    fn a_token_issued_under_a_session_ends_with_it() {
+        let within = |s| UploadTokenKey::issued_exp_within(NOW, s);
+        assert_eq!(within(NOW + 300), Some(NOW + 300));
+        assert_eq!(
+            within(NOW + 3600),
+            Some(NOW + ISSUED_TOKEN_LIFETIME_SECS),
+            "a long session does not lengthen it"
+        );
+        assert_eq!(within(NOW), None);
     }
 
     #[test]

@@ -368,6 +368,7 @@ async fn mcp_caller(
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
                 token_jti: None,
+                token_exp: None,
             },
         )
         .await

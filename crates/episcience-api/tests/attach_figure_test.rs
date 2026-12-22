@@ -44,7 +44,7 @@ use sqlx::PgPool;
 use std::path::Path;
 use std::sync::Arc;
 use testdb::{claim, claim_pair, principal, team_group, Principal, TestDb};
-use token::{jwt_secret_bytes, mcp_jwt};
+use token::{jwt_secret_bytes, mcp_jwt, mint, TokenSpec};
 use uuid::Uuid;
 
 const KEY: &[u8] = b"test-upload-token-key-0123456789abcdef";
@@ -95,6 +95,7 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
                 token_jti: Some(Uuid::new_v4()),
+                token_exp: Some(chrono::Utc::now().timestamp() + 3600),
             },
         )
         .await
@@ -286,7 +287,7 @@ fn grant(agent: Uuid, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
 // token uploads both WITHOUT an Authorization header, and the links are on the
 // existing claims with every source field. No claim is created. A repeated PUT
 // and a repeated call add nothing. A body the token does not list is refused.
-// Once the session's access token is revoked, its figure token is refused.
+// A figure token whose session `jti` is on the denylist is refused.
 // Kills: the route behind the bearer gate; the grant dropping a source field;
 // a random blob id (a replay makes a second blob); the session's jti not
 // carried from the bearer, or not checked at the PUT.
@@ -391,6 +392,60 @@ async fn an_mcp_session_uploads_a_batch_with_its_figure_token_alone() {
     );
     let r = put(&fx.rest, &token, &a).await;
     assert_eq!(r.status_code(), StatusCode::UNAUTHORIZED, "{}", r.text());
+}
+
+// A figure token ends no later than the access token it was issued under, and
+// a long session does not lengthen it.
+// Kills: the session's expiry not carried from the bearer, or not applied.
+#[tokio::test]
+async fn a_figure_token_ends_with_its_session() {
+    let fx = setup().await;
+    let c = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
+    let addr = serve_mcp(
+        mcp(&fx.db.admin, fx.blobs.path()).await,
+        bearer_auth(&jwt_secret_bytes()),
+        HostCheck::for_listen("127.0.0.1:0", &[]),
+    )
+    .await;
+    for (session_secs, want) in [(120, 120), (3600, 540)] {
+        let before = chrono::Utc::now().timestamp();
+        let session = mint(&TokenSpec {
+            exp_offset_secs: session_secs,
+            ..TokenSpec::mcp(fx.h1.agent)
+        });
+        let mut client = McpClient::new(addr, Some(session));
+        assert!(client.initialize().await.is_success());
+        let bytes = b"short session".to_vec();
+        let reply = client
+            .call_tool(
+                "attach_figure",
+                json!({"figures": [
+                    {"links": [{"claim_id": c, "relation": "illustrates"}],
+                     "content_hash": sha256_hex(&bytes), "size_bytes": bytes.len()}]}),
+            )
+            .await;
+        let issued = tool_json(reply.result());
+        let at = issued["upload"]["expires_at"].as_str().unwrap();
+        let life = chrono::DateTime::parse_from_rfc3339(at)
+            .unwrap()
+            .timestamp()
+            - before;
+        assert!(
+            (want..want + 30).contains(&life),
+            "a {session_secs} s session gave a {life} s token"
+        );
+        let signed = key()
+            .verify_figures(
+                issued["upload"]["token"].as_str().unwrap(),
+                chrono::Utc::now().timestamp(),
+            )
+            .expect("a live token");
+        assert_eq!(
+            signed.exp,
+            before + life,
+            "the signed expiry is the one shown"
+        );
+    }
 }
 
 // A figure of a team's group claim belongs to the team, whoever attaches it:

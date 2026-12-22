@@ -3,10 +3,12 @@
 //! `X-Figure-Token` header is the token MCP issued for the batch.
 //!
 //! The route is OUTSIDE the bearer gate: an MCP session has no token this API
-//! accepts, so the figure token is the whole authority. It is signed, lives at
-//! most ten minutes and allows only the files (by SHA-256 and size) and links
-//! it lists. Everything the bearer gate would check is checked here instead:
-//! the session's token is not revoked, and the agent still resolves. Whether
+//! accepts, so the figure token is the whole authority. It is signed, allows
+//! only the files (by SHA-256 and size) and links it lists, and lives at most
+//! ten minutes and never longer than the access token it was issued under,
+//! which is what ends it: it has no revocation of its own. (The `jti` it names
+//! is still looked up in the denylist, as for any bearer.) The agent must
+//! still resolve. Whether
 //! the agent may write the claims' groups is decided again, in the transaction
 //! that stores the file.
 

@@ -106,6 +106,8 @@ pub struct McpCaller {
     pub scopes: Vec<String>,
     /// The bearer's `jti`.
     pub jti: Uuid,
+    /// The bearer's expiry, Unix seconds.
+    pub exp: i64,
     /// The audience that admitted the bearer.
     pub audience: TokenAudience,
     /// The listener's transition switch, as configured at boot.
@@ -221,6 +223,7 @@ pub async fn bearer_auth_middleware(
         client_type: claims.client_type,
         scopes: claims.scopes,
         jti: claims.jti,
+        exp: claims.exp,
         audience,
         kernel_audience_on_call: auth.kernel_audience_on_call,
     });
