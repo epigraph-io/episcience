@@ -1014,3 +1014,63 @@ async fn a_claim_whose_visibility_changed_refuses_the_upload() {
         );
     }
 }
+
+// Attaching the same file again changes nothing and says so: the answer, of the
+// call and of the PUT, carries the stored name, type, label, page and
+// visibility, not the ones just sent. A file narrowed in between is reported
+// `group`, though the call asks for public.
+// Kills: the request echoed back; the kept link's fields not read.
+#[tokio::test]
+async fn a_repeated_attach_reports_what_is_stored() {
+    let fx = setup().await;
+    let own = fx.h1.personal_group;
+    let c = fx.public_claim(&fx.h1, own).await;
+    let bytes = b"the same bytes".to_vec();
+    let first = FigureArg {
+        figure_label: Some("Figure 1".into()),
+        source_page: Some(3),
+        ..inline(&bytes, &[c])
+    };
+    let v = fx.attach(fx.h1.agent, one(first)).await.unwrap();
+    let blob = id_of(&v["figures"][0]["blob_id"]);
+    sqlx::query("UPDATE blobs SET visibility = 'group' WHERE id = $1")
+        .bind(blob)
+        .execute(&fx.db.admin)
+        .await
+        .expect("narrow the file");
+
+    let renamed = |f: FigureArg| FigureArg {
+        filename: Some("other.csv".into()),
+        mime_type: Some("text/csv".into()),
+        figure_label: Some("Figure 2".into()),
+        source_page: Some(4),
+        ..f
+    };
+    let called = fx
+        .attach(fx.h1.agent, one(renamed(inline(&bytes, &[c]))))
+        .await
+        .unwrap();
+    let issued = fx
+        .attach(fx.h1.agent, one(renamed(upload(&bytes, &[c]))))
+        .await
+        .unwrap();
+    let r = put(
+        &fx.rest,
+        issued["upload"]["token"].as_str().unwrap(),
+        &bytes,
+    )
+    .await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    for view in [called["figures"][0].clone(), r.json::<Value>()] {
+        assert_eq!(view["blob_id"], json!(blob));
+        assert_eq!(view["filename"], json!("fig.png"), "{view}");
+        assert_eq!(view["mime_type"], json!("image/png"));
+        assert_eq!(view["size_bytes"], json!(bytes.len()));
+        assert_eq!(view["owner_group_id"], json!(own));
+        assert_eq!(view["visibility"], json!("group"));
+        let link = &view["links"][0];
+        assert_eq!(link["created"], json!(false));
+        assert_eq!(link["figure_label"], json!("Figure 1"));
+        assert_eq!(link["source_page"], json!(3));
+    }
+}

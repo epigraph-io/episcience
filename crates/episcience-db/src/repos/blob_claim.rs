@@ -29,6 +29,15 @@ pub struct NewBlobClaim<'a> {
     pub attached_by: Uuid,
 }
 
+/// Where a link says its file was taken from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlobClaimSource {
+    pub figure_label: Option<String>,
+    pub source_page: Option<i32>,
+    pub bounding_box: Option<Vec<f64>>,
+    pub source_url: Option<String>,
+}
+
 /// A link with the metadata of its blob, as a reader sees it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BlobClaimLink {
@@ -109,6 +118,43 @@ impl BlobClaimRepository {
         .execute(executor)
         .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// The source fields of one link that `viewer` can read.
+    pub async fn get_readable<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        viewer: &Viewer,
+        blob_id: Uuid,
+        claim_id: Uuid,
+        relation: BlobClaimRelation,
+    ) -> Result<BlobClaimSource, DbError> {
+        let sql = viewer.splice(
+            "SELECT l.figure_label, l.source_page, l.bounding_box, l.source_url \
+               FROM blob_claims l \
+              WHERE l.blob_id = $1 AND l.claim_id = $2 AND l.relation = $3 \
+                /* {VISIBILITY:l} */",
+            4,
+        );
+        let mut q = sqlx::query(&sql)
+            .bind(blob_id)
+            .bind(claim_id)
+            .bind(relation.as_str());
+        if let Some(groups) = viewer.group_bind() {
+            q = q.bind(groups);
+        }
+        let r = q
+            .fetch_optional(executor)
+            .await?
+            .ok_or_else(|| DbError::NotFound {
+                entity: "link of blob".into(),
+                id: blob_id.to_string(),
+            })?;
+        Ok(BlobClaimSource {
+            figure_label: r.get("figure_label"),
+            source_page: r.get("source_page"),
+            bounding_box: r.get("bounding_box"),
+            source_url: r.get("source_url"),
+        })
     }
 
     /// The links of any of `claim_ids` and, when given, of `blob_id`, that

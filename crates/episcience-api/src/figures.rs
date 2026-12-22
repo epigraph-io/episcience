@@ -3,7 +3,7 @@
 //! bytes arrive later is owned and linked exactly as an inline one.
 
 use epigraph_db::Viewer;
-use episcience_core::{BlobClaimRelation, Ownership, Visibility};
+use episcience_core::{BlobClaimRelation, BlobRef, Ownership, Visibility};
 use episcience_db::{BlobClaimRepository, KernelClaimRepository, NewBlobClaim};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -34,8 +34,36 @@ pub const CHOOSE_VISIBILITY: &str = "the claims are public, so say who may read 
 pub struct LinkView {
     pub claim_id: Uuid,
     pub relation: BlobClaimRelation,
-    /// `false` when the same link was already there.
+    /// `false` when the same link was already there: it is left as it was, and
+    /// the fields below are ITS fields, not the ones just sent.
     pub created: bool,
+    pub figure_label: Option<String>,
+    pub source_page: Option<i32>,
+    pub bounding_box: Option<Vec<f64>>,
+    pub source_url: Option<String>,
+}
+
+/// A file as it is stored. Attaching the same bytes again under another name
+/// keeps the first name, and a file narrowed since stays narrowed.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FileView {
+    pub filename: String,
+    pub mime_type: String,
+    pub size_bytes: i64,
+    pub owner_group_id: Option<Uuid>,
+    pub visibility: Option<Visibility>,
+}
+
+impl From<&BlobRef> for FileView {
+    fn from(b: &BlobRef) -> Self {
+        Self {
+            filename: b.filename.clone(),
+            mime_type: b.mime_type.clone(),
+            size_bytes: b.size_bytes,
+            owner_group_id: b.owner_group_id,
+            visibility: b.visibility,
+        }
+    }
 }
 
 /// One attached figure as reported to the caller.
@@ -47,6 +75,8 @@ pub struct FigureView {
     /// SHA-256 of the file; absent only for an external blob that declared
     /// another hash.
     pub sha256: Option<String>,
+    #[serde(flatten)]
+    pub file: FileView,
     pub links: Vec<LinkView>,
 }
 
@@ -244,9 +274,11 @@ pub fn figure_blob_id(agent: Uuid, owner: &Ownership, sha256: &[u8; 32]) -> Uuid
     uuid::Builder::from_random_bytes(id).into_uuid()
 }
 
-/// Link `blob_id` to each claim; a link already there is left as it is.
+/// Link `blob_id` to each claim. A link already there is left as it is, and
+/// reported as it is.
 pub async fn link_all(
     conn: &mut PgConnection,
+    viewer: &Viewer,
     agent: Uuid,
     blob_id: Uuid,
     sha256: Option<&[u8; 32]>,
@@ -270,11 +302,26 @@ pub async fn link_all(
             },
         )
         .await?;
-        out.push(LinkView {
+        let mut view = LinkView {
             claim_id: *claim_id,
             relation: *relation,
             created,
-        });
+            figure_label: source.figure_label.clone(),
+            source_page: source.source_page,
+            bounding_box: source.bounding_box.map(|b| b.to_vec()),
+            source_url: source.source_url.clone(),
+        };
+        if !created {
+            let kept = BlobClaimRepository::get_readable(
+                &mut *conn, viewer, blob_id, *claim_id, *relation,
+            )
+            .await?;
+            view.figure_label = kept.figure_label;
+            view.source_page = kept.source_page;
+            view.bounding_box = kept.bounding_box;
+            view.source_url = kept.source_url;
+        }
+        out.push(view);
     }
     Ok(out)
 }

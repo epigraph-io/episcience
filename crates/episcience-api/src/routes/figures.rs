@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::auth::upload_token::{FigureTokenKey, FIGURE_UPLOAD_PATH};
 use crate::errors::ApiError;
-use crate::figures::{figure_blob_id, link_all, new_file_ownership, FigureView};
+use crate::figures::{figure_blob_id, link_all, new_file_ownership, FigureView, FileView};
 use crate::middleware::refuse_revoked;
 use crate::routes::blobs::stage_error;
 use crate::state::ElnState;
@@ -156,6 +156,7 @@ async fn upload_figure(
     })?;
     let links = link_all(
         &mut tx,
+        &viewer,
         grant.agent_id,
         blob.id,
         Some(&sha256),
@@ -166,6 +167,7 @@ async fn upload_figure(
     tx.commit().await?;
     Ok(Json(FigureView {
         blob_id: blob.id,
+        file: FileView::from(&blob),
         content_hash: hex::encode(&blob.content_hash),
         sha256: Some(received),
         links,

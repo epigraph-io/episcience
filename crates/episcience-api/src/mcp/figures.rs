@@ -25,7 +25,8 @@ use crate::auth::upload_token::{
     UploadTokenKey,
 };
 use crate::figures::{
-    check_source, check_stored_file, figure_blob_id, link_all, new_file_ownership, LinkView,
+    check_source, check_stored_file, figure_blob_id, link_all, new_file_ownership, FileView,
+    LinkView,
 };
 use crate::mcp::errors::{from_api, internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::{from_refusal, EpiscienceServer};
@@ -156,6 +157,10 @@ struct FigureResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     content_hash: Option<String>,
     sha256: Option<String>,
+    /// As stored. For a figure awaiting its upload, as declared: the PUT's
+    /// answer shows what is stored.
+    #[serde(flatten)]
+    file: FileView,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     links: Vec<LinkView>,
 }
@@ -200,6 +205,7 @@ enum ReadyFile {
     Awaited {
         blob_id: Uuid,
         sha256: String,
+        file: FileView,
     },
 }
 
@@ -401,7 +407,17 @@ pub async fn handle(
                             source: figure.origin.clone(),
                             links: figure.links.clone(),
                         });
-                        ReadyFile::Awaited { blob_id, sha256 }
+                        ReadyFile::Awaited {
+                            blob_id,
+                            sha256,
+                            file: FileView {
+                                filename: figure.filename.clone(),
+                                mime_type: figure.mime_type.clone(),
+                                size_bytes: i64::try_from(size_bytes).map_err(internal_error)?,
+                                owner_group_id: Some(owner.owner_group_id),
+                                visibility: Some(owner.visibility),
+                            },
+                        }
                     }
                     Source::Inline(bytes) => ReadyFile::Inline(bytes, owner),
                     Source::Stored(_) => {
@@ -447,13 +463,18 @@ pub async fn handle(
     for (index, figure) in ready.into_iter().enumerate() {
         let at = |e: McpError| at_figure(index, e);
         let (blob, sha256) = match figure.file {
-            ReadyFile::Awaited { blob_id, sha256 } => {
+            ReadyFile::Awaited {
+                blob_id,
+                sha256,
+                file,
+            } => {
                 results.push(FigureResult {
                     index,
                     status: "awaiting_upload",
                     blob_id,
                     content_hash: None,
                     sha256: Some(sha256),
+                    file,
                     links: Vec::new(),
                 });
                 continue;
@@ -488,6 +509,7 @@ pub async fn handle(
         };
         let links = link_all(
             &mut tx,
+            viewer,
             auth.agent_id,
             blob.id,
             sha256.as_ref(),
@@ -500,6 +522,7 @@ pub async fn handle(
             index,
             status: "attached",
             blob_id: blob.id,
+            file: FileView::from(&blob),
             content_hash: Some(hex::encode(&blob.content_hash)),
             sha256: sha256.map(hex::encode),
             links,
