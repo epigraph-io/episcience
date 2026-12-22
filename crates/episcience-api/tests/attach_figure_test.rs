@@ -590,6 +590,74 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
     assert!(fx.figures_of(outsider.agent, of_h2).await.is_empty());
 }
 
+// `list_figures` pages with its own cursor, names the owner of each file, and
+// refuses a cursor it did not make.
+// Kills: `next_cursor` missing, present on the last page, or not applied.
+#[tokio::test]
+async fn list_figures_pages_with_a_cursor() {
+    let fx = setup().await;
+    let c = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
+    let figures = [Some(2), None, Some(1)]
+        .iter()
+        .enumerate()
+        .map(|(i, page)| FigureArg {
+            source_page: *page,
+            ..inline(format!("figure {i}").as_bytes(), &[c])
+        })
+        .collect();
+    fx.attach(
+        fx.h1.agent,
+        AttachFigureArgs {
+            figures,
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("three figures");
+    let mut pages = Vec::new();
+    let mut cursor = None;
+    loop {
+        let v = fx
+            .list(
+                fx.h2.agent,
+                ListFiguresArgs {
+                    claim_ids: vec![c],
+                    limit: Some(1),
+                    cursor,
+                    ..Default::default()
+                },
+            )
+            .await;
+        let figures = v["figures"].as_array().unwrap();
+        assert_eq!(figures.len(), 1);
+        assert_eq!(figures[0]["owner_group_id"], json!(fx.h1.personal_group));
+        assert_eq!(figures[0]["by_claim_owner"], json!(true));
+        pages.push(figures[0]["source_page"].as_i64());
+        cursor = v
+            .get("next_cursor")
+            .map(|x| x.as_str().unwrap().to_string());
+        if cursor.is_none() || pages.len() > 3 {
+            break;
+        }
+    }
+    assert_eq!(pages, [Some(1), Some(2), None]);
+
+    let ext = as_caller(&fx.tool, fx.h1.agent).await;
+    let e = fx
+        .tool
+        .list_figures(
+            Parameters(ListFiguresArgs {
+                claim_ids: vec![c],
+                cursor: Some("bm90IGEgY3Vyc29y".into()),
+                ..Default::default()
+            }),
+            ext,
+        )
+        .await
+        .unwrap_err();
+    assert!(e.message.contains("next_cursor"), "{}", e.message);
+}
+
 // A blob already stored is attached by id, with the SHA-256 the server
 // computes from its bytes. One the caller cannot write is not found, and a
 // public blob is not taken by a group claim.

@@ -132,7 +132,7 @@ async fn link_as(
 async fn seen(w: &World, who: &Principal, claim: Uuid) -> Vec<Uuid> {
     let v = viewer_of(&w.db.admin, who.agent).await;
     let mut c = w.app.read_as(&v).await.expect("read_as");
-    BlobClaimRepository::list_readable(&mut *c, &v, &[claim], None, 50)
+    BlobClaimRepository::list_readable(&mut *c, &v, &[claim], None, None, 50)
         .await
         .expect("list")
         .into_iter()
@@ -195,7 +195,7 @@ async fn a_link_carries_its_blobs_pair_and_is_written_once() {
 
     let v = viewer_of(a, w.writer.agent).await;
     let mut conn = w.app.read_as(&v).await.unwrap();
-    let rows = BlobClaimRepository::list_readable(&mut *conn, &v, &[], Some(b), 50)
+    let rows = BlobClaimRepository::list_readable(&mut *conn, &v, &[], Some(b), None, 50)
         .await
         .unwrap();
     assert_eq!(rows.len(), 1, "{rows:?}");
@@ -366,6 +366,73 @@ async fn a_link_is_seen_only_with_its_blob_and_its_claim() {
         Vec::<Uuid>::new()
     );
     assert_eq!(seen(&w, &w.reader, open_claim).await, vec![open_blob]);
+}
+
+/// The claim owner's files come before every other group's, whatever pages the
+/// others claim, and are told apart; a cursor walks the whole list once, one
+/// link at a time, across pages, missing pages and claims. Kills: ordering by
+/// page first (three foreign links on page 1 then fill the owner's first
+/// page), the owner comparison inverted, a cursor that skips or repeats a link
+/// at a tie or at a missing page.
+#[tokio::test]
+async fn the_claim_owners_files_are_listed_first_and_a_cursor_reaches_every_link() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let s = &w.stranger;
+    let c = public_claim(a, w.owner.agent, w.team).await;
+    let c2 = public_claim(a, w.owner.agent, w.team).await;
+    let mut foreign = Vec::new();
+    for claim in [c, c, c, c2] {
+        let b = blob(a, s.agent, "public", s.personal_group).await;
+        let new = NewBlobClaim {
+            source_page: Some(1),
+            ..new_link(b, claim, s.agent)
+        };
+        assert_eq!(link_as(&w, s, &new).await, Ok(true));
+        foreign.push(b);
+    }
+    let mut own = Vec::new();
+    for (claim, page) in [(c, Some(9)), (c, None), (c, None), (c2, Some(2))] {
+        let b = blob(a, w.writer.agent, "public", w.team).await;
+        let new = NewBlobClaim {
+            source_page: page,
+            ..new_link(b, claim, w.writer.agent)
+        };
+        assert_eq!(link_as(&w, &w.writer, &new).await, Ok(true));
+        own.push(b);
+    }
+
+    let v = viewer_of(a, w.reader.agent).await;
+    let mut conn = w.app.read_as(&v).await.unwrap();
+    let all = BlobClaimRepository::list_readable(&mut *conn, &v, &[c, c2], None, None, 50)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 8);
+    for (i, l) in all.iter().enumerate() {
+        let (group, set) = if i < 4 {
+            (w.team, &own)
+        } else {
+            (s.personal_group, &foreign)
+        };
+        assert_eq!((l.by_claim_owner, l.owner_group_id), (i < 4, group), "{i}");
+        assert!(set.contains(&l.blob_id), "{i}");
+    }
+
+    let mut walked = Vec::new();
+    let mut after = None;
+    loop {
+        let page =
+            BlobClaimRepository::list_readable(&mut *conn, &v, &[c, c2], None, after.as_ref(), 1)
+                .await
+                .unwrap();
+        let Some(l) = page.first() else { break };
+        // As the tool sends it: through JSON.
+        let text = serde_json::to_string(&l.cursor()).unwrap();
+        after = Some(serde_json::from_str(&text).unwrap());
+        walked.push(l.id);
+        assert!(walked.len() <= 8, "the cursor does not advance");
+    }
+    assert_eq!(walked, all.iter().map(|l| l.id).collect::<Vec<_>>());
 }
 
 async fn set_blob_visibility(w: &World, who: &Principal, b: Uuid, vis: &str) -> Result<(), String> {

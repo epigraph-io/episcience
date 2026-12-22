@@ -7,7 +7,7 @@
 //! (`routes::figures`), which stores and links each file when its bytes
 //! arrive. The ownership rules are `crate::figures`, for both paths.
 
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use episcience_core::{BlobClaimRelation, BlobStorage, HashAlgorithm};
-use episcience_db::{BlobClaimRepository, BlobRepository};
+use episcience_db::{BlobClaimLink, BlobClaimRepository, BlobRepository, LinkCursor};
 
 use crate::auth::upload_token::{
     figure_upload_url, normalize_sha256_hex, FigureGrant, FigureGrantItem, FigureSource,
@@ -473,6 +473,22 @@ pub struct ListFiguresArgs {
     #[schemars(description = "Most links to return (default 100, at most 500)")]
     #[serde(default)]
     pub limit: Option<i64>,
+    #[schemars(description = "next_cursor of the previous page, with the same filters")]
+    #[serde(default)]
+    pub cursor: Option<String>,
+}
+
+fn encode_cursor(c: &LinkCursor) -> Result<String, McpError> {
+    let json = serde_json::to_vec(c).map_err(internal_error)?;
+    Ok(URL_SAFE_NO_PAD.encode(json))
+}
+
+fn decode_cursor(text: &str) -> Result<LinkCursor, McpError> {
+    URL_SAFE_NO_PAD
+        .decode(text.trim())
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .ok_or_else(|| invalid_params("cursor is not a next_cursor of list_figures"))
 }
 
 #[derive(Debug, Serialize)]
@@ -491,6 +507,10 @@ struct ListedFigure {
     content_hash: String,
     hash_algorithm: String,
     storage: String,
+    /// The group that owns the file.
+    owner_group_id: Uuid,
+    /// The file belongs to the group that owns the claim.
+    by_claim_owner: bool,
     attached_by: Uuid,
     created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -498,8 +518,9 @@ struct ListedFigure {
 #[derive(Debug, Serialize)]
 struct ListFiguresResult {
     figures: Vec<ListedFigure>,
-    /// More links match than `limit`.
-    truncated: bool,
+    /// Given when more links match: the `cursor` of the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
 }
 
 pub async fn handle_list(
@@ -517,6 +538,7 @@ pub async fn handle_list(
             args.claim_ids.len()
         )));
     }
+    let after = args.cursor.as_deref().map(decode_cursor).transpose()?;
     let limit = args
         .limit
         .unwrap_or(DEFAULT_LIST_LIMIT)
@@ -527,14 +549,19 @@ pub async fn handle_list(
         viewer,
         &args.claim_ids,
         args.blob_id,
+        after.as_ref(),
         limit + 1,
     )
     .await
     .map_err(|e| from_api(e.into()))?;
     drop(conn);
     let limit = usize::try_from(limit).map_err(internal_error)?;
-    let truncated = rows.len() > limit;
+    let more = rows.len() > limit;
     rows.truncate(limit);
+    let next_cursor = match rows.last() {
+        Some(last) if more => Some(encode_cursor(&BlobClaimLink::cursor(last))?),
+        _ => None,
+    };
     json_result(&ListFiguresResult {
         figures: rows
             .into_iter()
@@ -553,10 +580,12 @@ pub async fn handle_list(
                 content_hash: hex::encode(l.content_hash),
                 hash_algorithm: l.hash_algorithm,
                 storage: l.storage,
+                owner_group_id: l.owner_group_id,
+                by_claim_owner: l.by_claim_owner,
                 attached_by: l.attached_by,
                 created_at: l.created_at,
             })
             .collect(),
-        truncated,
+        next_cursor,
     })
 }

@@ -5,6 +5,7 @@
 use chrono::{DateTime, Utc};
 use epigraph_db::Viewer;
 use episcience_core::BlobClaimRelation;
+use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -48,7 +49,40 @@ pub struct BlobClaimLink {
     pub content_hash: Vec<u8>,
     pub hash_algorithm: String,
     pub storage: String,
+    /// The owner group of the link and its blob (they always agree).
+    pub owner_group_id: Uuid,
+    /// The file belongs to the group that owns the claim. `false`: another
+    /// group attached a file of its own.
+    pub by_claim_owner: bool,
 }
+
+impl BlobClaimLink {
+    /// Where [`BlobClaimRepository::list_readable`] continues after this link.
+    #[must_use]
+    pub fn cursor(&self) -> LinkCursor {
+        LinkCursor {
+            foreign: !self.by_claim_owner,
+            claim_id: self.claim_id,
+            page: self.source_page.unwrap_or(NO_PAGE),
+            created_at: self.created_at,
+            id: self.id,
+        }
+    }
+}
+
+/// The sort key of a link in [`BlobClaimRepository::list_readable`]. It grants
+/// nothing: a page is read under the reader's own visibility.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LinkCursor {
+    foreign: bool,
+    claim_id: Uuid,
+    page: i32,
+    created_at: DateTime<Utc>,
+    id: Uuid,
+}
+
+/// Where a link without a page sorts: last (the SQL's `COALESCE`).
+const NO_PAGE: i32 = i32::MAX;
 
 impl BlobClaimRepository {
     /// Write a link; `false` when the same blob already has a link of this
@@ -80,13 +114,16 @@ impl BlobClaimRepository {
     /// The links of any of `claim_ids` and, when given, of `blob_id`, that
     /// `viewer` can read: the link, its blob and its claim must each be
     /// readable. An empty `claim_ids` matches every claim, so at least one
-    /// filter is required (`Constraint` otherwise). Ordered by claim, then
-    /// page, then age; at most `limit` rows.
+    /// filter is required (`Constraint` otherwise). Files of a claim's own
+    /// group come first over the whole list, so no number of files another
+    /// group attaches puts them out of reach; then by claim, page and age.
+    /// At most `limit` rows, starting after `after`.
     pub async fn list_readable<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
         claim_ids: &[Uuid],
         blob_id: Option<Uuid>,
+        after: Option<&LinkCursor>,
         limit: i64,
     ) -> Result<Vec<BlobClaimLink>, DbError> {
         if claim_ids.is_empty() && blob_id.is_none() {
@@ -98,18 +135,32 @@ impl BlobClaimRepository {
             "SELECT l.id, l.blob_id, l.claim_id, l.relation, l.figure_label, l.source_page, \
                     l.bounding_box, l.source_url, l.source_sha256, l.attached_by, l.created_at, \
                     b.filename, b.mime_type, b.size_bytes, b.content_hash, b.hash_algorithm, \
-                    b.storage \
+                    b.storage, l.owner_group_id, \
+                    l.owner_group_id IS NOT DISTINCT FROM c.owner_group_id AS by_claim_owner \
                FROM blob_claims l \
                JOIN blobs b ON b.id = l.blob_id \
                JOIN claims c ON c.id = l.claim_id \
               WHERE (cardinality($1::uuid[]) = 0 OR l.claim_id = ANY($1)) \
                 AND ($2::uuid IS NULL OR l.blob_id = $2) \
+                AND ($8::uuid IS NULL \
+                     OR ((l.owner_group_id IS DISTINCT FROM c.owner_group_id), l.claim_id, \
+                         COALESCE(l.source_page, 2147483647), l.created_at, l.id) \
+                        > ($4::boolean, $5::uuid, $6::integer, $7::timestamptz, $8)) \
                 /* {VISIBILITY:l} */ /* {VISIBILITY:b} */ /* {VISIBILITY:c} */ \
-              ORDER BY l.claim_id, l.source_page NULLS LAST, l.created_at, l.id \
+              ORDER BY (l.owner_group_id IS DISTINCT FROM c.owner_group_id), l.claim_id, \
+                       COALESCE(l.source_page, 2147483647), l.created_at, l.id \
               LIMIT $3",
-            4,
+            9,
         );
-        let mut q = sqlx::query(&sql).bind(claim_ids).bind(blob_id).bind(limit);
+        let mut q = sqlx::query(&sql)
+            .bind(claim_ids)
+            .bind(blob_id)
+            .bind(limit)
+            .bind(after.map(|a| a.foreign))
+            .bind(after.map(|a| a.claim_id))
+            .bind(after.map(|a| a.page))
+            .bind(after.map(|a| a.created_at))
+            .bind(after.map(|a| a.id));
         if let Some(groups) = viewer.group_bind() {
             q = q.bind(groups);
         }
@@ -134,6 +185,8 @@ impl BlobClaimRepository {
                 content_hash: r.get("content_hash"),
                 hash_algorithm: r.get("hash_algorithm"),
                 storage: r.get("storage"),
+                owner_group_id: r.get("owner_group_id"),
+                by_claim_owner: r.get("by_claim_owner"),
             })
             .collect())
     }

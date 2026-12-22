@@ -345,7 +345,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "List the figures and data files attached to claims (claim_ids, up to 50) or the claims a blob is attached to (blob_id). Only links whose file and claim the authenticated caller can both read are returned. Each has blob_id, claim_id, relation, figure_label, source_page, bounding_box, source_url, sha256, filename, mime_type, size_bytes and content_hash."
+        description = "List the figures and data files attached to claims (claim_ids, up to 50) or the claims a blob is attached to (blob_id). Only links whose file and claim the authenticated caller can both read are returned. Each has blob_id, claim_id, relation, figure_label, source_page, bounding_box, source_url, sha256, filename, mime_type, size_bytes, content_hash, owner_group_id (the group that owns the file) and by_claim_owner: false means the file belongs to another group than the claim, so do not take its label or content as the claim owner's. The claim owners' files come first. When more match than limit, next_cursor is given: pass it as cursor for the next page."
     )]
     pub async fn list_figures(
         &self,

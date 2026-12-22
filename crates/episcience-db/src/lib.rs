@@ -15,7 +15,7 @@ pub use synthesis::publish;
 pub use repos::blob::{
     BlobRepository, BlobStageError, BlobStager, NewExternalBlob, StagedBlob, VerifyObservation,
 };
-pub use repos::blob_claim::{BlobClaimLink, BlobClaimRepository, NewBlobClaim};
+pub use repos::blob_claim::{BlobClaimLink, BlobClaimRepository, LinkCursor, NewBlobClaim};
 pub use repos::countersign::CountersignRepository;
 pub use repos::kernel_claims::KernelClaimRepository;
 pub use repos::notebook::NotebookRepository;
