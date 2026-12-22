@@ -92,7 +92,21 @@ rotation writes those two files and restarts both units.
 |---|---|
 | `EPISCIENCE_WORKER_DATABASE_URL` | Required, and the ONLY DSN it reads: the `episcience_worker` login (a member of `epigraph_app`, `episcience_rw`, `episcience_queue`). No `.env` file is read. |
 | `EPIGRAPH_SESSION_GUC_MODE` | Optional; `transaction` behind a transaction-mode pooler (the boot probe proves the choice). |
-| `EPISCIENCE_LLM_MODE`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL`, `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The synthesis model providers (the server reads only the embedder ones, for its search route; use the same values). |
+| `EPISCIENCE_LLM_MODE` | The synthesis LLM: `claude_cli` (the `claude -p` CLI) or `anthropic` (the Messages API; read the note below first). Anything else, or `anthropic` without `ANTHROPIC_API_KEY`, runs the mock. |
+| `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
+| `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. |
+| `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
+| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
+
+An explicit model always wins over the default, so an environment file that names an older model keeps it.
+In both real modes the worker's startup log line names the model in use.
+
+**`anthropic` mode cannot read this model's answers yet.** Claude Sonnet 5.6 always thinks, so its response
+can start with a thinking block, and the LLM client at the current kernel pin reads only the first block (it
+then fails with "No text content in Anthropic response"). It also allows 4096 output tokens, which thinking
+counts toward. The mode needs a kernel bump that includes the client fix (`docs/kernel-pin.md`); until then
+use `claude_cli`.
 
 It refuses to start when any of `MAINTENANCE_DATABASE_URL`, `EPISCIENCE_MIGRATION_DATABASE_URL`,
 `EPISCIENCE_MAINT_DATABASE_URL`, `DATABASE_URL` or a retired service variable (above) is set (even empty,

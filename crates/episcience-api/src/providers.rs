@@ -21,22 +21,41 @@ pub const SYNTHESIS_EMBEDDING_DIM: usize = 1536;
 /// Embedding model name written to `synthesis_embeddings.embedding_model`.
 pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 
+/// The model both real LLM modes run on when their variable
+/// (`EPISCIENCE_LLM_MODEL` for `claude_cli`, `ANTHROPIC_MODEL` for
+/// `anthropic`) is unset or empty.
+pub const DEFAULT_LLM_MODEL: &str = "claude-sonnet-5-6";
+
+/// `configured`, else [`DEFAULT_LLM_MODEL`]; an empty value counts as unset.
+pub(crate) fn model_or_default(configured: Option<String>) -> String {
+    configured
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LLM_MODEL.to_string())
+}
+
 /// The synthesis LLM: `EPISCIENCE_LLM_MODE` (`claude_cli`, or `anthropic`
-/// with `ANTHROPIC_API_KEY`), else the deterministic mock.
+/// with `ANTHROPIC_API_KEY`), else the deterministic mock. Both real modes
+/// default to [`DEFAULT_LLM_MODEL`].
 pub fn llm_from_env() -> Arc<dyn LlmProvider> {
+    llm_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// [`llm_from_env`] over any variable source, so tests need not change the
+/// process environment other tests share.
+fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider> {
     // ─── LLM client ───────────────────────────────────────────────────────────
     //
     // Default to MockLlmClient unless explicitly opted into Anthropic AND an
     // API key is present. Mock errors are loud and deterministic, which beats
     // a misconfigured production client silently rotating retries.
-    let llm_mode = std::env::var("EPISCIENCE_LLM_MODE").unwrap_or_default();
-    let anthropic_key = std::env::var("ANTHROPIC_API_KEY").unwrap_or_default();
+    let llm_mode = var("EPISCIENCE_LLM_MODE").unwrap_or_default();
+    let anthropic_key = var("ANTHROPIC_API_KEY").unwrap_or_default();
     match (llm_mode.as_str(), anthropic_key.as_str()) {
         // Preferred real-LLM path: the `claude -p` CLI (OAuth, prepaid Max/Pro,
         // self-refreshing token) — no ANTHROPIC_API_KEY needed. Mirrors the
         // epiclaw-host convention; see `clients::claude_cli`.
         ("claude_cli", _) => {
-            let provider = ClaudeCliProvider::from_env();
+            let provider = ClaudeCliProvider::from_lookup(&var);
             if provider.is_active() {
                 tracing::info!(
                     model = %provider.model_name(),
@@ -52,11 +71,13 @@ pub fn llm_from_env() -> Arc<dyn LlmProvider> {
             }
         }
         ("anthropic", key) if !key.is_empty() => {
-            let model = std::env::var("ANTHROPIC_MODEL").ok();
-            match AnthropicClient::new(key.to_string(), model.clone()) {
+            // Always an explicit model: with `None` the kernel client falls
+            // back to `ENRICHMENT_MODEL`, then to a default of its own.
+            let model = model_or_default(var("ANTHROPIC_MODEL"));
+            match AnthropicClient::new(key.to_string(), Some(model)) {
                 Ok(c) => {
                     tracing::info!(
-                        model = %model.unwrap_or_else(|| "<default>".to_string()),
+                        model = %c.model_name(),
                         "Using AnthropicClient for synthesis LLM",
                     );
                     Arc::new(c)
@@ -132,4 +153,78 @@ pub fn embedder_from_env() -> Arc<dyn EmbeddingService> {
 pub fn embedding_model_from_env() -> String {
     std::env::var("EPISCIENCE_EMBEDDING_MODEL")
         .unwrap_or_else(|_| DEFAULT_EMBEDDING_MODEL.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// The provider `llm_from_lookup` builds from `vars`, and what it logged.
+    fn llm_and_log(vars: &[(&str, &str)]) -> (Arc<dyn LlmProvider>, String) {
+        #[derive(Clone, Default)]
+        struct Log(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let llm = tracing::subscriber::with_default(subscriber, || {
+            llm_from_lookup(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_string())
+            })
+        });
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).expect("utf8 log");
+        (llm, text)
+    }
+
+    /// Each real mode, with its model variable unset, empty and explicit,
+    /// builds the real provider (not the mock) on the expected model, and the
+    /// startup line names that model. The other mode's variable must not leak
+    /// in. The id is spelled out so that changing the default is a decision
+    /// this test sees.
+    #[test]
+    fn both_modes_use_and_log_the_default_model_unless_one_is_configured() {
+        // `claude_cli` falls back to the mock when its binary does not exist;
+        // any existing path will do, since nothing is spawned here.
+        let bin = std::env::current_exe().expect("test binary");
+        let bin = bin.to_str().expect("utf8 path");
+        for (mode, model_var, other_var) in [
+            ("claude_cli", "EPISCIENCE_LLM_MODEL", "ANTHROPIC_MODEL"),
+            ("anthropic", "ANTHROPIC_MODEL", "EPISCIENCE_LLM_MODEL"),
+        ] {
+            for (configured, expected) in [
+                (None, "claude-sonnet-5-6"),
+                (Some(""), "claude-sonnet-5-6"),
+                (Some("claude-opus-4-8"), "claude-opus-4-8"),
+            ] {
+                let mut vars = vec![
+                    ("EPISCIENCE_LLM_MODE", mode),
+                    ("EPISCIENCE_CLAUDE_BIN", bin),
+                    ("ANTHROPIC_API_KEY", "not-a-key"),
+                    (other_var, "the-other-modes-model"),
+                ];
+                vars.extend(configured.map(|m| (model_var, m)));
+                let (llm, log) = llm_and_log(&vars);
+                assert_eq!(llm.name(), mode, "{model_var}={configured:?}");
+                assert_eq!(llm.model_name(), expected, "{mode}: {configured:?}");
+                assert!(
+                    log.contains(&format!("model={expected}")),
+                    "{mode}, {model_var}={configured:?}: the startup line names the model: {log}"
+                );
+            }
+        }
+    }
 }

@@ -53,6 +53,11 @@ later.
    and `epigraph-events` anywhere in `Cargo.lock`, and a pinned kernel crate
    that no member uses.
 
+The next bump should include the kernel's LLM client fix (epigraph #1418, not
+merged on 2026-12-22: read the first text block, not the first block, and allow
+more output tokens). Without it, `EPISCIENCE_LLM_MODE=anthropic` cannot read
+the answers of the default model, `claude-sonnet-5-6`.
+
 ## What the bump to `6b822dc8` changed for EpiScience
 
 - **The LLM client comes from `epigraph-service`, not `epigraph-cli`.** The
