@@ -57,8 +57,9 @@ async fn upload_figure(
         .ok_or_else(|| {
             ApiError::Unauthorized("send the figure token as Authorization: Bearer".into())
         })?;
+    let now = chrono::Utc::now().timestamp();
     let grant = key
-        .verify_figures(token, chrono::Utc::now().timestamp())
+        .verify_figures(token, now)
         .map_err(|_| ApiError::Unauthorized(TOKEN_REFUSED.into()))?;
     refuse_revoked(&state.db, grant.session_jti).await?;
     let viewer = state.db.resolve_principal(Some(grant.agent_id)).await?;
@@ -89,19 +90,28 @@ async fn upload_figure(
     }
 
     // On any error from here on, the stager (or `staged`) drops and removes
-    // its staging file.
-    let mut stager = BlobRepository::stager(&state.blob_dir, largest)
-        .await
-        .map_err(stage_error)?;
-    let mut sha256 = Sha256::new();
-    let mut stream = body.into_data_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| ApiError::Validation(format!("failed to read body: {e}")))?;
-        stager.push(&chunk).await.map_err(stage_error)?;
-        sha256.update(&chunk);
-    }
-    let staged = stager.finish().await.map_err(stage_error)?;
-    let sha256: [u8; 32] = sha256.finalize().into();
+    // its staging file. The body must be here before the token expires, so a
+    // slow or stalled upload neither outlives its token nor holds the
+    // connection for longer.
+    let receive = async {
+        let mut stager = BlobRepository::stager(&state.blob_dir, largest)
+            .await
+            .map_err(stage_error)?;
+        let mut sha256 = Sha256::new();
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|e| ApiError::Validation(format!("failed to read body: {e}")))?;
+            stager.push(&chunk).await.map_err(stage_error)?;
+            sha256.update(&chunk);
+        }
+        let staged = stager.finish().await.map_err(stage_error)?;
+        Ok::<_, ApiError>((staged, <[u8; 32]>::from(sha256.finalize())))
+    };
+    let left = std::time::Duration::from_secs(u64::try_from(grant.exp - now).unwrap_or(0));
+    let (staged, sha256) = tokio::time::timeout(left, receive).await.map_err(|_| {
+        ApiError::RequestTimeout("the file did not arrive before the token expired".into())
+    })??;
     let received = hex::encode(sha256);
     let item = grant
         .items

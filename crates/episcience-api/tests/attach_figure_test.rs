@@ -67,6 +67,10 @@ fn embedder() -> Arc<dyn EmbeddingService> {
 }
 
 async fn rest(pool: &PgPool, blob_dir: &Path, with_key: bool) -> TestServer {
+    TestServer::new(rest_router(pool, blob_dir, with_key).await).expect("build TestServer")
+}
+
+async fn rest_router(pool: &PgPool, blob_dir: &Path, with_key: bool) -> axum::Router {
     let state = ElnState {
         db: testdb::app_db_for(pool).await,
         blob_dir: blob_dir.to_path_buf(),
@@ -74,12 +78,7 @@ async fn rest(pool: &PgPool, blob_dir: &Path, with_key: bool) -> TestServer {
         max_upload_bytes: 1024 * 1024,
         embedder: embedder(),
     };
-    TestServer::new(episcience_api::create_router_with_uploads(
-        state,
-        Some(blob_key()),
-        with_key.then(key),
-    ))
-    .expect("build TestServer")
+    episcience_api::create_router_with_uploads(state, Some(blob_key()), with_key.then(key))
 }
 
 async fn mcp(pool: &PgPool, blob_dir: &Path) -> EpiscienceServer {
@@ -1073,4 +1072,37 @@ async fn a_repeated_attach_reports_what_is_stored() {
         assert_eq!(link["figure_label"], json!("Figure 1"));
         assert_eq!(link["source_page"], json!(3));
     }
+}
+
+// A body that stalls is cut off when its token expires, and its staging file
+// goes with it.
+// Kills: no limit on how long the route waits for the body.
+#[tokio::test]
+async fn a_stalled_upload_ends_with_its_token() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let fx = setup().await;
+    let c = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
+    let bytes = vec![7u8; 1000];
+    let app = rest_router(&fx.db.admin, fx.blobs.path(), true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+
+    let token = key().sign_figures(&grant(&fx.h1, c, &bytes, 3)).unwrap();
+    let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "PUT {UPLOAD} HTTP/1.1\r\nHost: eln\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    conn.write_all(head.as_bytes()).await.unwrap();
+    conn.write_all(&bytes[..500]).await.unwrap();
+    let mut reply = vec![0u8; 1024];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(20), conn.read(&mut reply))
+        .await
+        .expect("the server answers a stalled upload")
+        .unwrap();
+    let reply = String::from_utf8_lossy(&reply[..n]).to_string();
+    assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
+    assert_eq!((fx.count("blobs").await, fx.files()), (0, 0));
 }
