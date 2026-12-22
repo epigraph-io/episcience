@@ -358,7 +358,10 @@ every write route and MCP write tool goes through the stamped transaction
   its claim's visibility, and an observation's evidence names the sample and
   the observer, so an observation of a `group` sample reuses only a claim of
   that same group. A public claim with the same text is not reused: the group
-  gets its own claim.
+  gets its own claim. This holds until the claim is published: the kernel's
+  `epigraph_publicize_claims` makes the claim's evidence public with it, so
+  publishing an observation's claim also publishes who observed it and the id
+  of the sample. The sample itself stays `group`.
 - **Boot refusals** (both binaries): `DATABASE_URL` is read from the unit
   environment only (no `.env` file); a privileged DSN variable in the
   environment (`MAINTENANCE_DATABASE_URL`,
