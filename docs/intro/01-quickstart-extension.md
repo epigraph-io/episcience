@@ -16,7 +16,7 @@ git clone https://github.com/epigraph-io/episcience.git
 cd episcience
 ```
 
-The workspace pins specific epigraph crates by git rev in the committed `Cargo.toml` (see lines 28-35). If you're hacking on the kernel locally too, override the pin in `~/.cargo/config.toml` — **not** in the committed workspace `Cargo.toml`:
+The workspace pins specific epigraph crates by git rev in the committed `Cargo.toml` (the `[workspace.dependencies]` block). If you're hacking on the kernel locally too, override the pin in `~/.cargo/config.toml` — **not** in the committed workspace `Cargo.toml`:
 
 ```toml
 [patch."https://github.com/epigraph-io/epigraph"]
@@ -24,9 +24,9 @@ epigraph-core       = { path = "/home/youruser/epigraph/crates/epigraph-core" }
 epigraph-crypto     = { path = "/home/youruser/epigraph/crates/epigraph-crypto" }
 epigraph-db         = { path = "/home/youruser/epigraph/crates/epigraph-db" }
 epigraph-engine     = { path = "/home/youruser/epigraph/crates/epigraph-engine" }
-epigraph-cli        = { path = "/home/youruser/epigraph/crates/epigraph-cli" }
+epigraph-interfaces = { path = "/home/youruser/epigraph/crates/epigraph-interfaces" }
+epigraph-service    = { path = "/home/youruser/epigraph/crates/epigraph-service" }
 epigraph-jobs       = { path = "/home/youruser/epigraph/crates/epigraph-jobs" }
-epigraph-events     = { path = "/home/youruser/epigraph/crates/epigraph-events" }
 epigraph-embeddings = { path = "/home/youruser/epigraph/crates/epigraph-embeddings" }
 ```
 

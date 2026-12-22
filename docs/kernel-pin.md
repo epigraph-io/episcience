@@ -10,21 +10,20 @@ build the test template with that rev's own `epigraph-migrate`.
 
 | Field | Value |
 |---|---|
-| Kernel rev | `efb62471e193a86ee7e9c2f568be346e0f96e446` (kernel `main`, the merge of epigraph#1113) |
-| Max kernel migration at that rev | `348` (308-348 new; 286-307 do not exist) |
-| Crates pinned | `epigraph-core`, `epigraph-auth`, `epigraph-crypto`, `epigraph-db`, `epigraph-engine`, `epigraph-cli`, `epigraph-jobs`, `epigraph-events`, `epigraph-embeddings` |
-| Previous pin | `c8379f2dbe7f57558dff7e60a9b586dac528f699` (max migration `285`) |
-| Pin before that | `ffeb7bb3a2eea58ae31069d9022e6012ec5a4ee7` (max migration `271`) |
-| Earlier | `1ace184f0d4ad1807257397ad08f1cd6aba4b3a2` (max migration `229`), `55b524f3774a1ea5de2fbdae93c3304c7f9a5028` (max migration `208`), `7dd79226ad939b402971f63ef4f64bf86c5530ea` (max migration `185`), `b9e056a047a4a17225e16a4d0cc9861b19ba2b96` (max migration `168`), `8b2e5c22dbbd15675d288205750b259e0673d849` (max migration `110`), `4a93f0388c4f1ae944b06ec830860ea807a47489` (pre-tenancy) |
+| Kernel rev | `6b822dc8a8fe19672c26df603af53787717b7db8` (kernel `main`, 2026-12-15) |
+| Max kernel migration at that rev | `425` (349-425 new, with gaps) |
+| Crates pinned | `epigraph-core`, `epigraph-auth`, `epigraph-crypto`, `epigraph-db`, `epigraph-engine`, `epigraph-interfaces`, `epigraph-service` (feature `llm` only), `epigraph-jobs`, `epigraph-embeddings` |
+| Previous pin | `efb62471e193a86ee7e9c2f568be346e0f96e446` (max migration `348`) |
+| Pin before that | `c8379f2dbe7f57558dff7e60a9b586dac528f699` (max migration `285`) |
+| Earlier | `ffeb7bb3a2eea58ae31069d9022e6012ec5a4ee7` (max migration `271`), `1ace184f0d4ad1807257397ad08f1cd6aba4b3a2` (max migration `229`), `55b524f3774a1ea5de2fbdae93c3304c7f9a5028` (max migration `208`), `7dd79226ad939b402971f63ef4f64bf86c5530ea` (max migration `185`), `b9e056a047a4a17225e16a4d0cc9861b19ba2b96` (max migration `168`), `8b2e5c22dbbd15675d288205750b259e0673d849` (max migration `110`), `4a93f0388c4f1ae944b06ec830860ea807a47489` (pre-tenancy) |
 
-Why this rev: it is the kernel build that takes the production database to
-migration 348. Rule 1 below therefore orders the deploy: this EpiScience
-build is installed only AFTER the kernel's migrator has taken the database
-to 348. Unlike earlier bumps, the previous build cannot keep running across
-that migration: on a 346+ database the `c8379f2d` kernel library resolves
-viewers without their operator-reached teams (see below), so the previous
-EpiScience build stays stopped from the kernel deploy until this one is
-installed.
+Why this rev: it is the first kernel `main` that has the LLM client in
+`epigraph-service` together with every migration up to 425, and no later one.
+A newer `main` carries migrations 426 and up, which rule 1 below would make a
+precondition of this deploy for no gain: between this rev and the `main` of
+2026-12-22 (migration 438) the statements behind `Viewer::resolve` do not
+change. This build therefore needs a database at kernel migration 425 or
+later.
 
 ## The rule for moving it
 
@@ -44,6 +43,58 @@ installed.
 6. The pinned kernel must satisfy the tenancy contract EpiScience asserts
    (`docs/tenancy-contract.md`). The nightly kernel-HEAD canary shows in
    advance whether the kernel's `main` still does.
+7. The direction is FEWER kernel links: a plugin reaches kernel data through
+   the kernel's REST and MCP APIs, and EpiScience's remaining library links go
+   away over later changes. Do not add a kernel crate, or a new use of a linked
+   one, for kernel data. `epigraph-service` is linked for its `llm` module (the
+   LLM clients, which touch no kernel data) and for nothing else.
+   `episcience-core/tests/kernel_links.rs` refuses any other module of it, the
+   kernel's front-end crates (`epigraph-cli`, `epigraph-mcp`, `epigraph-api`)
+   and `epigraph-events` anywhere in `Cargo.lock`, and a pinned kernel crate
+   that no member uses.
+
+## What the bump to `6b822dc8` changed for EpiScience
+
+- **The LLM client comes from `epigraph-service`, not `epigraph-cli`.** The
+  kernel moved the client to `epigraph_service::llm` (feature `llm`), and
+  `epigraph-cli` only re-exports it. EpiScience linked the whole CLI library,
+  and through it the kernel's MCP server crate, for that one module. Now:
+  - `episcience-db` and `episcience-core`'s `test-utils` feature need only the
+    trait and its error, so they depend on `epigraph-interfaces`;
+  - `episcience-api` also builds the clients (`providers.rs`), so it depends on
+    `epigraph-service` too; `episcience-db` has it as a dev-dependency, for
+    `MockLlmClient`.
+  The client's code is the same at both revs (only comments and one moved test
+  differ), so the model default, the credentials and the error mapping did not
+  change.
+- **The `epigraph-events` pin is gone.** No member used it.
+- **Kernel functions EpiScience calls.** `recall::recall`,
+  `belief_query::get_belief` without a frame, `ClaimRepository::create` /
+  `create_conn` / `default_decl_for_author`, `EdgeRepository::create`,
+  `EventRepository::publish_or_log_conn`, `ClaimThemeRepository`'s
+  `claims_in_themes_at_dim` and `get_claim_embedding_str`, and
+  `Viewer::resolve` with the two membership reads behind it have the same
+  bodies at `efb62471` and here. The framed belief path changed (the atom
+  evidence fold); EpiScience passes no frame.
+- **Access tokens.** `epigraph-auth` retired five scopes (`claims:challenge`,
+  `claims:delete`, `evidence:read`, `ingest:write`, `policy:challenge`).
+  EpiScience gates on none of them, and a token that still carries one
+  validates as before.
+- **Kernel migrations 349 to 425** re-create none of the functions a
+  tenancy-contract item names (C2, C12). The ones on tables EpiScience writes:
+  - 356 and 370 put a per-agent scope check on claim and edge writes, installed
+    disarmed; arming it would also bind EpiScience's writes;
+  - 361 admits a direct writer's claim write only under READ COMMITTED, the
+    isolation every EpiScience transaction runs at;
+  - 391 and 399 guard `AUTHORED` edges and the reserved act keys; EpiScience
+    writes only the synthesis PROV edges, with no properties;
+  - 398 and 417 add nullable or defaulted columns to `claims` and `edges`. A
+    claim or edge EpiScience writes is `committed` by default, as before;
+  - 405 scopes the `agents` rows of ingested paper authors to the group that
+    ingested them; EpiScience reads `agents` for countersigners and exports;
+  - 413 gives a public edge with a workflow end to its source's owning group.
+- The test template is built by this rev's `epigraph-migrate`, so it now has
+  kernel migrations 349 to 425.
 
 ## What the bump to `efb62471` changed for EpiScience
 
