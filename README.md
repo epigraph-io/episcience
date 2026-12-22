@@ -63,6 +63,8 @@ EPISCIENCE_WORKER_DATABASE_URL=postgres://episcience_worker:<password>@localhost
 
 EpiGraph is the public-Apache-2.0 epistemic kernel that other applications (some open, some closed) can depend on. Science-specific scaffolding is its own bounded concern, and lives in its own repo so it can evolve at its own pace and so consumers who don't need the science layer aren't forced to take it.
 
+EpiScience, like the kernel, never depends on MIRA: an adapter lives in its own package and uses the public APIs. CI enforces it; see [`docs/mira-independence.md`](docs/mira-independence.md).
+
 ## Deeper EpiGraph material
 
 - [EpiGraph next-steps](https://github.com/epigraph-io/epigraph/blob/main/docs/intro/05-next-steps.md) — contributor, deploy, downstream pointers
