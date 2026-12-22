@@ -81,6 +81,13 @@ async fn main() {
     )
     .unwrap_or_else(|e| refuse(e));
 
+    // The key observations are signed with: unset, observations are refused
+    // (503); malformed, boot is.
+    let signing_key = episcience_api::config::signing_key(episcience_api::config::env_value(
+        episcience_api::config::SIGNING_KEY_VAR,
+    ))
+    .unwrap_or_else(|e| refuse(e));
+
     let database_url = episcience_api::config::request_database_url(
         "episcience-server",
         episcience_api::config::env_value,
@@ -122,6 +129,15 @@ async fn main() {
         episcience_db::tenancy_contract::CONTRACT_VERSION
     );
 
+    let record_signer = match signing_key {
+        Some(key) => Some(db.register_signer(key).await.unwrap_or_else(|e| refuse(e))),
+        None => None,
+    };
+    match &record_signer {
+        Some(s) => tracing::info!(signer = ?s, "observations are signed"),
+        None => tracing::warn!("{}", episcience_api::config::SIGNING_KEY_MISSING),
+    }
+
     tracing::info!("Skipping embedded migrations (applied externally)");
 
     let blob_dir = std::env::var("EPISCIENCE_BLOB_DIR")
@@ -148,6 +164,7 @@ async fn main() {
         jwt_config,
         max_upload_bytes,
         embedder,
+        record_signer,
     };
 
     // ─── HTTP server ──────────────────────────────────────────────────────────

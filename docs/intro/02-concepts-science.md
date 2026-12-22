@@ -38,7 +38,7 @@ Conceptually, an *experiment* is the run-time instantiation of a protocol agains
 
 On the episcience side the protocol used is referenced by convention in claim content, labels, or properties; nothing links a `sample_claims` row to a kernel `experiments` row. This is enough to reconstruct an experiment for auditing — *who prepared the sample, who observed it, against which protocol version* — but it does not enforce the relationships at write time. In particular, nothing today stops a claim from citing a `sample` that has been `disposed`, or a `protocol` that was later superseded.
 
-The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, which atomically inserts a claim plus a `sample_claims` row tying the new claim to the sample. The `relationship` defaults to `observation`; pass `measurement`, `characterization`, or `preparation_note` to refine. The handler enforces `auth.agent_id == agent_id` so observations are always self-attested:
+The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, which atomically records a claim, an `observation` evidence row (signed, naming the observer, the sample and the relationship) and a `sample_claims` row tying the claim to the sample. The caller is the author; the server signs the claim and the evidence with `EPISCIENCE_SIGNING_KEY`, and refuses the observation (503) without one. The `relationship` defaults to `observation`; pass `measurement`, `characterization`, or `preparation_note` to refine. The handler enforces `auth.agent_id == agent_id` so observations are always self-attested:
 
 ```json
 {
@@ -48,7 +48,7 @@ The closest concrete write path is `POST /api/v1/eln/samples/:id/observations`, 
 }
 ```
 
-The response carries the new `claim_id`, the `sample_id` the observation is tied to, and the relationship. The kernel-side belief on that claim defaults to a neutral starting point; later edges from peer claims, refutations, or syntheses will move BetP up or down as evidence accumulates.
+The response carries the `claim_id`, the `evidence_id`, the `sample_id` the observation is tied to, and the relationship. A claim with the same text is reused when it has the same visibility (public, or the same group), so two samples can share a claim, each with its own evidence row; repeating the same observation returns the same ids. The evidence row adds no belief of its own. The kernel-side belief on that claim defaults to a neutral starting point; later edges from peer claims, refutations, or syntheses will move BetP up or down as evidence accumulates.
 
 The recommended episcience pattern is: prepare the sample with `POST /api/v1/eln/samples`, attach raw data with blob uploads (see §4), file each observation via `POST /api/v1/eln/samples/:id/observations`, and then drive a synthesis (see §6) when enough observations have accumulated to merit narration. Every step is a kernel-claim write, so kernel tools — recall, BetP, frame propagation — work end-to-end. A client that also wants the protocol-and-status side of the loop records it through the kernel's experiment routes above.
 

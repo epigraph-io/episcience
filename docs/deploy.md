@@ -49,6 +49,7 @@ in `EPISCIENCE_MCP_ALLOWED_HOSTS`. A unix-socket listener has no `Host` check.
 | `EPISCIENCE_MCP_ALLOWED_HOSTS` | - | optional | Comma-separated hostnames or `host:port` authorities the TCP MCP listener serves besides loopback and its listen address (see above). |
 | `EPISCIENCE_BLOB_DIR`, `EPISCIENCE_MAX_UPLOAD_BYTES` | optional | optional | Both processes must agree on the blob directory. The MCP transport reads a request body of at most the base64 size of `EPISCIENCE_MAX_UPLOAD_BYTES` plus 1 MiB (never below 4 MiB), and answers a larger one with 413. |
 | `EPISCIENCE_UPLOAD_TOKEN_KEY` | optional | optional | Out-of-band blob upload (MCP `attach_blob` upload mode, then `PUT /api/v1/eln/blobs/upload`). The HMAC key of the upload tokens: set the SAME value (at least 32 bytes) on both units. Unset or empty = off (MCP issues no token, the route answers 503); set but shorter than 32 bytes refuses boot. Tokens live at most 10 minutes (MCP issues them for 9, so the two units' clocks may differ by up to 60 s); rotating the key invalidates the outstanding ones. |
+| `EPISCIENCE_SIGNING_KEY` | required to record observations | required to record observations | The Ed25519 seed the observations are signed with: 64 hex digits, the SAME value on both units (see "Signing key" below). Unset or empty = the server runs and refuses every observation (REST 503, an MCP error), so none is ever stored unsigned. A malformed or all-zero value, or a key registered as something other than an Ed25519 verifier, refuses boot. |
 | `EPISCIENCE_UPLOAD_BASE_URL` | - | optional | The REST server's origin as an uploading client reaches it (e.g. `https://<eln host>`), put in front of `/api/v1/eln/blobs/upload` in the upload URL MCP returns. Unset = the path alone. |
 | `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` | - | transition only | Unset/empty/`0/false/off` (default) = strict: `tools/call` needs an `aud = "episcience"` token. `1/true/on` = `tools/call` also accepts a kernel-audience (`aud = "epigraph-api"`) token, warned at boot; set it only while the deployed kernel gateway still forwards the caller's kernel token (before it exchanges tokens), then unset it. Any other value refuses boot. |
 | `EPISCIENCE_ALLOW_UNAUTHENTICATED_HTTP` | - | dev only | Mutually exclusive with `EPIGRAPH_JWT_SECRET` and `EPIGRAPH_JWT_JWKS`; loopback or unix listener only. The server can initialize and list tools; **every `tools/call` is refused**. |
@@ -85,6 +86,19 @@ nothing privileged; no unit loads the checkout's `.env`:
 
 The token secret (`EPIGRAPH_JWT_SECRET`) belongs only in the server's and the MCP server's files. A secret
 rotation writes those two files and restarts both units.
+
+### Signing key
+
+`EPISCIENCE_SIGNING_KEY` signs each observation's claim, its evidence row and the edge between them. The
+author stays the caller; the signer (`signer_id` on all three) is EpiScience's own agent.
+
+- Generate it once (`openssl rand -hex 32`) and write it to the server's and the MCP server's environment
+  files only. Use a key of EpiScience's own, not the kernel's. Set it BEFORE installing binaries that
+  need it: until then observations are refused.
+- At boot each server looks the public half up in the kernel's `agents` table and registers it as the
+  `software_agent` `episcience-signer` when it is new. The boot log names the agent and the public key.
+- Rotating: replace the value in both files and restart both units. The new key gets its own agent;
+  records signed with the old one keep verifying against the old agent's row, so never delete that row.
 
 ### `episcience-worker` (names only)
 

@@ -351,6 +351,11 @@ every write route and MCP write tool goes through the stamped transaction
   observation's `agent_id`) are optional: absent means the caller; present
   and different is 403. A countersignature's `signer_id` is not an identity
   field: it names the key that signed, which may differ from the recorder.
+- **An observation's evidence is as private as its sample.** Evidence takes
+  its claim's visibility, and an observation's evidence names the sample and
+  the observer, so an observation of a `group` sample reuses only a claim of
+  that same group. A public claim with the same text is not reused: the group
+  gets its own claim.
 - **Boot refusals** (both binaries): `DATABASE_URL` is read from the unit
   environment only (no `.env` file); a privileged DSN variable in the
   environment (`MAINTENANCE_DATABASE_URL`,

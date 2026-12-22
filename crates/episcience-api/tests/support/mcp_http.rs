@@ -57,7 +57,10 @@ pub async fn start_mcp_with_hosts(
     )
     .await
     .unwrap_or_else(|e| panic!("the application login passes every boot refusal: {e}"));
-    let server = EpiscienceServer::new(db, embedder, blob_dir, 1024 * 1024);
+    let key = epigraph_crypto::AgentSigner::from_bytes(&[0x5e; 32]).expect("a fixed test seed");
+    let signer = db.register_signer(key).await.expect("register the key");
+    let server =
+        EpiscienceServer::new(db, embedder, blob_dir, 1024 * 1024).with_record_signer(Some(signer));
     let app = router(server, auth, &hosts);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await

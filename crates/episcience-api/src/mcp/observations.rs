@@ -3,8 +3,9 @@
 //!
 //! Phase 8 ELN write parity. Delegates to
 //! [`SampleRepository::add_observation`], the same helper the HTTP route
-//! refactor calls. Inserts a `claims` row at `truth_value=0.5` plus a
-//! `sample_claims` link row in one transaction.
+//! refactor calls. Records a signed `claims` row at `truth_value=0.5`, a
+//! signed `evidence` row and a `sample_claims` link row in one transaction.
+//! Refused while the server has no signing key (`EPISCIENCE_SIGNING_KEY`).
 //!
 //! Auth: the claim's `agent_id` is the authenticated caller
 //! (`AuthContext.agent_id`); MCP clients cannot post an observation under
@@ -46,6 +47,8 @@ pub struct AddObservationArgs {
 #[derive(Debug, Serialize)]
 pub struct AddObservationResult {
     pub claim_id: Uuid,
+    /// The signed evidence row naming the observer and the sample.
+    pub evidence_id: Uuid,
     pub sample_id: Uuid,
     pub relationship: String,
 }
@@ -84,13 +87,20 @@ pub async fn handle(
         .relationship
         .unwrap_or_else(|| DEFAULT_RELATIONSHIP.to_string());
 
-    let claim_id = SampleRepository::add_observation(
+    let signer = server.record_signer.as_ref().ok_or_else(|| {
+        crate::mcp::errors::from_api(crate::errors::ApiError::ServiceUnavailable(
+            crate::config::SIGNING_KEY_MISSING.into(),
+        ))
+    })?;
+
+    let recorded = SampleRepository::add_observation(
         &mut tx,
         args.sample_id,
         auth.agent_id,
         &args.content,
         &relationship,
         decl,
+        signer,
     )
     .await
     .map_err(|e| crate::mcp::errors::from_api(e.into()))?;
@@ -98,7 +108,8 @@ pub async fn handle(
     tx.commit().await.map_err(internal_error)?;
 
     let body = AddObservationResult {
-        claim_id,
+        claim_id: recorded.claim_id,
+        evidence_id: recorded.evidence_id,
         sample_id: args.sample_id,
         relationship,
     };
