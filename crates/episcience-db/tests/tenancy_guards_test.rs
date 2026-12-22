@@ -1076,7 +1076,7 @@ async fn no_before_row_guard_is_a_definer() {
         definers.is_empty(),
         "BEFORE ROW definer guards: {definers:?}"
     );
-    // The one definer trigger is the statement-level propagation.
+    // The only definer triggers are the statement-level propagations.
     let prop: Vec<(String, bool)> = sqlx::query_as(
         "SELECT c.relname::text, p.prosecdef FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
            JOIN pg_proc p ON p.oid = t.tgfoid WHERE t.tgname = 'tenancy_90_propagate' ORDER BY 1",
@@ -1087,6 +1087,7 @@ async fn no_before_row_guard_is_a_definer() {
     assert_eq!(
         prop,
         vec![
+            ("blobs".to_string(), true),
             ("samples".to_string(), true),
             ("syntheses".to_string(), true)
         ]
@@ -1970,7 +1971,7 @@ async fn a_rows_parent_prerequisites_and_claim_are_fixed_at_insert() {
     .await
     .unwrap();
     assert_eq!(
-        pinned, 12,
+        pinned, 13,
         "every table with a parent, prerequisite or claim column"
     );
 
