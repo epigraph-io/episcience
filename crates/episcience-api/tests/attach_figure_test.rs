@@ -695,8 +695,10 @@ async fn another_teams_public_claim_takes_no_files() {
 }
 
 // `list_figures` pages with its own cursor, names the owner of each file, and
-// refuses a cursor it did not make.
-// Kills: `next_cursor` missing, present on the last page, or not applied.
+// refuses a cursor it cannot have made, also one with a date the database
+// cannot compare.
+// Kills: `next_cursor` missing, present on the last page, or not applied; an
+// impossible date passed on (the answer is then the database's error text).
 #[tokio::test]
 async fn list_figures_pages_with_a_cursor() {
     let fx = setup().await;
@@ -713,6 +715,7 @@ async fn list_figures_pages_with_a_cursor() {
         .await
         .expect("three figures");
     let mut pages = Vec::new();
+    let mut given = None;
     let mut cursor = None;
     loop {
         let v = fx
@@ -734,26 +737,43 @@ async fn list_figures_pages_with_a_cursor() {
         cursor = v
             .get("next_cursor")
             .map(|x| x.as_str().unwrap().to_string());
+        given = given.or(cursor.clone());
         if cursor.is_none() || pages.len() > 3 {
             break;
         }
     }
     assert_eq!(pages, [Some(1), Some(2), None]);
 
-    let ext = as_caller(&fx.tool, fx.h1.agent).await;
-    let e = fx
-        .tool
-        .list_figures(
-            Parameters(ListFiguresArgs {
-                claim_ids: vec![c],
-                cursor: Some("bm90IGEgY3Vyc29y".into()),
-                ..Default::default()
-            }),
-            ext,
-        )
+    let coder = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let given: Value = serde_json::from_slice(&coder.decode(given.unwrap()).unwrap()).unwrap();
+    let dated = |date: &str| {
+        let mut forged = given.clone();
+        forged["created_at"] = json!(date);
+        coder.encode(forged.to_string())
+    };
+    let ask = |cursor: String| {
+        let args = ListFiguresArgs {
+            claim_ids: vec![c],
+            cursor: Some(cursor),
+            ..Default::default()
+        };
+        let fx = &fx;
+        async move {
+            let ext = as_caller(&fx.tool, fx.h1.agent).await;
+            fx.tool.list_figures(Parameters(args), ext).await
+        }
+    };
+    for bad in [
+        "bm90IGEgY3Vyc29y".to_string(),
+        dated("-200000-01-01T00:00:00Z"),
+        dated("+200000-01-01T00:00:00Z"),
+    ] {
+        let e = ask(bad).await.unwrap_err();
+        assert_eq!(e.message, "cursor is not a next_cursor of list_figures");
+    }
+    ask(dated("2000-01-01T00:00:00Z"))
         .await
-        .unwrap_err();
-    assert!(e.message.contains("next_cursor"), "{}", e.message);
+        .expect("control: a possible date");
 }
 
 // A blob already stored is attached by id, with the SHA-256 the server

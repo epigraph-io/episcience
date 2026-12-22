@@ -613,6 +613,7 @@ fn decode_cursor(text: &str) -> Result<LinkCursor, McpError> {
         .decode(text.trim())
         .ok()
         .and_then(|json| serde_json::from_slice(&json).ok())
+        .filter(LinkCursor::is_possible)
         .ok_or_else(|| invalid_params("cursor is not a next_cursor of list_figures"))
 }
 

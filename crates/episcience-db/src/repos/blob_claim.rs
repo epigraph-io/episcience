@@ -2,7 +2,7 @@
 //! existing kernel claim. A link's pair is its blob's and is never declared
 //! here; the database's guards decide which claim a blob may be linked to.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, Utc};
 use epigraph_db::Viewer;
 use episcience_core::BlobClaimRelation;
 use serde::{Deserialize, Serialize};
@@ -88,6 +88,15 @@ pub struct LinkCursor {
     page: i32,
     created_at: DateTime<Utc>,
     id: Uuid,
+}
+
+impl LinkCursor {
+    /// Whether a link can have this key. A cursor comes back from the caller,
+    /// and its date type reaches beyond what the database can compare.
+    #[must_use]
+    pub fn is_possible(&self) -> bool {
+        (1970..=9999).contains(&self.created_at.year())
+    }
 }
 
 /// Where a link without a page sorts: last (the SQL's `COALESCE`).
