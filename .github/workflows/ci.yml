@@ -37,6 +37,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4.3.1
 
+      # EpiScience names no MIRA term and depends on no MIRA adapter
+      # (docs/mira-independence.md). First, so the build and the suite below
+      # run only on a tree the adapter is absent from.
+      - name: MIRA independence lint and its tests (no database)
+        run: python3 -m unittest discover -s .github/scripts/tests -v
+
       - name: Derive the pinned kernel rev from Cargo.lock
         id: kernel
         run: |
