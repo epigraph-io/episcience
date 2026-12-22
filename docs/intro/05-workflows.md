@@ -298,7 +298,7 @@ SELECT id, title, version, authored_by FROM protocols WHERE id = $PROTOCOL;
 
 > Use `mcp__episcience__add_observation` with `sample_id="<the-pre-existing-sample-uuid>"`, `content="AFM scan shows 87% well-formed tiles in batch 12."`, `relationship="measurement"`.
 
-The tool inserts a kernel `claims` row (with `truth_value = 0.5`, neutral starting belief) plus a `sample_claims` link row, atomically. The claim's `agent_id` is the MCP-authenticated identity. Capture the returned `claim_id` as `$CLAIM`.
+The tool records a kernel `claims` row (with `truth_value = 0.5`, neutral starting belief), a signed `evidence` row naming the observer and the sample, and a `sample_claims` link row, atomically. The claim's `agent_id` is the MCP-authenticated identity. Capture the returned `claim_id` as `$CLAIM`.
 
 Expected DB transition:
 
@@ -372,6 +372,7 @@ After all five tools have returned, the database holds:
 | --- | --- | --- |
 | `protocols` | 1 (`$PROTOCOL`) | `authored_by = MCP agent` |
 | `claims` (kernel) | 1 (`$CLAIM`, the observation) | `agent_id = MCP agent` |
+| `evidence` (kernel) | 1 | `claim_id = $CLAIM`, `signer_id = episcience-signer`; its signed `supports` edge is in `edges` |
 | `sample_claims` | 1 | `claim_id = $CLAIM`, `sample_id = pre-existing sample` |
 | `blobs` | 1 (`$BLOB`) | `uploader_id = MCP agent`, `sample_id = pre-existing sample` |
 | `syntheses` | 1 (`$SYNTH`) | `agent_id = MCP agent`, status `complete`, narrative on the row itself |

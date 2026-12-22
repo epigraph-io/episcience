@@ -78,12 +78,15 @@ async fn build_server(pool: PgPool) -> (EpiscienceServer, AgentSigner, Uuid, Tem
     let embedder: Arc<dyn EmbeddingService> = mock;
 
     let blob_dir = TempDir::new().expect("create temp blob dir");
+    let db = testdb::app_db_for(&pool).await;
+    let record_signer = testdb::record_signer(&db).await;
     let server = EpiscienceServer::new(
-        testdb::app_db_for(&pool).await,
+        db,
         embedder,
         blob_dir.path().to_path_buf(),
         25 * 1024 * 1024,
-    );
+    )
+    .with_record_signer(record_signer);
     (server, signer, agent_id, blob_dir)
 }
 

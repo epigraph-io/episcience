@@ -101,6 +101,9 @@ pub struct EpiscienceServer {
     /// The REST server's origin for the upload URL
     /// (`EPISCIENCE_UPLOAD_BASE_URL`); `None` returns the path alone.
     pub(crate) upload_base_url: Option<String>,
+    /// Signs the observations `add_observation` records (mirrors
+    /// `ElnState::record_signer`). `None`: the tool refuses.
+    pub(crate) record_signer: Option<episcience_db::RecordSigner>,
 }
 
 #[tool_router]
@@ -125,7 +128,15 @@ impl EpiscienceServer {
             upload_tokens: None,
             figure_tokens: None,
             upload_base_url: None,
+            record_signer: None,
         }
+    }
+
+    /// Turn on `add_observation`: records are signed with `signer`.
+    #[must_use]
+    pub fn with_record_signer(mut self, signer: Option<episcience_db::RecordSigner>) -> Self {
+        self.record_signer = signer;
+        self
     }
 
     /// Turn on `attach_blob`'s upload mode: tokens signed with `key` for
@@ -271,7 +282,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "Attach a free-text observation claim to an existing sample. Inserts a claims row (truth_value=0.5) + a sample_claims link row in one transaction. The claim's agent_id is the authenticated caller. relationship defaults to 'observation'. Returns {claim_id, sample_id, relationship}."
+        description = "Attach a free-text observation claim to an existing sample. In one transaction, records a claim (truth_value=0.5) authored by the authenticated caller, a signed evidence row naming the observer and the sample, and the sample link; the server signs the claim and the evidence. Repeating the same observation returns the same ids. relationship defaults to 'observation'. Returns {claim_id, evidence_id, sample_id, relationship}."
     )]
     pub async fn add_observation(
         &self,

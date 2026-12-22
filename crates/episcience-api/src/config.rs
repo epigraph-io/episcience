@@ -84,6 +84,38 @@ pub fn jwt_verifier(
     })
 }
 
+/// The Ed25519 seed (64 hex digits) the REST and MCP servers sign the
+/// observations they record with. Both hold the SAME value, so one agent is
+/// their signer.
+pub const SIGNING_KEY_VAR: &str = "EPISCIENCE_SIGNING_KEY";
+
+/// What an observation is answered with while [`SIGNING_KEY_VAR`] is unset.
+pub const SIGNING_KEY_MISSING: &str =
+    "observations cannot be recorded: this server has no signing key (EPISCIENCE_SIGNING_KEY)";
+
+/// The signer from the [`SIGNING_KEY_VAR`] value: `None` when unset or empty
+/// (the server runs, and refuses observations rather than storing them
+/// unsigned).
+///
+/// # Errors
+/// A set value that is not 64 hex digits, or is all zeros. Never contains the
+/// value.
+pub fn signing_key(value: Option<String>) -> Result<Option<epigraph_crypto::AgentSigner>, String> {
+    let Some(raw) = value.filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let mut seed = [0u8; 32];
+    hex::decode_to_slice(raw.trim(), &mut seed).map_err(|_| {
+        format!("{SIGNING_KEY_VAR} is refused: it must be 64 hex digits (openssl rand -hex 32)")
+    })?;
+    if seed == [0u8; 32] {
+        return Err(format!("{SIGNING_KEY_VAR} is refused: the all-zero key"));
+    }
+    epigraph_crypto::AgentSigner::from_bytes(&seed)
+        .map(Some)
+        .map_err(|_| format!("{SIGNING_KEY_VAR} is refused: not an Ed25519 seed"))
+}
+
 /// `true` for every spelling of the all-interfaces address: `0.0.0.0`, `::`
 /// and the IPv4-mapped `::ffff:0.0.0.0` (an `AF_INET6` socket bound to the
 /// latter listens on every IPv4 interface). The address is canonicalised
@@ -233,6 +265,28 @@ pub fn kernel_audience_on_call(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Kills: a malformed key read as unset (observations silently off), an
+    // all-zero key accepted, and a refusal that prints the key.
+    #[test]
+    fn the_signing_key_is_a_hex_seed_or_unset_and_is_never_echoed() {
+        assert!(signing_key(None).unwrap().is_none());
+        assert!(signing_key(Some("  ".into())).unwrap().is_none());
+        let hex_seed = "a7".repeat(32);
+        assert_eq!(
+            signing_key(Some(format!(" {hex_seed}\n")))
+                .unwrap()
+                .unwrap()
+                .public_key(),
+            epigraph_crypto::AgentSigner::from_bytes(&[0xa7; 32])
+                .unwrap()
+                .public_key()
+        );
+        for bad in ["a7a7", &"zz".repeat(32), &"00".repeat(32), &"a7".repeat(33)] {
+            let e = signing_key(Some(bad.to_string())).expect_err(bad);
+            assert!(e.contains(SIGNING_KEY_VAR) && !e.contains(bad), "{e}");
+        }
+    }
 
     // Kills: a switch that defaults on, reads a typo as either mode, or
     // ignores case/whitespace inconsistently with the other boot switches.

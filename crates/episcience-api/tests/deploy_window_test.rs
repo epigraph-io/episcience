@@ -71,8 +71,10 @@ async fn at_5034() -> TestDb {
 async fn server(pool: PgPool, blobs: &std::path::Path) -> TestServer {
     let embedder: Arc<dyn EmbeddingService> =
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
+    let db = testdb::app_db_for(&pool).await;
     TestServer::new(episcience_api::create_router(ElnState {
-        db: testdb::app_db_for(&pool).await,
+        record_signer: testdb::record_signer(&db).await,
+        db,
         blob_dir: blobs.to_path_buf(),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,

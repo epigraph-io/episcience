@@ -77,6 +77,7 @@ async fn rest_router(pool: &PgPool, blob_dir: &Path, with_key: bool) -> axum::Ro
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,
         embedder: embedder(),
+        record_signer: None,
     };
     episcience_api::create_router_with_uploads(state, Some(blob_key()), with_key.then(key))
 }

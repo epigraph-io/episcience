@@ -58,6 +58,7 @@ fn eln_state(pool_db: episcience_db::tenancy::EpiscienceDb, blob_dir: &Path) -> 
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     ElnState {
         db: pool_db,
+        record_signer: None,
         blob_dir: blob_dir.to_path_buf(),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,

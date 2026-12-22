@@ -1,5 +1,6 @@
 use epigraph_embeddings::EmbeddingService;
 use episcience_db::tenancy::EpiscienceDb;
+use episcience_db::RecordSigner;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,4 +23,7 @@ pub struct ElnState {
     pub jwt_config: Arc<JwtConfig>,
     pub max_upload_bytes: usize,
     pub embedder: Arc<dyn EmbeddingService>,
+    /// Signs the observations this server records. `None` (no
+    /// `EPISCIENCE_SIGNING_KEY`): every observation is refused with 503.
+    pub record_signer: Option<RecordSigner>,
 }

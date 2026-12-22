@@ -235,6 +235,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    // add_observation's signing key: unset, the tool refuses; malformed, boot
+    // does (the REST server applies the same rule).
+    let signing_key = match episcience_api::config::signing_key(episcience_api::config::env_value(
+        episcience_api::config::SIGNING_KEY_VAR,
+    )) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1);
+        }
+    };
+
     let database_url = match episcience_api::config::request_database_url(
         "episcience-mcp-server",
         episcience_api::config::env_value,
@@ -275,6 +287,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "tenancy contract v{} probe OK; EpiScience schema probe OK; tool sessions are stamped",
         episcience_db::tenancy_contract::CONTRACT_VERSION
     );
+
+    let record_signer = match signing_key {
+        Some(key) => match db.register_signer(key).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
+    match &record_signer {
+        Some(s) => tracing::info!(signer = ?s, "observations are signed"),
+        None => tracing::warn!("{}", episcience_api::config::SIGNING_KEY_MISSING),
+    }
 
     // ── Embedder ─────────────────────────────────────────────────────────────
     //
@@ -345,6 +372,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // attach_blob's upload mode: tokens for the REST server's
     // `PUT /api/v1/eln/blobs/upload`, signed with the key it holds too.
     let server = EpiscienceServer::new(db, embedder, blob_dir, max_upload_bytes)
+        .with_record_signer(record_signer)
         .with_upload_tokens(
             upload_tokens,
             episcience_api::config::env_value(

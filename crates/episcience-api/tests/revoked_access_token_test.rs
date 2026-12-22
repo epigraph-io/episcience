@@ -66,6 +66,7 @@ async fn rest_server(admin: &PgPool) -> TestServer {
         Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let state = ElnState {
         db: testdb::app_db_for(admin).await,
+        record_signer: None,
         blob_dir: std::env::temp_dir().join("episcience-revoked-token-blobs"),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,

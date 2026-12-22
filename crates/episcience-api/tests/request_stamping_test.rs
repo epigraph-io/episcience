@@ -42,8 +42,10 @@ fn bearer(agent: Uuid) -> (HeaderName, HeaderValue) {
 async fn rest(pool: &PgPool) -> (TestServer, Arc<MockProvider>) {
     let mock = Arc::new(MockProvider::new(EmbeddingConfig::openai(1536)));
     let embedder: Arc<dyn EmbeddingService> = mock.clone();
+    let db = testdb::app_db_for(pool).await;
     let state = ElnState {
-        db: testdb::app_db_for(pool).await,
+        record_signer: testdb::record_signer(&db).await,
+        db,
         blob_dir: std::env::temp_dir().join(format!("episcience-e1g-{}", Uuid::now_v7())),
         jwt_config: Arc::new(JwtConfig::from_secret(&jwt_secret_bytes())),
         max_upload_bytes: 1024 * 1024,

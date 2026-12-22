@@ -6,6 +6,7 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::tenancy::{bound_identity, observation_decl, root_ownership, RequestedVisibility};
+use crate::config::SIGNING_KEY_MISSING;
 use crate::errors::ApiError;
 use crate::middleware::{AuthContext, CallerViewer};
 use crate::state::ElnState;
@@ -225,19 +226,26 @@ async fn add_observation(
     let author = bound_identity("agent_id", req.agent_id, auth.agent_id)?;
     let decl = observation_decl(&mut tx, &viewer, &sample).await?;
 
-    let claim_id = SampleRepository::add_observation(
+    let signer = state
+        .record_signer
+        .as_ref()
+        .ok_or_else(|| ApiError::ServiceUnavailable(SIGNING_KEY_MISSING.into()))?;
+
+    let recorded = SampleRepository::add_observation(
         &mut tx,
         sample_id,
         author,
         &req.content,
         &req.relationship,
         decl,
+        signer,
     )
     .await?;
     tx.commit().await?;
 
     Ok(Json(serde_json::json!({
-        "claim_id": claim_id,
+        "claim_id": recorded.claim_id,
+        "evidence_id": recorded.evidence_id,
         "sample_id": sample_id,
         "relationship": req.relationship,
     })))
