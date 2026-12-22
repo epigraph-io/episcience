@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod mcp;
 pub mod middleware;
 pub mod notebook_pdf;
+pub mod pdf_text;
 pub mod providers;
 pub mod routes;
 pub mod state;
