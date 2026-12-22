@@ -18,6 +18,10 @@
 //! the row is inserted and the answer is 201. The lookup runs on the
 //! caller's stamped transaction, so a matching row under a tenancy the
 //! caller cannot read is treated as absent (a new row, never the hidden id).
+//! A replay that asks for a narrower or differently owned run than the one
+//! recorded (`group` when the row is `public`, or another `owner_group_id`)
+//! is refused with 409, never answered as if it had been honoured; every
+//! answer names the row's `visibility` and `owner_group_id`.
 //! A transaction-scoped advisory lock on the key serialises concurrent POSTs
 //! of the same run, so they cannot both miss the lookup and both insert.
 //!
@@ -34,9 +38,10 @@ use epigraph_crypto::ContentHasher;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::auth::tenancy::{RequestedOwnership, RequestedVisibility};
 use crate::errors::ApiError;
 use crate::state::ElnState;
-use episcience_core::SampleType;
+use episcience_core::{SampleType, Visibility};
 
 /// The first key of the two-key advisory lock this route takes on a run's
 /// `content_hash` (ASCII `WFRU`). The two-key form does not overlap the
@@ -52,6 +57,13 @@ pub struct CreateWorkflowRunRequest {
     #[serde(default)]
     pub prepared_by: Option<Uuid>,
     pub started_at: DateTime<Utc>,
+    /// The owning group (one the caller may write); default: the caller's
+    /// default group.
+    #[serde(default)]
+    pub owner_group_id: Option<Uuid>,
+    /// `public` (default) or `group`.
+    #[serde(default)]
+    pub visibility: Option<RequestedVisibility>,
     #[serde(default)]
     pub labels: Vec<String>,
 }
@@ -69,6 +81,8 @@ async fn create_workflow_run(
     }
     let prepared_by =
         crate::auth::tenancy::bound_identity("prepared_by", req.prepared_by, auth.agent_id)?;
+
+    let requested = RequestedOwnership::new(req.owner_group_id, req.visibility)?;
 
     let started_at_rfc3339 = req.started_at.to_rfc3339();
 
@@ -103,9 +117,9 @@ async fn create_workflow_run(
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::Internal(format!("lock workflow_run key: {e}")))?;
-    let existing: Option<Uuid> = sqlx::query_scalar(
+    let existing: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
         r#"
-        SELECT id FROM samples
+        SELECT id, owner_group_id, visibility::text FROM samples
          WHERE content_hash = $1
            AND sample_type = $2
            AND prepared_by = $3
@@ -125,7 +139,18 @@ async fn create_workflow_run(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|e| ApiError::Internal(format!("look up workflow_run sample: {e}")))?;
-    if let Some(sample_id) = existing {
+    if let Some((sample_id, owner_group_id, visibility)) = existing {
+        let visibility: Visibility = visibility.parse().map_err(ApiError::Internal)?;
+        if requested.visibility == Some(Visibility::Group) && visibility == Visibility::Public {
+            return Err(ApiError::Conflict(format!(
+                "this run is already recorded as public (sample {sample_id})"
+            )));
+        }
+        if requested.owner_group_id.is_some() && requested.owner_group_id != owner_group_id {
+            return Err(ApiError::Conflict(format!(
+                "this run is already recorded under another owner group (sample {sample_id})"
+            )));
+        }
         tx.commit().await?;
         return Ok((
             StatusCode::OK,
@@ -133,17 +158,20 @@ async fn create_workflow_run(
                 "sample_id": sample_id,
                 "sample_type": sample_type_str,
                 "workflow_id": req.workflow_id,
+                "owner_group_id": owner_group_id,
+                "visibility": visibility,
             })),
         ));
     }
 
-    // A workflow-run sample is a ROOT row: `public`, owned by the caller's
-    // default group (declared; the database refuses an undeclared root).
+    // A workflow-run sample is a ROOT row: the requested pair, by default
+    // `public` in the caller's default group (declared; the database refuses
+    // an undeclared root).
     let owner = crate::auth::tenancy::root_ownership(
         &mut tx,
         &viewer,
-        None,
-        episcience_core::Visibility::Public,
+        requested.owner_group_id,
+        requested.visibility.unwrap_or(Visibility::Public),
     )
     .await?;
 
@@ -184,6 +212,8 @@ async fn create_workflow_run(
             "sample_id": sample_id,
             "sample_type": sample_type_str,
             "workflow_id": req.workflow_id,
+            "owner_group_id": owner.owner_group_id,
+            "visibility": owner.visibility,
         })),
     ))
 }

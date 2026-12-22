@@ -54,6 +54,7 @@ use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalCon
 use episcience_db::repos::synthesis::RowLiveness;
 use episcience_db::synthesis::{pipeline, publish};
 use episcience_db::{SynthesisPipeline, SynthesisRepository};
+use futures_util::FutureExt;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -480,7 +481,9 @@ pub async fn refinement_principal(
 /// A refusal ([`SynthesisError::Refused`]: the model or a safety classifier
 /// declined the prompt) maps to `PermanentFailure`, which the worker finishes
 /// `failed` without a retry: a re-run re-sends the same prompts, pays for
-/// them again and gets the same refusal.
+/// them again and gets the same refusal. So does a panic
+/// ([`SynthesisError::Panicked`]): a re-run repeats the model calls up to the
+/// same defect.
 ///
 /// Most other synthesis errors are transient (LLM transport, malformed JSON,
 /// DB blip, edge-service hiccup) so they map to `ProcessingFailed`, which the
@@ -489,7 +492,7 @@ pub async fn refinement_principal(
 /// permanent once we have observed which retries are useful in production.
 fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
-        SynthesisError::Refused(_) => JobError::PermanentFailure {
+        SynthesisError::Refused(_) | SynthesisError::Panicked => JobError::PermanentFailure {
             message: e.to_string(),
         },
         e => JobError::ProcessingFailed {
@@ -601,6 +604,9 @@ impl SynthesisJobHandler {
     /// authority or the synthesis is no longer live (terminal, nothing
     /// written for that stage);
     /// [`RunError::Failed`] otherwise (the row is marked failed, best effort).
+    /// A panic in a stage is a failure like any other: its open transaction
+    /// rolls back, the row is marked failed and the job ends without a retry,
+    /// so one bad input cannot take the worker process down.
     pub async fn run(
         &self,
         session: &StageSession,
@@ -609,7 +615,15 @@ impl SynthesisJobHandler {
     ) -> Result<JobResult, RunError> {
         let synthesis_id = payload.synthesis_id;
         let workflow_run_id = payload.workflow_run_id;
-        match self.run_stages(session, &payload, acting).await {
+        // Unwind safety: nothing a stage was mutating is reused after a panic;
+        // `fail` opens a new transaction on the session.
+        let stages =
+            std::panic::AssertUnwindSafe(self.run_stages(session, &payload, acting)).catch_unwind();
+        let outcome = stages.await.unwrap_or_else(|_| {
+            tracing::error!(%synthesis_id, "a synthesis stage panicked");
+            Err(SynthesisError::Panicked.into())
+        });
+        match outcome {
             Ok(r) => Ok(r),
             Err(e) => Err(self
                 .fail(session, synthesis_id, workflow_run_id, acting, e)

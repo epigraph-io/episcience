@@ -507,6 +507,8 @@ async fn attach_blob_stores_payload_and_row() {
     let result = server
         .attach_blob(
             Parameters(AttachBlobArgs {
+                visibility: None,
+                owner_group_id: None,
                 file_bytes_base64: Some(payload_b64),
                 content_hash: None,
                 size_bytes: None,
@@ -629,6 +631,8 @@ async fn e2e_eln_turn_through_mcp_only() {
     let blob_result = server
         .attach_blob(
             Parameters(AttachBlobArgs {
+                visibility: None,
+                owner_group_id: None,
                 file_bytes_base64: Some(BASE64_STANDARD.encode(&payload)),
                 content_hash: None,
                 size_bytes: None,

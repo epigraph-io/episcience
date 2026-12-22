@@ -24,6 +24,9 @@
 //!   in `crates/epigraph-auth/tests/dependency_security_floor.rs`, so the
 //!   lockfile carries one rmcp line, not the kernel's and an older one.
 //!
+//! - `serde_json` < 1.0.157: unbounded recursion when deserializing nested raw
+//!   values (RUSTSEC-2026-0650, fixed in 1.0.157).
+//!
 //! Every resolved copy of a package is checked, not just the first, and the
 //! comparison is numeric (a string compare orders 0.10.9 above 0.10.80).
 
@@ -35,6 +38,7 @@ const FLOORS: &[(&str, [u64; 3])] = &[
     ("openssl", [0, 10, 80]),
     ("jsonwebtoken", [10, 3, 0]),
     ("rmcp", [3, 9, 0]),
+    ("serde_json", [1, 0, 157]),
 ];
 
 fn workspace_lockfile() -> String {

@@ -35,10 +35,10 @@ not a route:
 
 | Record (`event`) | Existing surface | Where |
 |---|---|---|
-| `campaign_sample` | `POST /api/v1/eln/workflow_runs` (`workflow_id`, `canonical_name`, `started_at`, `labels`, optional `prepared_by`) | `crates/episcience-api/src/routes/workflow_runs.rs` |
+| `campaign_sample` | `POST /api/v1/eln/workflow_runs` (`workflow_id`, `canonical_name`, `started_at`, `labels`, optional `prepared_by`, `visibility`, `owner_group_id`) | `crates/episcience-api/src/routes/workflow_runs.rs` |
 | `run_sample` | `POST /api/v1/eln/samples` with `parent_sample_id` | `crates/episcience-api/src/routes/samples.rs` (`create_sample`) |
 | `host_observation` | `POST /api/v1/eln/samples/:id/observations` (`content`, `relationship`) | same file (`add_observation`); MCP `add_observation` in `src/mcp/observations.rs` |
-| `blob/<path>` | `POST /api/v1/eln/blobs`, multipart (`file`, `sample_id`, `labels`, `properties`, optional `uploader_id`) | `crates/episcience-api/src/routes/blobs.rs` (`upload_blob`); MCP `attach_blob` in `src/mcp/blobs.rs` |
+| `blob/<path>` | `POST /api/v1/eln/blobs`, multipart (`file`, `sample_id`, `labels`, `properties`, optional `uploader_id`, `visibility`, `owner_group_id`) | `crates/episcience-api/src/routes/blobs.rs` (`upload_blob`); MCP `attach_blob` in `src/mcp/blobs.rs` |
 | `gate/<name>` | the kernel's `POST /api/v1/claims` | kernel repository, `epigraph-api` |
 | `data_pointer` | `POST /api/v1/eln/blobs/external`: the run's manifest file registered as an external blob; no bytes move. `location_uri` = `<data_root_uri>/<manifest_file>` (the manifest file, not the data directory: the server checks the bytes at `location_uri` against `content_hash`), `filename` = `manifest_file`, `hash_algorithm` and `content_hash` = the tag and the hex digest of the plan's `<algorithm>:<hex>` `manifest_hash`, `is_manifest: true`. Not in the plan yet: `size_bytes` (the route wants the manifest file's own size; `total_bytes` is the size of the data it lists) and `sample_id` (the run sample, which the action does not name). `location_uri` is required, so a run with no `data_root_uri` cannot be filed | `crates/episcience-api/src/routes/blobs.rs` (`register_external_blob`); MCP `register_external_blob` in `src/mcp/blobs.rs` |
 

@@ -28,6 +28,11 @@ pub enum SynthesisError {
     /// layer can tell the two apart without parsing a message.
     #[error("LLM refused the request: {0}")]
     Refused(String),
+    /// A stage panicked: a defect in this code, not in the request. Terminal
+    /// for the job, since the same input reaches the same defect. Carries no
+    /// panic message (it can quote claim text); the process log has it.
+    #[error("internal error: a synthesis stage panicked")]
+    Panicked,
     #[error("epigraph edge write failed: {0}")]
     EdgeWrite(String),
     #[error("database error: {0}")]

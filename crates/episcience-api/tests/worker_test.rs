@@ -216,6 +216,29 @@ impl LlmProvider for DownLlm {
     }
 }
 
+/// An LLM whose every call panics, standing in for a defect in a stage.
+#[derive(Debug, Default)]
+struct PanickingLlm {
+    calls: Mutex<u32>,
+}
+
+#[async_trait]
+impl LlmProvider for PanickingLlm {
+    fn name(&self) -> &str {
+        "panicking"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "panicking"
+    }
+    async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+        *self.calls.lock().unwrap() += 1;
+        panic!("test: a stage defect quoting private text");
+    }
+}
+
 /// An LLM that refuses every prompt (a safety-classifier stop, as the
 /// `claude -p` provider reports one) and counts the calls that reached it.
 #[derive(Debug, Default)]
@@ -2087,6 +2110,51 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     );
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
+}
+
+/// A panic in a stage ends that job, not the worker: `failed` after one
+/// attempt and one model call, the synthesis row `failed` with a reason that
+/// does not quote the panic message, and the same worker goes on to run the
+/// next job. Kills: a panic that unwinds out of `run_once`, one that leaves
+/// the row `running`, and one that is retried.
+#[tokio::test]
+async fn a_panicking_stage_fails_the_job_and_the_worker_goes_on() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let first = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let llm = Arc::new(PanickingLlm::default());
+    let w = worker(&db, llm.clone()).await;
+    for (n, s) in [
+        (1, first),
+        (2, {
+            enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await
+        }),
+    ] {
+        match w.run_once().await.unwrap() {
+            JobOutcome::Failed { job, reason } => {
+                assert_eq!(job, s);
+                assert!(reason.contains("stage panicked"), "{reason}");
+            }
+            other => panic!("a panic must fail the job: got {other:?}"),
+        }
+        let (state, err, attempts, rows) = job(a, s).await;
+        assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
+        assert!(!err.unwrap_or_default().contains("private text"));
+        let (row_status, reason): (String, Option<String>) =
+            sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
+                .bind(s)
+                .fetch_one(a)
+                .await
+                .expect("synthesis row");
+        assert_eq!(row_status, "failed");
+        assert_eq!(
+            reason.as_deref(),
+            Some("internal error: a synthesis stage panicked")
+        );
+        assert_eq!(*llm.calls.lock().unwrap(), n, "one model call per job");
+    }
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
 }
 
 /// A worker whose RESOLVE_POOL (the pool every queue-definer call uses) runs

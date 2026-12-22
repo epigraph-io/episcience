@@ -912,6 +912,8 @@ async fn only_a_valid_figure_token_uploads() {
             blob_id: Uuid::now_v7(),
             agent_id: fx.h1.agent,
             sample_id: None,
+            owner_group_id: None,
+            visibility: None,
             sha256: sha256_hex(&bytes),
             size_bytes: bytes.len() as u64,
             exp: chrono::Utc::now().timestamp() + 300,
