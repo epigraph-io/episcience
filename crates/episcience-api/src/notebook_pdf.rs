@@ -13,9 +13,9 @@ use epigraph_crypto::ContentHasher;
 use episcience_core::notebook::page::{
     correction_note, deviation_line, entry_text, sign_off_line, NotebookPage, PageEntry,
 };
-use printpdf::{BuiltinFont, Line, Mm, PdfDocument, PdfLayerReference, Point};
+use printpdf::{Line, Mm, PdfDocument, PdfLayerReference, Point};
 
-use crate::routes::export::wrap_text;
+use crate::pdf_text::{width, wrap, Font, Fonts, PT_TO_MM};
 
 const PAGE_WIDTH: f32 = 210.0;
 const PAGE_HEIGHT: f32 = 297.0;
@@ -27,17 +27,6 @@ const TOP: f32 = 277.0;
 const BOTTOM: f32 = 25.0;
 /// The indent of a step's plan and actual lines.
 const INDENT: f32 = 5.0;
-const PT_TO_MM: f32 = 0.352_778;
-/// The average glyph width the line wrapper assumes, in ems: a little more
-/// than [`estimated_width`]'s half em, so capitals and bold text still fit.
-const WRAP_EM: f32 = 0.55;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Font {
-    Regular,
-    Bold,
-    Mono,
-}
 
 /// One drawing operation; coordinates are millimetres from the bottom-left
 /// corner of page `page` (0-based).
@@ -65,41 +54,6 @@ pub enum DrawOp {
         x2: f32,
         y: f32,
     },
-}
-
-/// The estimated width of `text` at `size` points, in millimetres. printpdf
-/// 0.7's builtin fonts expose no glyph metrics, so this takes half an em per
-/// character (close to Helvetica's average) and is capped at the right
-/// margin.
-pub fn estimated_width(text: &str, size: f32, x: f32) -> f32 {
-    let w = text.chars().count() as f32 * size * 0.5 * PT_TO_MM;
-    w.min(PAGE_WIDTH - MARGIN_RIGHT - x)
-}
-
-/// How many characters fit on one line from `x` to the right margin at
-/// `size` points (at least one).
-pub fn line_capacity(size: f32, x: f32) -> usize {
-    let per_char = size * WRAP_EM * PT_TO_MM;
-    (((PAGE_WIDTH - MARGIN_RIGHT - x) / per_char).floor() as usize).max(1)
-}
-
-/// Wrap `text` to at most `max` characters a line: at spaces where it can,
-/// and a word longer than a line (a SMILES string, a sequence, a URL) is
-/// split on character boundaries, so no text runs off the page.
-pub fn wrap_to(text: &str, max: usize) -> Vec<String> {
-    // `wrap_text` measures bytes, so a line longer than `max` characters is
-    // a single word.
-    wrap_text(text, max)
-        .into_iter()
-        .flat_map(|line| {
-            let chars: Vec<char> = line.chars().collect();
-            if chars.len() <= max {
-                vec![line]
-            } else {
-                chars.chunks(max).map(|c| c.iter().collect()).collect()
-            }
-        })
-        .collect()
 }
 
 /// How far above the baseline a strike-through line runs: about half the
@@ -135,7 +89,7 @@ impl Cursor {
     }
 
     fn wrapped(&mut self, x: f32, size: f32, font: Font, text: &str, advance: f32) -> Vec<usize> {
-        wrap_to(text, line_capacity(size, x))
+        wrap(text, font, size, PAGE_WIDTH - MARGIN_RIGHT - x)
             .into_iter()
             .map(|line| self.text(x, size, font, line, advance))
             .collect()
@@ -147,11 +101,11 @@ impl Cursor {
             x,
             y,
             size,
+            font,
             ref text,
-            ..
         } = self.ops[text_op]
         {
-            let x2 = x + estimated_width(text, size, x);
+            let x2 = x + width(text, font, size);
             self.ops.push(DrawOp::Strike {
                 page,
                 x1: x,
@@ -313,13 +267,7 @@ pub fn render_pdf(page: &NotebookPage) -> Result<Vec<u8>, String> {
     let ops = layout(page);
     let (doc, page1, layer1) =
         PdfDocument::new(page.title(), Mm(PAGE_WIDTH), Mm(PAGE_HEIGHT), "Layer 1");
-    let font = |f: BuiltinFont| {
-        doc.add_builtin_font(f)
-            .map_err(|e| format!("font error: {e}"))
-    };
-    let regular = font(BuiltinFont::Helvetica)?;
-    let bold = font(BuiltinFont::HelveticaBold)?;
-    let mono = font(BuiltinFont::Courier)?;
+    let fonts = Fonts::embed(&doc)?;
 
     let mut layers = vec![doc.get_page(page1).get_layer(layer1)];
     let mut layer_for = |n: usize| {
@@ -339,12 +287,7 @@ pub fn render_pdf(page: &NotebookPage) -> Result<Vec<u8>, String> {
                 font,
                 text,
             } => {
-                let f = match font {
-                    Font::Regular => &regular,
-                    Font::Bold => &bold,
-                    Font::Mono => &mono,
-                };
-                layer_for(*page).use_text(text.as_str(), *size, Mm(*x), Mm(*y), f);
+                layer_for(*page).use_text(text.as_str(), *size, Mm(*x), Mm(*y), fonts.get(*font));
             }
             DrawOp::Rule { page, x1, x2, y } => draw_line(&layer_for(*page), *x1, *x2, *y, 0.5),
             DrawOp::Strike { page, x1, x2, y } => draw_line(&layer_for(*page), *x1, *x2, *y, 0.6),
@@ -388,7 +331,7 @@ mod tests {
     }
 
     /// The text op a strike runs through: same page, x from its start, y the
-    /// strike rise above its baseline, width its estimated width.
+    /// strike rise above its baseline, width its own.
     fn struck_text<'a>(ops: &'a [DrawOp], strike: &DrawOp) -> Option<&'a str> {
         let DrawOp::Strike { page, x1, x2, y } = *strike else {
             return None;
@@ -399,12 +342,12 @@ mod tests {
                 x,
                 y: ty,
                 size,
+                font,
                 text,
-                ..
             } if *p == page
                 && (*x - x1).abs() < 1e-4
                 && (*ty + strike_rise(*size) - y).abs() < 1e-4
-                && (x1 + estimated_width(text, *size, *x) - x2).abs() < 1e-4 =>
+                && (x1 + width(text, *font, *size) - x2).abs() < 1e-4 =>
             {
                 Some(text.as_str())
             }
@@ -528,10 +471,15 @@ mod tests {
 
         let right = PAGE_WIDTH - MARGIN_RIGHT;
         for op in &ops {
-            if let DrawOp::Text { x, size, text, .. } = op {
-                // Uncapped estimate: the cap in estimated_width would hide an
-                // overflow.
-                let w = text.chars().count() as f32 * size * 0.5 * PT_TO_MM;
+            if let DrawOp::Text {
+                x,
+                size,
+                font,
+                text,
+                ..
+            } = op
+            {
+                let w = width(text, *font, *size);
                 assert!(x + w <= right + 1e-3, "{text:?} runs past the margin");
             }
             if let DrawOp::Strike { x2, .. } = op {
@@ -550,23 +498,27 @@ mod tests {
     }
 
     #[test]
-    fn wrap_to_splits_only_words_longer_than_a_line() {
-        assert_eq!(wrap_to("ab cd", 5), vec!["ab cd"]);
-        assert_eq!(wrap_to("abcdefgh ij", 3), vec!["abc", "def", "gh", "ij"]);
-        // Character boundaries, not bytes.
-        assert_eq!(
-            wrap_to("\u{b5}\u{b5}\u{b5}", 2),
-            vec!["\u{b5}\u{b5}", "\u{b5}"]
-        );
-        assert_eq!(line_capacity(9.0, MARGIN_LEFT), 97);
-        assert!(line_capacity(16.0, MARGIN_LEFT) < 60);
-    }
-
-    #[test]
     fn render_pdf_writes_a_pdf_document() {
         let bytes = render_pdf(&assemble(&fixture())).expect("renders");
         assert!(bytes.starts_with(b"%PDF-"), "PDF header");
         let tail = &bytes[bytes.len().saturating_sub(16)..];
         assert!(tail.windows(5).any(|w| w == b"%%EOF"), "PDF trailer");
+        assert!(
+            bytes.len() < 1_000_000,
+            "{} bytes: the embedded fonts have grown",
+            bytes.len()
+        );
+    }
+
+    /// Kills: a built-in font (Windows-1252 only), which drops the symbols.
+    #[test]
+    fn the_pdf_prints_scientific_symbols() {
+        use crate::pdf_text::tests::{extract, SYMBOLS};
+        let mut l = fixture();
+        l.canonical_name = "Δ-run".into();
+        l.actuals[2].content = SYMBOLS.into();
+        let text = extract(&render_pdf(&assemble(&l)).expect("renders")).join(" ");
+        assert!(text.contains(SYMBOLS), "{text}");
+        assert!(text.contains("Δ-run"), "{text}");
     }
 }

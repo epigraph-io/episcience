@@ -66,6 +66,9 @@ sha2 = "0.10"
 # Streams the out-of-band upload body (routes/blobs.rs); was a dev-dependency.
 futures-util = "0.3"
 printpdf.workspace = true
+# Glyph coverage and widths of the embedded PDF fonts (pdf_text.rs). Already in
+# the lockfile through printpdf, at the version it uses.
+ttf-parser = "0.19"
 async-trait.workspace = true
 base64 = { workspace = true }
 # Private (0700) per-call working directory for the `claude -p` child

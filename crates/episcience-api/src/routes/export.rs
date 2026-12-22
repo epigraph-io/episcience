@@ -11,6 +11,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::errors::ApiError;
+use crate::pdf_text::{wrap, Font, Fonts};
 use crate::state::ElnState;
 
 #[derive(Deserialize)]
@@ -30,43 +31,8 @@ struct ClaimEntry {
     agent_name: String,
 }
 
-/// Wrap text at `max_chars` per line, breaking on word boundaries.
-pub(crate) fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.lines() {
-        if paragraph.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let words: Vec<&str> = paragraph.split_whitespace().collect();
-        if words.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut current_line = String::new();
-        for word in words {
-            if current_line.is_empty() {
-                current_line = word.to_string();
-            } else if current_line.len() + 1 + word.len() > max_chars {
-                lines.push(current_line);
-                current_line = word.to_string();
-            } else {
-                current_line.push(' ');
-                current_line.push_str(word);
-            }
-        }
-        if !current_line.is_empty() {
-            lines.push(current_line);
-        }
-    }
-    lines
-}
-
-struct Fonts {
-    regular: IndirectFontRef,
-    bold: IndirectFontRef,
-    mono: IndirectFontRef,
-}
+/// The width of a text line: A4 less the two margins.
+const TEXT_WIDTH: f32 = 170.0;
 
 fn render_header(
     layer: &PdfLayerReference,
@@ -81,7 +47,7 @@ fn render_header(
         16.0,
         margin_left,
         *y,
-        &fonts.bold,
+        fonts.get(Font::Bold),
     );
     *y -= Mm(8.0);
 
@@ -89,11 +55,17 @@ fn render_header(
         "Period: {} to {} | Entries: {}",
         params.from, params.to, entry_count
     );
-    layer.use_text(&period_text, 10.0, margin_left, *y, &fonts.regular);
+    layer.use_text(
+        &period_text,
+        10.0,
+        margin_left,
+        *y,
+        fonts.get(Font::Regular),
+    );
     *y -= Mm(5.0);
 
     let gen_time = format!("Generated: {}", Utc::now().format("%Y-%m-%d %H:%M:%S UTC"));
-    layer.use_text(&gen_time, 10.0, margin_left, *y, &fonts.regular);
+    layer.use_text(&gen_time, 10.0, margin_left, *y, fonts.get(Font::Regular));
     *y -= Mm(7.0);
 }
 
@@ -128,8 +100,11 @@ fn render_entry(
         entry.created_at.format("%Y-%m-%d %H:%M:%S UTC"),
         entry.agent_name
     );
-    layer.use_text(&header, 10.0, margin_left, *y, &fonts.bold);
-    *y -= Mm(5.0);
+    for hl in &wrap(&header, Font::Bold, 10.0, TEXT_WIDTH) {
+        new_page_if_needed(doc, layer, y, page_bottom, margin_top);
+        layer.use_text(hl, 10.0, margin_left, *y, fonts.get(Font::Bold));
+        *y -= Mm(5.0);
+    }
 
     // Claim ID + truth value + labels (mono)
     let labels_str = if entry.labels.is_empty() {
@@ -141,16 +116,16 @@ fn render_entry(
         "ID: {} | TV: {:.3} | Labels: {}",
         entry.id, entry.truth_value, labels_str
     );
-    for ml in &wrap_text(&meta, 90) {
+    for ml in &wrap(&meta, Font::Mono, 8.0, TEXT_WIDTH) {
         new_page_if_needed(doc, layer, y, page_bottom, margin_top);
-        layer.use_text(ml, 8.0, margin_left, *y, &fonts.mono);
+        layer.use_text(ml, 8.0, margin_left, *y, fonts.get(Font::Mono));
         *y -= Mm(4.0);
     }
 
     // Content (regular), wrapped
-    for cl in &wrap_text(&entry.content, 90) {
+    for cl in &wrap(&entry.content, Font::Regular, 9.0, TEXT_WIDTH) {
         new_page_if_needed(doc, layer, y, page_bottom, margin_top);
-        layer.use_text(cl, 9.0, margin_left, *y, &fonts.regular);
+        layer.use_text(cl, 9.0, margin_left, *y, fonts.get(Font::Regular));
         *y -= Mm(4.0);
     }
 
@@ -253,17 +228,7 @@ async fn export_notebook_pdf(
     let (doc, page1, layer1) =
         PdfDocument::new("EpiScience Lab Notebook", Mm(210.0), Mm(297.0), "Layer 1");
 
-    let fonts = Fonts {
-        regular: doc
-            .add_builtin_font(BuiltinFont::Helvetica)
-            .map_err(|e| ApiError::Internal(format!("font error: {e}")))?,
-        bold: doc
-            .add_builtin_font(BuiltinFont::HelveticaBold)
-            .map_err(|e| ApiError::Internal(format!("font error: {e}")))?,
-        mono: doc
-            .add_builtin_font(BuiltinFont::Courier)
-            .map_err(|e| ApiError::Internal(format!("font error: {e}")))?,
-    };
+    let fonts = Fonts::embed(&doc).map_err(ApiError::Internal)?;
 
     let page_width = Mm(210.0);
     let margin_left = Mm(20.0);
@@ -320,7 +285,7 @@ async fn export_notebook_pdf(
     y -= Mm(6.0);
 
     let hash_label = format!("BLAKE3 Integrity Hash: {}", hash_hex);
-    layer.use_text(&hash_label, 7.0, margin_left, y, &fonts.mono);
+    layer.use_text(&hash_label, 7.0, margin_left, y, fonts.get(Font::Mono));
 
     // Save PDF to bytes
     let pdf_bytes = doc
@@ -353,16 +318,41 @@ mod tests {
     use super::*;
     use chrono::NaiveDate;
 
+    /// A claim's text, its author and its labels reach the PDF as written.
+    /// Kills: a built-in font (Windows-1252 only) on any of the three.
     #[test]
-    fn test_wrap_text_simple() {
-        let lines = wrap_text("hello world", 5);
-        assert_eq!(lines, vec!["hello", "world"]);
-    }
-
-    #[test]
-    fn test_wrap_text_exact_fit() {
-        let lines = wrap_text("hello", 5);
-        assert_eq!(lines, vec!["hello"]);
+    fn an_entry_prints_its_scientific_symbols() {
+        use crate::pdf_text::tests::{extract, SYMBOLS};
+        let (doc, page, layer) = PdfDocument::new("t", Mm(210.0), Mm(297.0), "Layer 1");
+        let fonts = Fonts::embed(&doc).unwrap();
+        let mut layer = doc.get_page(page).get_layer(layer);
+        let entry = ClaimEntry {
+            id: Uuid::nil(),
+            content: format!("{SYMBOLS} 水"),
+            truth_value: 0.5,
+            labels: vec!["β-sheet".into()],
+            created_at: Utc::now(),
+            agent_name: "Zoë Łuk".into(),
+        };
+        let mut y = Mm(277.0);
+        render_entry(
+            &mut layer,
+            &doc,
+            &entry,
+            &fonts,
+            Mm(20.0),
+            &mut y,
+            Mm(30.0),
+            Mm(277.0),
+        );
+        let text = extract(&doc.save_to_bytes().unwrap()).join(" ");
+        for want in [
+            &format!("{SYMBOLS} [U+6C34]"),
+            "Labels: β-sheet",
+            "— Zoë Łuk",
+        ] {
+            assert!(text.contains(want), "{want:?} not in {text:?}");
+        }
     }
 
     #[test]
