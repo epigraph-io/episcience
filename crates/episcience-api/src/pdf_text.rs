@@ -3,9 +3,10 @@
 //!
 //! The PDF built-in fonts cover Windows-1252 only, and printpdf drops every
 //! other character without a trace, which turns "10⁻³" into "10³". The exports
-//! therefore embed DejaVu (`assets/fonts`), which covers Greek, Cyrillic, super- and subscripts, arrows and
-//! mathematical operators. A character it lacks (CJK, emoji) is printed as
-//! `[U+6C34]`, never dropped: see [`printable`].
+//! therefore embed DejaVu (`assets/fonts`), which covers Greek, Cyrillic,
+//! super- and subscripts, arrows and mathematical operators. A visible
+//! character it lacks (CJK, emoji; in the mono font also ℃, ℓ and ≪) is
+//! printed as `[U+6C34]`, never dropped: see [`printable`].
 
 use std::sync::OnceLock;
 
@@ -79,14 +80,32 @@ impl Fonts {
     }
 }
 
-/// `text` as `font` prints it: a control character becomes a space, and a
-/// character the font lacks its code point in brackets, so a reader sees that
-/// something is missing and which character it was.
+/// Whether `ch` has no width and no ink of its own: zero-width spaces and
+/// joiners, writing-direction marks, invisible operators, variation selectors
+/// and the byte order mark. Text pasted from a web page or a PDF carries them.
+fn is_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// `text` as `font` prints it: a control character becomes a space, a
+/// zero-width one is left out, and a character the font lacks becomes its code
+/// point in brackets, so a reader sees that something is missing and which
+/// character it was.
 pub fn printable(text: &str, font: Font) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if ch.is_control() {
             out.push(' ');
+        } else if is_zero_width(ch) {
+            // Nothing to print.
         } else if font.covers(ch) {
             out.push(ch);
         } else {
@@ -203,7 +222,8 @@ pub(crate) mod tests {
 
     /// Characters lab notes use, in every font of the exports.
     pub(crate) const SYMBOLS: &str =
-        "k = 1.2×10⁻³ s⁻¹ ≥ −20 °C ± 0.5 Å, ΔG‡ ≈ −5 → λ ⇌ H₂O ∑ √ ∞ ∂ ∇ ∫ ħ é ž я";
+        "k = 1.2×10⁻³ s⁻¹ ≥ −20 °C ± 0.5 Å, ΔG‡ ≈ −5 → λ ⇌ H₂O ∑ √ ∞ ∂ ∇ ∫ ħ é ž я \
+         kᵢ aⱼ vᵣ nᵤ xᵥ Aᵀ xᵃ yᵇ zᶜ ﬁt ﬂow";
 
     #[test]
     fn every_font_prints_scientific_symbols() {
@@ -220,6 +240,22 @@ pub(crate) mod tests {
             assert_eq!(
                 printable("水 a\tb 🧪 𝔸", font),
                 "[U+6C34] a b [U+1F9EA] [U+1D538]"
+            );
+        }
+    }
+
+    /// Kills: a zero-width character printed as a code, or passed on to a font
+    /// that has a glyph for it.
+    #[test]
+    fn zero_width_characters_leave_no_trace() {
+        for font in Font::ALL {
+            assert_eq!(
+                printable(
+                    "\u{FEFF}a\u{200B}b\u{200D}c\u{200E}d\u{202A}e\u{2060}f\u{2069}g →\u{FE0F}",
+                    font
+                ),
+                "abcdefg →",
+                "{font:?}"
             );
         }
     }
