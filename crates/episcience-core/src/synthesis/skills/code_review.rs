@@ -68,9 +68,7 @@ impl SynthesisSkill for CodeReviewSkill {
         for caps in pr_re.captures_iter(ctx.narrative) {
             let pr_num = &caps[1];
             let pos = caps.get(0).unwrap().start();
-            let window_start = pos.saturating_sub(120);
-            let window_end = (pos + 120).min(ctx.narrative.len());
-            let window = &ctx.narrative[window_start..window_end];
+            let window = window_around(ctx.narrative, pos, 120);
             let has_citation = window.contains('[') && window.contains(']');
             if !has_citation {
                 return VerificationOutcome::Reject {
@@ -89,6 +87,20 @@ impl SynthesisSkill for CodeReviewSkill {
         }
         baseline
     }
+}
+
+/// The part of `text` within `radius` bytes of byte offset `pos`, widened to
+/// whole characters at both ends so that it never splits one.
+fn window_around(text: &str, pos: usize, radius: usize) -> &str {
+    let mut start = pos.saturating_sub(radius).min(text.len());
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = pos.saturating_add(radius).min(text.len());
+    while !text.is_char_boundary(end) {
+        end += 1;
+    }
+    &text[start..end]
 }
 
 #[cfg(test)]
@@ -154,6 +166,45 @@ mod tests {
             }
             other => panic!("expected SkillRejection for PR #1234, got {other:?}"),
         }
+    }
+
+    /// Narratives with multi-byte characters on either side of a PR mention
+    /// are verified like any other, wherever the window's ends fall. Kills:
+    /// slicing at a fixed byte offset, which panics inside a character.
+    #[tokio::test]
+    async fn code_review_verifier_handles_multibyte_text_around_a_pr() {
+        let s = CodeReviewSkill;
+        let a = Uuid::new_v4();
+        for ch in ["é", "≥", "🧪"] {
+            for shift in 0..ch.len() {
+                let pad = "x".repeat(shift);
+                let far = ch.repeat(100);
+                let cited = format!("{far}{pad}[{a}] opened #12 {pad}{far}");
+                let uncited = format!("[{a}]{far}{pad} #1234 {pad}{far}");
+                for (narrative, accept) in [(&cited, true), (&uncited, false)] {
+                    let ctx = VerificationContext {
+                        synthesis_id: Uuid::new_v4(),
+                        query: "q",
+                        narrative,
+                        cluster_member_ids: &[a],
+                    };
+                    let got = s.verify(&ctx).await;
+                    assert_eq!(
+                        matches!(got, VerificationOutcome::Accept { .. }),
+                        accept,
+                        "{ch:?} shifted by {shift}: {got:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_around_widens_to_whole_characters() {
+        assert_eq!(window_around("aéb", 3, 1), "éb");
+        assert_eq!(window_around("aéb", 0, 2), "aé");
+        assert_eq!(window_around("abc", 1, 100), "abc");
+        assert_eq!(window_around("", 0, 5), "");
     }
 
     #[tokio::test]
