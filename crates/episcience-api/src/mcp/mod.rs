@@ -39,6 +39,7 @@ use epigraph_embeddings::EmbeddingService;
 pub mod blobs;
 pub mod countersigns;
 pub mod errors;
+pub mod figures;
 pub mod http;
 pub mod list_countersignatures;
 pub mod observations;
@@ -51,6 +52,7 @@ use crate::auth::scopes::mcp_required_scope;
 use crate::mcp::blobs::{AttachBlobArgs, RegisterExternalBlobArgs};
 use crate::mcp::countersigns::CountersignArgs;
 use crate::mcp::errors::{invalid_request, McpError};
+use crate::mcp::figures::{AttachFigureArgs, ListFiguresArgs};
 use crate::mcp::http::{
     KernelAudienceOnCall, McpCaller, TokenAudience, EXTENSION_AUDIENCE, EXTENSION_AUDIENCE_REQUIRED,
 };
@@ -310,6 +312,32 @@ impl EpiscienceServer {
         let (auth, viewer) = caller(&extensions)?;
         blobs::handle_register_external(self, &auth, &viewer, args).await
     }
+
+    // ── Figures of existing claims (backlog d2ab4f4e) ────────────────────────
+
+    #[tool(
+        description = "Attach figure images or data files to EXISTING claims (a caption, a paragraph, a finding; paper paragraphs are claims, so pass their claim id). No claim is created. Up to 25 figures per call, all or nothing; each has links [{claim_id, relation: illustrates | is_figure_for | data_for}], optional figure_label, source_page, bounding_box [x0,y0,x1,y1], source_url, and ONE source: blob_id (a stored blob you may write), file_bytes_base64 (small files), or content_hash (the file's SHA-256, 64 hex digits) + size_bytes for upload, which keeps the bytes out of the conversation. For upload figures the result has upload {upload_url, method: PUT, token_header, token, expires_at}: within 9 minutes send each file's raw bytes as the body of its own HTTP PUT with the SAME token, e.g. curl -X PUT -H 'X-Figure-Token: <token>' --data-binary @file <upload_url>. No Authorization header is needed: treat the token as a secret. The server matches each body to its figure by SHA-256; the file and its links are stored only then. If the token would be too large, split the batch. Ownership: a file linked to a group claim belongs to that claim's group and stays readable only there; a file linked only to public claims is PUBLIC, owned by owner_group_id or, without it, by the claims' own group when you may write it. Repeating a call or a PUT changes nothing. Returns per figure blob_id, content_hash (BLAKE3), sha256 and links."
+    )]
+    pub async fn attach_figure(
+        &self,
+        Parameters(args): Parameters<AttachFigureArgs>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let (auth, viewer) = caller(&extensions)?;
+        figures::handle(self, &auth, &viewer, args).await
+    }
+
+    #[tool(
+        description = "List the figures and data files attached to claims (claim_ids, up to 50) or the claims a blob is attached to (blob_id). Only links whose file and claim the authenticated caller can both read are returned. Each has blob_id, claim_id, relation, figure_label, source_page, bounding_box, source_url, sha256, filename, mime_type, size_bytes and content_hash."
+    )]
+    pub async fn list_figures(
+        &self,
+        Parameters(args): Parameters<ListFiguresArgs>,
+        extensions: Extensions,
+    ) -> Result<CallToolResult, McpError> {
+        let (auth, viewer) = caller(&extensions)?;
+        figures::handle_list(self, &auth, &viewer, args).await
+    }
 }
 
 /// The tool's [`AuthContext`] and resolved [`CallerViewer`], put in
@@ -382,6 +410,7 @@ pub fn authorize_tool_call(
         owner_id: caller.owner_id,
         client_type: caller.client_type.clone(),
         scopes: caller.scopes.clone(),
+        token_jti: Some(caller.jti),
     };
     if !auth.has_scope(required) {
         return Err(invalid_request(format!(
@@ -408,7 +437,7 @@ impl ServerHandler for EpiscienceServer {
                  countersignatures). Tools: synthesize, wiki_generate_article, \
                  recall_synthesis, get_synthesis, list_syntheses, propose_protocol, \
                  add_observation, countersign, list_countersignatures, attach_blob, \
-                 register_external_blob. Every \
+                 register_external_blob, attach_figure, list_figures. Every \
                  tool acts as the authenticated caller.",
             )
     }
@@ -484,6 +513,7 @@ mod tests {
             owner_id: None,
             client_type: "human".to_string(),
             scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            jti: Uuid::new_v4(),
             audience: TokenAudience::Extension,
             kernel_audience_on_call: KernelAudienceOnCall::Refuse,
         }

@@ -330,6 +330,7 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 owner_id: None,
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+                token_jti: None,
             },
         )
         .await

@@ -175,6 +175,8 @@ A blob enters the system via `POST /api/v1/eln/blobs` as a multipart upload (fie
 }
 ```
 
+**Figures of claims.** A blob can be tied to claims that already exist, without creating one: `blob_claims` (migration `5045_blob_claims.sql`) holds one typed link per blob, claim and relation (`illustrates`, `is_figure_for`, `data_for`), with the figure label, the source page and bounding box or URL, and the SHA-256 of the source file. A paper's paragraphs and captions are claims, so they take figures by claim id. A file linked to a group claim is owned by that claim's group. Write links with the MCP tool `attach_figure`, read them with `list_figures`.
+
 **External blobs.** Instrument and simulation outputs of gigabytes to terabytes cannot be uploaded into the blob directory, so migration `5043_external_blobs.sql` lets a blob be *registered* instead: a metadata row naming where the bytes live and their declared hash, with no bytes sent and none written. It adds these columns to `blobs`:
 
 - `storage` — `local` or `external`.

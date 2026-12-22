@@ -27,7 +27,7 @@ use mcp_http::{
 
 use episcience_api::mcp::http::{HostCheck, EXTENSION_AUDIENCE_REQUIRED};
 
-const TOOL_COUNT: usize = 11;
+const TOOL_COUNT: usize = 13;
 
 /// The run's shared clone of the E1 template (scripts/e1-test-db.sh). Refuses
 /// port 5432 and any database name not ending in `_test`; no default DSN.
@@ -291,6 +291,11 @@ async fn read_only_token_is_refused_on_every_write_tool() {
                    "hash_algorithm": "sha256", "size_bytes": 1, "filename": "gate.dcd"}),
         ),
         ("wiki_generate_article", json!({"theme_id": Uuid::now_v7()})),
+        (
+            "attach_figure",
+            json!({"figures": [{"links": [{"claim_id": Uuid::now_v7(), "relation": "illustrates"}],
+                                "file_bytes_base64": "aGVsbG8="}]}),
+        ),
     ];
     for (tool, args) in writes {
         let reply = client.call_tool(tool, args).await;
@@ -444,6 +449,7 @@ fn read_tool_args(tool: &str, synthesis: Uuid) -> serde_json::Value {
         "list_countersignatures" => {
             json!({"claim_id": Uuid::from_u128(0xaaaaaaaa_aaaa_aaaa_aaaa_aaaaaaaaaaaa)})
         }
+        "list_figures" => json!({"claim_ids": [Uuid::now_v7()]}),
         other => panic!("read tool {other} has no arguments in read_tool_args"),
     }
 }
@@ -479,8 +485,8 @@ async fn read_tools_need_exactly_claims_read() {
         .collect();
     assert_eq!(
         read_tools.len(),
-        4,
-        "the scope table lists four read tools: {read_tools:?}"
+        5,
+        "the scope table lists five read tools: {read_tools:?}"
     );
 
     let mut ro = McpClient::new(addr, Some(mcp_read_only_jwt(agent)));

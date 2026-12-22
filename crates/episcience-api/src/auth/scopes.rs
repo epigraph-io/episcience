@@ -37,6 +37,7 @@ pub const MCP_TOOL_SCOPES: &[(&str, &str)] = &[
     ("get_synthesis", CLAIMS_READ),
     ("list_syntheses", CLAIMS_READ),
     ("list_countersignatures", CLAIMS_READ),
+    ("list_figures", CLAIMS_READ),
     ("synthesize", CLAIMS_WRITE),
     ("wiki_generate_article", CLAIMS_WRITE),
     ("propose_protocol", CLAIMS_WRITE),
@@ -44,6 +45,7 @@ pub const MCP_TOOL_SCOPES: &[(&str, &str)] = &[
     ("countersign", CLAIMS_WRITE),
     ("attach_blob", CLAIMS_WRITE),
     ("register_external_blob", CLAIMS_WRITE),
+    ("attach_figure", CLAIMS_WRITE),
 ];
 
 /// The scope an MCP tool needs, or `None` for a name the table does not know

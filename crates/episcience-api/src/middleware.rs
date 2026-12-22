@@ -43,6 +43,9 @@ pub struct AuthContext {
     pub owner_id: Option<Uuid>,
     pub client_type: String,
     pub scopes: Vec<String>,
+    /// The access token's `jti`, so what is issued under it (a figure upload
+    /// token) can be refused once it is revoked.
+    pub token_jti: Option<Uuid>,
 }
 
 impl AuthContext {
@@ -56,6 +59,7 @@ impl AuthContext {
             owner_id: claims.owner_id,
             client_type: claims.client_type.clone(),
             scopes: claims.scopes.clone(),
+            token_jti: Some(claims.jti),
         })
     }
 

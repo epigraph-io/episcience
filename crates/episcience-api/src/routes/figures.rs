@@ -1,0 +1,160 @@
+//! `PUT /api/v1/eln/figures/upload`: the second step of MCP `attach_figure`'s
+//! upload mode (backlog d2ab4f4e). The body is one file's bytes; the
+//! `X-Figure-Token` header is the token MCP issued for the batch.
+//!
+//! The route is OUTSIDE the bearer gate: an MCP session has no token this API
+//! accepts, so the figure token is the whole authority. It is signed, lives at
+//! most ten minutes and allows only the files (by SHA-256 and size) and links
+//! it lists. Everything the bearer gate would check is checked here instead:
+//! the session's token is not revoked, and the agent still resolves. Whether
+//! the agent may write the claims' groups is decided again, in the transaction
+//! that stores the file.
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{header, HeaderMap};
+use axum::routing::put;
+use axum::{Extension, Json, Router};
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::auth::upload_token::{UploadTokenKey, FIGURE_TOKEN_HEADER, FIGURE_UPLOAD_PATH};
+use crate::errors::ApiError;
+use crate::figures::{figure_blob_id, link_all, new_file_ownership, FigureView};
+use crate::middleware::refuse_revoked;
+use crate::routes::blobs::stage_error;
+use crate::state::ElnState;
+use episcience_db::BlobRepository;
+
+/// 403 text for every token refusal: which check failed is not disclosed.
+const TOKEN_REFUSED: &str = "figure token invalid or expired";
+
+async fn upload_figure(
+    State(state): State<ElnState>,
+    Extension(key): Extension<Option<UploadTokenKey>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<FigureView>, ApiError> {
+    let Some(key) = key else {
+        return Err(ApiError::ServiceUnavailable(
+            "out-of-band upload is not configured on this server".into(),
+        ));
+    };
+    let token = headers
+        .get(FIGURE_TOKEN_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| ApiError::Forbidden(format!("{FIGURE_TOKEN_HEADER} is required")))?;
+    let grant = key
+        .verify_figures(token, chrono::Utc::now().timestamp())
+        .map_err(|_| ApiError::Forbidden(TOKEN_REFUSED.into()))?;
+    refuse_revoked(&state.db, grant.session_jti).await?;
+    let viewer = state.db.resolve_principal(Some(grant.agent_id)).await?;
+
+    // Read no more than the largest file the token still allows.
+    let largest = grant
+        .items
+        .iter()
+        .filter_map(|i| usize::try_from(i.size_bytes).ok())
+        .filter(|n| *n <= state.max_upload_bytes)
+        .max()
+        .ok_or_else(|| {
+            ApiError::Validation(format!(
+                "every file of this token is larger than the server's limit ({} bytes)",
+                state.max_upload_bytes
+            ))
+        })?;
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        if !grant.items.iter().any(|i| i.size_bytes == len) {
+            return Err(ApiError::Conflict(format!(
+                "the body is {len} bytes; no file of this token has that size"
+            )));
+        }
+    }
+
+    // On any error from here on, the stager (or `staged`) drops and removes
+    // its staging file.
+    let mut stager = BlobRepository::stager(&state.blob_dir, largest)
+        .await
+        .map_err(stage_error)?;
+    let mut sha256 = Sha256::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ApiError::Validation(format!("failed to read body: {e}")))?;
+        stager.push(&chunk).await.map_err(stage_error)?;
+        sha256.update(&chunk);
+    }
+    let staged = stager.finish().await.map_err(stage_error)?;
+    let sha256: [u8; 32] = sha256.finalize().into();
+    let received = hex::encode(sha256);
+    let item = grant
+        .items
+        .iter()
+        .find(|i| {
+            i.sha256 == received && u64::try_from(staged.size_bytes()).ok() == Some(i.size_bytes)
+        })
+        .ok_or_else(|| {
+            ApiError::Conflict(format!(
+                "no file of this token has sha256 {received} ({} bytes received)",
+                staged.size_bytes()
+            ))
+        })?;
+
+    let claims: Vec<Uuid> = item.links.iter().map(|(c, _)| *c).collect();
+    let mut tx = state.db.write_as(&viewer).await?;
+    let owner = new_file_ownership(
+        &mut tx,
+        &viewer,
+        &claims,
+        grant.owner_group_id,
+        grant.group_only,
+    )
+    .await?;
+    let blob = BlobRepository::store_staged_with_id(
+        &mut tx,
+        &state.blob_dir,
+        staged,
+        figure_blob_id(grant.agent_id, &owner, &sha256),
+        &viewer,
+        &item.filename,
+        &item.mime_type,
+        grant.agent_id,
+        None,
+        &[],
+        &serde_json::json!({}),
+        owner,
+    )
+    .await
+    .map_err(|e| match e {
+        episcience_db::errors::DbError::Constraint(m) => ApiError::Conflict(m),
+        other => other.into(),
+    })?;
+    let links = link_all(
+        &mut tx,
+        grant.agent_id,
+        blob.id,
+        Some(&sha256),
+        &item.source,
+        &item.links,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(FigureView {
+        blob_id: blob.id,
+        content_hash: hex::encode(&blob.content_hash),
+        sha256: Some(received),
+        links,
+    }))
+}
+
+/// The bearerless figure upload route; without `key` it answers 503.
+pub fn router(state: ElnState, key: Option<UploadTokenKey>) -> Router {
+    Router::new()
+        .route(FIGURE_UPLOAD_PATH, put(upload_figure))
+        .layer(Extension(key))
+        .with_state(state)
+}

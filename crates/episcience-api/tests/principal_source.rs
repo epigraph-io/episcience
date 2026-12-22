@@ -304,7 +304,7 @@ fn every_mcp_write_tool_takes_the_caller_and_writes_through_write_as() {
         .filter(|(_, s)| *s == CLAIMS_WRITE)
         .map(|(t, _)| *t)
         .collect();
-    assert_eq!(write_tools.len(), 7, "{write_tools:?}");
+    assert_eq!(write_tools.len(), 8, "{write_tools:?}");
     // Compiled once: a handler that only picks a mode delegates `(server, auth,
     // viewer, args)` to one `handle_<mode>` per arm.
     let arm_dispatch = regex::Regex::new(r"\b(handle_\w+)\(server, auth, viewer, args\)").unwrap();

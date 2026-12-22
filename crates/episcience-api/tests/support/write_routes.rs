@@ -1,6 +1,8 @@
 //! Every REST write route, as re-sendable requests, for the auth-gate tests
 //! (T-A2: a principal-less token writes nothing; T-A3: a read-only token is
 //! refused). One list, so a route added here is covered by both.
+//! Not here: `PUT /api/v1/eln/figures/upload`, the one write route outside the
+//! bearer gate (its token is its authority; `attach_figure_test.rs`).
 //!
 //! Included with `#[path = "support/write_routes.rs"] mod write_routes;`.
 #![allow(dead_code)]

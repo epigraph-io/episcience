@@ -48,8 +48,8 @@ in `EPISCIENCE_MCP_ALLOWED_HOSTS`. A unix-socket listener has no `Host` check.
 | `EPISCIENCE_INPROCESS_WORKER` | retired | - | The in-process runner is deleted (`episcience-worker` is the only runner). Unset, empty or `0/false/off` is a harmless leftover, warned about at boot (remove it); `1/true/on`, or any other value, asks for the retired runner and refuses the server's boot. |
 | `EPISCIENCE_MCP_ALLOWED_HOSTS` | - | optional | Comma-separated hostnames or `host:port` authorities the TCP MCP listener serves besides loopback and its listen address (see above). |
 | `EPISCIENCE_BLOB_DIR`, `EPISCIENCE_MAX_UPLOAD_BYTES` | optional | optional | Both processes must agree on the blob directory. The MCP transport reads a request body of at most the base64 size of `EPISCIENCE_MAX_UPLOAD_BYTES` plus 1 MiB (never below 4 MiB), and answers a larger one with 413. |
-| `EPISCIENCE_UPLOAD_TOKEN_KEY` | optional | optional | Out-of-band blob upload (MCP `attach_blob` upload mode, then `PUT /api/v1/eln/blobs/upload`). The HMAC key of the upload tokens: set the SAME value (at least 32 bytes) on both units. Unset or empty = off (MCP issues no token, the route answers 503); set but shorter than 32 bytes refuses boot. Tokens live at most 10 minutes (MCP issues them for 9, so the two units' clocks may differ by up to 60 s); rotating the key invalidates the outstanding ones. |
-| `EPISCIENCE_UPLOAD_BASE_URL` | - | optional | The REST server's origin as an uploading client reaches it (e.g. `https://<eln host>`), put in front of `/api/v1/eln/blobs/upload` in the upload URL MCP returns. Unset = the path alone. |
+| `EPISCIENCE_UPLOAD_TOKEN_KEY` | optional | optional | Out-of-band blob upload (MCP `attach_blob` upload mode, then `PUT /api/v1/eln/blobs/upload`; MCP `attach_figure`, then `PUT /api/v1/eln/figures/upload`, which takes no bearer: its token is its whole authority). The HMAC key of the upload tokens: set the SAME value (at least 32 bytes) on both units. Unset or empty = off (MCP issues no token, the route answers 503); set but shorter than 32 bytes refuses boot. Tokens live at most 10 minutes (MCP issues them for 9, so the two units' clocks may differ by up to 60 s); rotating the key invalidates the outstanding ones. |
+| `EPISCIENCE_UPLOAD_BASE_URL` | - | optional | The REST server's origin as an uploading client reaches it (e.g. `https://<eln host>`), put in front of `/api/v1/eln/blobs/upload` and `/api/v1/eln/figures/upload` in the upload URL MCP returns. Unset = the path alone. |
 | `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` | - | transition only | Unset/empty/`0/false/off` (default) = strict: `tools/call` needs an `aud = "episcience"` token. `1/true/on` = `tools/call` also accepts a kernel-audience (`aud = "epigraph-api"`) token, warned at boot; set it only while the deployed kernel gateway still forwards the caller's kernel token (before it exchanges tokens), then unset it. Any other value refuses boot. |
 | `EPISCIENCE_ALLOW_UNAUTHENTICATED_HTTP` | - | dev only | Mutually exclusive with `EPIGRAPH_JWT_SECRET` and `EPIGRAPH_JWT_JWKS`; loopback or unix listener only. The server can initialize and list tools; **every `tools/call` is refused**. |
 
@@ -148,9 +148,9 @@ listener accepts `aud = "epigraph-api"` or `aud = "episcience"`, and records whi
   `tools/call` also requires `aud = "episcience"`: the short-lived token the kernel gateway obtains for the
   caller by RFC 8693 token exchange. A kernel-audience token can initialize and list tools but not call one,
   unless `EPISCIENCE_MCP_ACCEPT_KERNEL_AUDIENCE_ON_CALL` is set (deploy transition only). Read tools
-  (`recall_synthesis`, `get_synthesis`, `list_syntheses`, `list_countersignatures`) need `claims:read`; write tools
-  (`synthesize`, `wiki_generate_article`, `propose_protocol`, `add_observation`, `countersign`, `attach_blob`)
-  need `claims:write`.
+  (`recall_synthesis`, `get_synthesis`, `list_syntheses`, `list_countersignatures`, `list_figures`) need `claims:read`; write tools
+  (`synthesize`, `wiki_generate_article`, `propose_protocol`, `add_observation`, `countersign`, `attach_blob`,
+  `register_external_blob`, `attach_figure`) need `claims:write`.
   A stdio session has no token and can only list tools. An HTTP session is bound to the caller (OAuth client and
   agent) that opened it; another caller's token on that session id is answered as an unknown session.
 - Every write is authored by the token's `agent_id`. A body field naming a different agent is refused, and a
@@ -436,6 +436,30 @@ Rollback, on an explicit decision only, in this order:
    recorded, and while any external blob exists).
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
+
+## The figure links (5045)
+
+```sh
+episcience-migrate run      # 5045: the table blob_claims, its guards, and a propagation trigger on blobs
+episcience-migrate verify   # must exit 0
+```
+
+5045 changes no existing row. It takes short locks on `blobs`, `claims`, `agents` and `groups` (a trigger and
+the foreign keys; 5 s lock timeout: on a busy database `run` fails with nothing applied; run it again). Run it
+BEFORE installing the 5045+ binaries: `attach_figure`, `list_figures` and `PUT /api/v1/eln/figures/upload` need
+the table. The previous binary runs unchanged on the migrated database, but its own `episcience-migrate verify`
+refuses it (a version and a table it does not know).
+
+Attaching files without their bytes passing through the conversation needs what `attach_blob`'s upload mode
+needs: `EPISCIENCE_UPLOAD_TOKEN_KEY` on both units and `EPISCIENCE_UPLOAD_BASE_URL` on the MCP unit. The proxy
+in front of the REST server must also pass `PUT /api/v1/eln/figures/upload` with its `X-Figure-Token` header
+(up to 8 KiB) and a body of up to `EPISCIENCE_MAX_UPLOAD_BYTES`. That route takes NO bearer: the token, issued
+to an authenticated MCP caller, is the credential.
+
+Rollback, on an explicit decision only: install the pre-5045 binaries and restart the MCP server and the
+server, export and delete the rows of `blob_claims` (count them as the migration owner, as for 5043 above),
+then run `docs/runbooks/5045-undo.sql`. It is the step before `5043-undo.sql`, which refuses while 5045 is
+recorded.
 
 ## Why the binary is not run from the cargo target directory
 

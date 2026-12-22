@@ -21,10 +21,19 @@
 //! The key is [`UPLOAD_TOKEN_KEY_VAR`], shared by the REST and MCP processes.
 //! Unset, the feature is off: MCP issues no token and the route refuses every
 //! upload.
+//!
+//! MCP `attach_figure` (backlog d2ab4f4e) uses the same key and format for a
+//! second kind of token, a signed [`FigureGrant`] for [`FIGURE_UPLOAD_PATH`],
+//! under its own MAC domain: neither kind verifies as the other. A figure
+//! token is a bearer capability (its route takes no `Authorization` header),
+//! so it also names the MCP session's token (`session_jti`), and the route
+//! refuses it once that token is revoked.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
+use episcience_core::BlobClaimRelation;
 use hmac::{Hmac, Mac};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::sync::Arc;
@@ -66,8 +75,19 @@ pub const UPLOAD_TOKEN_HEADER: &str = "x-upload-token";
 /// The upload route's path.
 pub const UPLOAD_PATH: &str = "/api/v1/eln/blobs/upload";
 
+/// The header that carries the token on the figure upload route.
+pub const FIGURE_TOKEN_HEADER: &str = "x-figure-token";
+
+/// The figure upload route's path.
+pub const FIGURE_UPLOAD_PATH: &str = "/api/v1/eln/figures/upload";
+
+/// Largest figure grant (JSON bytes). One token covers a batch, so it is
+/// larger than [`MAX_GRANT_BYTES`]; encoded, the header line still fits 8 KiB.
+pub const MAX_FIGURE_GRANT_BYTES: usize = 6000;
+
 const VERSION: &str = "v1";
 const DOMAIN: &[u8] = b"episcience-upload-v1.";
+const FIGURE_DOMAIN: &[u8] = b"episcience-figure-v1.";
 
 /// What a token allows: one upload of exactly these bytes, by this agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -89,6 +109,62 @@ pub struct UploadGrant {
     pub mime_type: String,
     pub labels: Vec<String>,
     pub properties: serde_json::Value,
+}
+
+/// One file a figure token allows, with the links it gets. The short field
+/// names keep a batch inside one header.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureGrantItem {
+    /// SHA-256 of the bytes, 64 lowercase hex digits.
+    #[serde(rename = "h")]
+    pub sha256: String,
+    /// Exact size of the bytes.
+    #[serde(rename = "s")]
+    pub size_bytes: u64,
+    #[serde(rename = "f")]
+    pub filename: String,
+    #[serde(rename = "m")]
+    pub mime_type: String,
+    #[serde(flatten)]
+    pub source: FigureSource,
+    #[serde(rename = "c")]
+    pub links: Vec<(Uuid, BlobClaimRelation)>,
+}
+
+/// Where a figure comes from, as stored on each of its links.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FigureSource {
+    #[serde(rename = "l", default, skip_serializing_if = "Option::is_none")]
+    pub figure_label: Option<String>,
+    #[serde(rename = "p", default, skip_serializing_if = "Option::is_none")]
+    pub source_page: Option<i32>,
+    #[serde(rename = "b", default, skip_serializing_if = "Option::is_none")]
+    pub bounding_box: Option<[f64; 4]>,
+    #[serde(rename = "u", default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+}
+
+/// What a figure token allows: this agent to store exactly these files and
+/// link each to the named claims, while the session that asked is not revoked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FigureGrant {
+    #[serde(rename = "a")]
+    pub agent_id: Uuid,
+    /// The `jti` of the MCP access token the grant was issued under.
+    #[serde(rename = "j")]
+    pub session_jti: Uuid,
+    /// Expiry, Unix seconds.
+    #[serde(rename = "e")]
+    pub exp: i64,
+    /// The owner group the caller named, if any.
+    #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
+    pub owner_group_id: Option<Uuid>,
+    /// Keep the files to the owner group even when every claim is public.
+    #[serde(rename = "g", default, skip_serializing_if = "std::ops::Not::not")]
+    pub group_only: bool,
+    #[serde(rename = "i")]
+    pub items: Vec<FigureGrantItem>,
 }
 
 /// Why a token was refused. The route answers each with the same 403 text,
@@ -144,9 +220,9 @@ impl UploadTokenKey {
         }
     }
 
-    fn mac(&self, payload: &[u8]) -> HmacSha256 {
+    fn mac(&self, domain: &[u8], payload: &[u8]) -> HmacSha256 {
         let mut mac = HmacSha256::new_from_slice(&self.0).expect("HMAC accepts any key length");
-        mac.update(DOMAIN);
+        mac.update(domain);
         mac.update(payload);
         mac
     }
@@ -163,15 +239,43 @@ impl UploadTokenKey {
     /// # Errors
     /// A grant larger than [`MAX_GRANT_BYTES`].
     pub fn sign(&self, grant: &UploadGrant) -> Result<String, String> {
+        self.sign_payload(
+            DOMAIN,
+            grant,
+            MAX_GRANT_BYTES,
+            "shorten filename, labels or properties, or send the bytes inline",
+        )
+    }
+
+    /// Sign a figure grant as it is.
+    ///
+    /// # Errors
+    /// A grant larger than [`MAX_FIGURE_GRANT_BYTES`].
+    pub fn sign_figures(&self, grant: &FigureGrant) -> Result<String, String> {
+        self.sign_payload(
+            FIGURE_DOMAIN,
+            grant,
+            MAX_FIGURE_GRANT_BYTES,
+            "attach fewer figures per call",
+        )
+    }
+
+    fn sign_payload<G: Serialize>(
+        &self,
+        domain: &[u8],
+        grant: &G,
+        max_bytes: usize,
+        remedy: &str,
+    ) -> Result<String, String> {
         let payload = serde_json::to_vec(grant).map_err(|e| format!("encode grant: {e}"))?;
-        if payload.len() > MAX_GRANT_BYTES {
+        if payload.len() > max_bytes {
             return Err(format!(
                 "the upload's metadata is too large for a token: {} bytes of grant, at most \
-                 {MAX_GRANT_BYTES} (shorten filename, labels or properties, or send the bytes inline)",
+                 {max_bytes} ({remedy})",
                 payload.len()
             ));
         }
-        let tag = self.mac(&payload).finalize().into_bytes();
+        let tag = self.mac(domain, &payload).finalize().into_bytes();
         Ok(format!(
             "{VERSION}.{}.{}",
             B64URL.encode(&payload),
@@ -186,6 +290,24 @@ impl UploadTokenKey {
     /// # Errors
     /// The [`TokenRefusal`].
     pub fn verify(&self, token: &str, now: i64) -> Result<UploadGrant, TokenRefusal> {
+        self.verify_payload(DOMAIN, token, now, |g: &UploadGrant| g.exp)
+    }
+
+    /// As [`Self::verify`], for a figure token.
+    ///
+    /// # Errors
+    /// The [`TokenRefusal`].
+    pub fn verify_figures(&self, token: &str, now: i64) -> Result<FigureGrant, TokenRefusal> {
+        self.verify_payload(FIGURE_DOMAIN, token, now, |g: &FigureGrant| g.exp)
+    }
+
+    fn verify_payload<G: DeserializeOwned>(
+        &self,
+        domain: &[u8],
+        token: &str,
+        now: i64,
+        exp_of: impl Fn(&G) -> i64,
+    ) -> Result<G, TokenRefusal> {
         let mut parts = token.trim().split('.');
         let (Some(version), Some(payload_b64), Some(tag_b64), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -202,15 +324,15 @@ impl UploadTokenKey {
             .decode(tag_b64)
             .map_err(|_| TokenRefusal::Malformed)?;
         // Constant-time comparison, before the payload is parsed.
-        self.mac(&payload)
+        self.mac(domain, &payload)
             .verify_slice(&tag)
             .map_err(|_| TokenRefusal::BadSignature)?;
-        let grant: UploadGrant =
-            serde_json::from_slice(&payload).map_err(|_| TokenRefusal::Malformed)?;
-        if grant.exp <= now {
+        let grant: G = serde_json::from_slice(&payload).map_err(|_| TokenRefusal::Malformed)?;
+        let exp = exp_of(&grant);
+        if exp <= now {
             return Err(TokenRefusal::Expired);
         }
-        if grant.exp.saturating_sub(now) > MAX_TOKEN_LIFETIME_SECS {
+        if exp.saturating_sub(now) > MAX_TOKEN_LIFETIME_SECS {
             return Err(TokenRefusal::LifetimeTooLong);
         }
         Ok(grant)
@@ -236,9 +358,19 @@ pub fn normalize_sha256_hex(text: &str) -> Result<String, String> {
 /// [`UPLOAD_PATH`], or the path alone without a base.
 #[must_use]
 pub fn upload_url(base: Option<&str>) -> String {
+    route_url(base, UPLOAD_PATH)
+}
+
+/// [`upload_url`] for [`FIGURE_UPLOAD_PATH`].
+#[must_use]
+pub fn figure_upload_url(base: Option<&str>) -> String {
+    route_url(base, FIGURE_UPLOAD_PATH)
+}
+
+fn route_url(base: Option<&str>, path: &str) -> String {
     match base.map(str::trim).filter(|b| !b.is_empty()) {
-        Some(b) => format!("{}{UPLOAD_PATH}", b.trim_end_matches('/')),
-        None => UPLOAD_PATH.to_string(),
+        Some(b) => format!("{}{path}", b.trim_end_matches('/')),
+        None => path.to_string(),
     }
 }
 
@@ -372,6 +504,66 @@ mod tests {
         assert!(key().sign(&g).is_err());
     }
 
+    fn figure_grant(items: usize) -> FigureGrant {
+        FigureGrant {
+            agent_id: Uuid::now_v7(),
+            session_jti: Uuid::new_v4(),
+            exp: NOW + 300,
+            owner_group_id: Some(Uuid::now_v7()),
+            group_only: true,
+            items: (0..items)
+                .map(|i| FigureGrantItem {
+                    sha256: "ab".repeat(32),
+                    size_bytes: 180_000,
+                    filename: format!("page-12-figure-{i}.png"),
+                    mime_type: "image/png".into(),
+                    source: FigureSource {
+                        figure_label: Some(format!("Figure {i}")),
+                        source_page: Some(12),
+                        bounding_box: Some([10.5, 20.0, 300.25, 410.0]),
+                        source_url: None,
+                    },
+                    links: vec![(Uuid::now_v7(), BlobClaimRelation::IsFigureFor)],
+                })
+                .collect(),
+        }
+    }
+
+    // Kills: one MAC domain for both kinds (a blob token, whose route needs a
+    // bearer, would then be checked by the bearerless route, and vice versa).
+    #[test]
+    fn token_kinds_are_not_interchangeable() {
+        let g = figure_grant(1);
+        let figures = key().sign_figures(&g).unwrap();
+        assert_eq!(key().verify_figures(&figures, NOW).unwrap(), g);
+        assert_eq!(key().verify(&figures, NOW), Err(TokenRefusal::BadSignature));
+        let blob = key().sign(&grant(NOW + 300)).unwrap();
+        assert_eq!(
+            key().verify_figures(&blob, NOW),
+            Err(TokenRefusal::BadSignature)
+        );
+    }
+
+    // A typical batch fits, the largest token fits an 8 KiB header line, and a
+    // larger grant is refused with what to do about it.
+    #[test]
+    fn a_figure_token_fits_one_header_line() {
+        assert!(key().sign_figures(&figure_grant(15)).is_ok());
+        let mut n = 1;
+        let mut longest = 0;
+        let refusal = loop {
+            match key().sign_figures(&figure_grant(n)) {
+                Ok(t) => longest = longest.max(t.len()),
+                Err(e) => break e,
+            }
+            n += 1;
+        };
+        assert!(refusal.contains("fewer figures"), "{refusal}");
+        assert!(longest > 6000, "the loop reached the cap: {longest}");
+        let most = MAX_FIGURE_GRANT_BYTES.div_ceil(3) * 4 + VERSION.len() + 2 + 43;
+        assert!(most + FIGURE_TOKEN_HEADER.len() + 4 <= 8192, "{most}");
+    }
+
     #[test]
     fn sha256_hex_and_upload_url() {
         assert_eq!(
@@ -384,6 +576,10 @@ mod tests {
         assert_eq!(
             upload_url(Some("https://eln.example/")),
             "https://eln.example/api/v1/eln/blobs/upload"
+        );
+        assert_eq!(
+            figure_upload_url(Some("https://eln.example/")),
+            "https://eln.example/api/v1/eln/figures/upload"
         );
     }
 }
