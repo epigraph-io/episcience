@@ -53,8 +53,8 @@
 //! so it keeps no resolved model.
 //!
 //! The child is isolated in code, not by deploy configuration: no built-in
-//! tools, no user-level settings, no MCP servers (see `ISOLATION_ARGS`), and a
-//! private, empty, per-call working directory.
+//! tools, no user-level settings, no MCP servers, no file reads (see
+//! `ISOLATION_ARGS`), and a private, empty, per-call working directory.
 
 use async_trait::async_trait;
 use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
@@ -74,7 +74,15 @@ const DEFAULT_TIMEOUT_SECS: u64 = 180;
 ///   directory is empty, so there are no project/local settings to load.
 /// - `--strict-mcp-config` with no `--mcp-config` loads zero MCP servers,
 ///   claude.ai connectors included.
-const ISOLATION_ARGS: &[&str] = &["--setting-sources", "project,local", "--strict-mcp-config"];
+/// - `--settings` with a `Read` deny rule for every path: the child never needs
+///   a local file, and `--tools ""` alone does not guarantee that it opens none.
+const ISOLATION_ARGS: &[&str] = &[
+    "--setting-sources",
+    "project,local",
+    "--strict-mcp-config",
+    "--settings",
+    r#"{"permissions":{"deny":["Read"]}}"#,
+];
 
 /// Stable prefix of the [`LlmError::Refusal`] message for a call a safety
 /// classifier stopped; the rest of the message names the signal that fired.
@@ -1741,6 +1749,33 @@ mod tests {
         );
     }
 
+    /// Every call denies the CLI's file reads, for any path. Kills: the deny
+    /// rule dropped, narrowed to some paths, or displaced by a second
+    /// `--settings`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_denies_file_reads() {
+        for model in [None, Some("m")] {
+            let s = spawn_recorded(model).await;
+            assert_eq!(
+                s.argv
+                    .iter()
+                    .filter(|a| a.starts_with("--settings"))
+                    .count(),
+                1,
+                "argv: {:?}",
+                s.argv
+            );
+            let settings: serde_json::Value =
+                serde_json::from_str(value_after(&s.argv, "--settings").expect("--settings"))
+                    .expect("settings are JSON");
+            assert_eq!(
+                settings,
+                serde_json::json!({ "permissions": { "deny": ["Read"] } })
+            );
+        }
+    }
+
     /// An `EPISCIENCE_LLM_MODEL` override adds `--model` and must not displace
     /// any isolation flag.
     #[cfg(unix)]
@@ -1768,8 +1803,8 @@ mod tests {
         // The isolation flags close the argv, after every configurable
         // value: the same order the measured deploy wrapper produced.
         assert_eq!(
-            s.argv[s.argv.len() - 3..],
-            ["--setting-sources", "project,local", "--strict-mcp-config"],
+            s.argv[s.argv.len() - ISOLATION_ARGS.len()..],
+            *ISOLATION_ARGS,
             "argv: {:?}",
             s.argv
         );
@@ -1796,8 +1831,8 @@ mod tests {
         );
         assert_eq!(value_after(&s.argv, "--output-format"), Some("json"));
         assert_eq!(
-            s.argv[s.argv.len() - 3..],
-            ["--setting-sources", "project,local", "--strict-mcp-config"],
+            s.argv[s.argv.len() - ISOLATION_ARGS.len()..],
+            *ISOLATION_ARGS,
             "argv: {:?}",
             s.argv
         );
