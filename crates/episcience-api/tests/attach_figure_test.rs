@@ -27,6 +27,7 @@ use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
 use episcience_api::auth::upload_token::{
     FigureGrant, FigureGrantItem, FigureSource, FigureTokenKey, UploadGrant, UploadTokenKey,
 };
+use episcience_api::figures::figure_blob_id;
 use episcience_api::mcp::figures::{
     AttachFigureArgs, FigureArg, FigureLinkArg, FigureRelation, ListFiguresArgs,
 };
@@ -34,7 +35,7 @@ use episcience_api::mcp::http::HostCheck;
 use episcience_api::mcp::EpiscienceServer;
 use episcience_api::middleware::{AuthContext, JwtConfig};
 use episcience_api::state::ElnState;
-use episcience_core::BlobClaimRelation;
+use episcience_core::{BlobClaimRelation, Ownership, Visibility};
 use mcp_http::{bearer_auth, serve_mcp, tool_json, McpClient};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Extensions};
@@ -198,6 +199,35 @@ impl Fx {
             .expect("count")
     }
 
+    /// Every file under the blob directory, staging files included.
+    fn files(&self) -> usize {
+        fn under(dir: &Path) -> usize {
+            std::fs::read_dir(dir)
+                .expect("read blob dir")
+                .map(|e| e.expect("entry").path())
+                .map(|p| if p.is_dir() { under(&p) } else { 1 })
+                .sum()
+        }
+        under(self.blobs.path())
+    }
+
+    async fn set_claim_visibility(&self, claim: Uuid, visibility: &str) {
+        let mut tx = self.db.admin.begin().await.expect("begin");
+        // The kernel's interlock for making a claim public.
+        sqlx::query("SET LOCAL epigraph.allow_declassify = 'yes'")
+            .execute(&mut *tx)
+            .await
+            .expect("declassification setting");
+        sqlx::query("UPDATE claims SET visibility = $2 WHERE id = $1")
+            .bind(claim)
+            .bind(visibility)
+            .execute(&mut *tx)
+            .await
+            .expect("change the claim's visibility");
+        tx.commit().await.expect("commit");
+        assert_eq!(claim_pair(&self.db.admin, claim).await.0, visibility);
+    }
+
     /// `(owner_group_id, visibility)` of a blob.
     async fn blob_pair(&self, id: Uuid) -> (Uuid, String) {
         sqlx::query_as("SELECT owner_group_id, visibility::text FROM blobs WHERE id = $1")
@@ -277,9 +307,11 @@ async fn put(server: &TestServer, token: &str, bytes: &[u8]) -> TestResponse {
         .await
 }
 
-fn grant(agent: Uuid, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
+/// A token's grant for one public file of `by`'s personal group.
+fn grant(by: &Principal, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
+    let owner = Ownership::new(by.personal_group, Visibility::Public);
     FigureGrant {
-        agent_id: agent,
+        agent_id: by.agent,
         session_jti: Uuid::new_v4(),
         exp: chrono::Utc::now().timestamp() + ttl,
         owner_group_id: None,
@@ -287,6 +319,7 @@ fn grant(agent: Uuid, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
         items: vec![FigureGrantItem {
             sha256: sha256_hex(bytes),
             size_bytes: bytes.len() as u64,
+            blob_id: figure_blob_id(by.agent, &owner, &Sha256::digest(bytes).into()),
             filename: "fig.png".into(),
             mime_type: "image/png".into(),
             source: FigureSource::default(),
@@ -630,7 +663,7 @@ async fn another_teams_public_claim_takes_no_files() {
     let put_on = |claim: Uuid| {
         let g = FigureGrant {
             owner_group_id: Some(fx.h1.personal_group),
-            ..grant(fx.h1.agent, claim, &bytes, 300)
+            ..grant(&fx.h1, claim, &bytes, 300)
         };
         key().sign_figures(&g).unwrap()
     };
@@ -820,14 +853,12 @@ async fn only_a_valid_figure_token_uploads() {
     let fx = setup().await;
     let c = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
     let bytes = b"the figure".to_vec();
-    let good = key()
-        .sign_figures(&grant(fx.h1.agent, c, &bytes, 300))
-        .unwrap();
+    let good = key().sign_figures(&grant(&fx.h1, c, &bytes, 300)).unwrap();
 
     let none = fx.rest.put(UPLOAD).bytes(bytes.clone().into()).await;
     assert_eq!(none.status_code(), StatusCode::FORBIDDEN);
     let forged =
-        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant(fx.h2.agent, c, &bytes, 300)).unwrap());
+        URL_SAFE_NO_PAD.encode(serde_json::to_vec(&grant(&fx.h2, c, &bytes, 300)).unwrap());
     let parts: Vec<&str> = good.split('.').collect();
     let blob_token = blob_key()
         .sign(&UploadGrant {
@@ -847,9 +878,7 @@ async fn only_a_valid_figure_token_uploads() {
         ("rewritten", format!("{}.{forged}.{}", parts[0], parts[2])),
         (
             "expired",
-            key()
-                .sign_figures(&grant(fx.h1.agent, c, &bytes, -1))
-                .unwrap(),
+            key().sign_figures(&grant(&fx.h1, c, &bytes, -1)).unwrap(),
         ),
         ("a blob token", blob_token),
     ] {
@@ -913,4 +942,58 @@ async fn a_demoted_writers_token_stores_nothing() {
     let r = put(&fx.rest, token, &second).await;
     assert_eq!(r.status_code(), StatusCode::FORBIDDEN, "{}", r.text());
     assert_eq!(fx.count("blobs").await, 1);
+}
+
+// The token binds who will own and read the file. When the claim is published
+// after the token was issued, the PUT stores nothing, rather than publish a
+// file that was handed over for the team alone; so it does when a public claim
+// is narrowed. Once the claim is as it was, the same token stores the file as
+// announced.
+// Kills: the PUT resolving the pair without comparing it with the token's.
+#[tokio::test]
+async fn a_claim_whose_visibility_changed_refuses_the_upload() {
+    let fx = setup().await;
+    let team = team_group(&fx.db.admin, &fx.h2, &[(fx.h1.agent, "writer")]).await;
+    let own = fx.h1.personal_group;
+    for (issued_as, changed_to, named) in [
+        ("group", "public", None),
+        ("public", "group", None),
+        // Named for the public claim; a group claim's file cannot have it.
+        ("public", "group", Some(own)),
+    ] {
+        let c = if issued_as == "group" {
+            fx.group_claim(&fx.h2, team).await
+        } else {
+            fx.public_claim(&fx.h2, team).await
+        };
+        let bytes = format!("{issued_as} claim, owner {named:?}").into_bytes();
+        let before = (fx.count("blobs").await, fx.files());
+        let v = fx
+            .attach(
+                fx.h1.agent,
+                AttachFigureArgs {
+                    owner_group_id: named,
+                    ..one(upload(&bytes, &[c]))
+                },
+            )
+            .await
+            .expect("issued");
+        let token = v["upload"]["token"].as_str().unwrap();
+
+        fx.set_claim_visibility(c, changed_to).await;
+        let r = put(&fx.rest, token, &bytes).await;
+        assert_eq!(r.status_code(), StatusCode::CONFLICT, "{}", r.text());
+        assert!(r.text().contains("changed since"), "{}", r.text());
+        assert_eq!((fx.count("blobs").await, fx.files()), before);
+
+        fx.set_claim_visibility(c, issued_as).await;
+        let r = put(&fx.rest, token, &bytes).await;
+        assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+        let blob = id_of(&r.json::<Value>()["blob_id"]);
+        assert_eq!(json!(blob), v["figures"][0]["blob_id"]);
+        assert_eq!(
+            fx.blob_pair(blob).await,
+            (named.unwrap_or(team), issued_as.to_string())
+        );
+    }
 }

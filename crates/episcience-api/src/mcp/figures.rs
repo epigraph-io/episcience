@@ -328,10 +328,11 @@ pub async fn handle(
         };
         let (blob, sha256) = match (figure.source, owner) {
             (Source::Upload { sha256, size_bytes }, Some(owner)) => {
+                let blob_id = figure_blob_id(auth.agent_id, &owner, &sha256_bytes(&sha256)?);
                 results.push(FigureResult {
                     index,
                     status: "awaiting_upload",
-                    blob_id: figure_blob_id(auth.agent_id, &owner, &sha256_bytes(&sha256)?),
+                    blob_id,
                     content_hash: None,
                     sha256: Some(sha256.clone()),
                     links: Vec::new(),
@@ -339,6 +340,7 @@ pub async fn handle(
                 items.push(FigureGrantItem {
                     sha256,
                     size_bytes,
+                    blob_id,
                     filename: figure.filename,
                     mime_type: figure.mime_type,
                     source: figure.origin,

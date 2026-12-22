@@ -10,7 +10,8 @@
 //! is still looked up in the denylist, as for any bearer.) The agent must
 //! still resolve. Whether
 //! the agent may write the claims' groups is decided again, in the transaction
-//! that stores the file.
+//! that stores the file. So are the file's owner group and visibility; when
+//! they are no longer what the token was issued for, nothing is stored (409).
 
 use axum::body::Body;
 use axum::extract::State;
@@ -28,6 +29,11 @@ use crate::middleware::refuse_revoked;
 use crate::routes::blobs::stage_error;
 use crate::state::ElnState;
 use episcience_db::BlobRepository;
+
+/// 409 text when the claims no longer give the file the owner or visibility it
+/// was announced with (a claim published, narrowed or moved since).
+const CLAIMS_CHANGED: &str = "the claims of this file changed since its token was issued, and \
+     with them who would own or read it; nothing was stored: call attach_figure again";
 
 /// 403 text for every token refusal: which check failed is not disclosed.
 const TOKEN_REFUSED: &str = "figure token invalid or expired";
@@ -115,12 +121,21 @@ async fn upload_figure(
         grant.owner_group_id,
         grant.group_only,
     )
-    .await?;
+    .await
+    .map_err(|e| match e {
+        // The same arguments were accepted when the token was issued.
+        ApiError::Validation(_) => ApiError::Conflict(CLAIMS_CHANGED.into()),
+        other => other,
+    })?;
+    let blob_id = figure_blob_id(grant.agent_id, &owner, &sha256);
+    if blob_id != item.blob_id {
+        return Err(ApiError::Conflict(CLAIMS_CHANGED.into()));
+    }
     let blob = BlobRepository::store_staged_with_id(
         &mut tx,
         &state.blob_dir,
         staged,
-        figure_blob_id(grant.agent_id, &owner, &sha256),
+        blob_id,
         &viewer,
         &item.filename,
         &item.mime_type,

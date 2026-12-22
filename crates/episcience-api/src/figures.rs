@@ -130,7 +130,7 @@ pub async fn new_file_ownership(
         [] => {}
         [g] => {
             if requested_group.is_some_and(|r| r != g) {
-                return Err(ApiError::Forbidden(
+                return Err(ApiError::Validation(
                     "a file linked to a group claim is owned by the claim's own group".into(),
                 ));
             }

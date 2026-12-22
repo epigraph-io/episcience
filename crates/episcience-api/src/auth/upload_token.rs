@@ -131,6 +131,11 @@ pub struct FigureGrantItem {
     /// Exact size of the bytes.
     #[serde(rename = "s")]
     pub size_bytes: u64,
+    /// The id announced for the blob (`figures::figure_blob_id`). It is derived
+    /// from the uploader, the bytes and the owner group and visibility that
+    /// were resolved when the token was issued, so it binds all of them.
+    #[serde(rename = "d")]
+    pub blob_id: Uuid,
     #[serde(rename = "f")]
     pub filename: String,
     #[serde(rename = "m")]
@@ -613,6 +618,7 @@ mod tests {
                 .map(|i| FigureGrantItem {
                     sha256: "ab".repeat(32),
                     size_bytes: 180_000,
+                    blob_id: Uuid::now_v7(),
                     filename: format!("page-12-figure-{i}.png"),
                     mime_type: "image/png".into(),
                     source: FigureSource {
