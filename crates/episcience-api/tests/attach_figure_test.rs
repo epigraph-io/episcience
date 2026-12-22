@@ -1182,3 +1182,60 @@ async fn opposite_order_batches_do_not_deadlock() {
         }
     }
 }
+
+// A team's file made public since cannot go on a group claim again. The batch
+// is refused as it is checked, by the call and by the PUT, naming the reason;
+// a new file before it leaves nothing on disk.
+// Kills: the stored blob's pair not compared before files are placed (the
+// table's guard refuses later, and the first file stays).
+#[tokio::test]
+async fn a_stored_file_with_wider_readers_is_refused_before_any_file() {
+    let fx = setup().await;
+    let own = fx.h1.personal_group;
+    let c = fx.group_claim(&fx.h1, own).await;
+    let bytes = b"the team's file".to_vec();
+    let token = key()
+        .sign_figures(&FigureGrant {
+            items: vec![FigureGrantItem {
+                blob_id: figure_blob_id(
+                    fx.h1.agent,
+                    &Ownership::group(own),
+                    &Sha256::digest(&bytes).into(),
+                ),
+                ..grant(&fx.h1, c, &bytes, 300).items.remove(0)
+            }],
+            ..grant(&fx.h1, c, &bytes, 300)
+        })
+        .unwrap();
+    let r = put(&fx.rest, &token, &bytes).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    let blob = id_of(&r.json::<Value>()["blob_id"]);
+    let set = |visibility: &'static str| {
+        sqlx::query("UPDATE blobs SET visibility = $2 WHERE id = $1")
+            .bind(blob)
+            .bind(visibility)
+            .execute(&fx.db.admin)
+    };
+    sqlx::query("DELETE FROM blob_claims")
+        .execute(&fx.db.admin)
+        .await
+        .expect("a group claim holds no link of a public file");
+    set("public").await.expect("publish the file");
+
+    let batch = |again: FigureArg| many(vec![inline(b"new", &[c]), again]);
+    for again in [inline(&bytes, &[c]), upload(&bytes, &[c])] {
+        let e = fx.attach(fx.h1.agent, batch(again)).await.unwrap_err();
+        assert!(e.starts_with("figures[1]: "), "{e}");
+        assert!(e.contains("already stored"), "{e}");
+        assert_eq!((fx.count("blobs").await, fx.files()), (1, 1));
+    }
+    let r = put(&fx.rest, &token, &bytes).await;
+    assert_eq!(r.status_code(), StatusCode::CONFLICT, "{}", r.text());
+    assert!(r.text().contains("already stored"), "{}", r.text());
+
+    set("group").await.expect("as it was");
+    fx.attach(fx.h1.agent, batch(inline(&bytes, &[c])))
+        .await
+        .expect("control");
+    assert_eq!((fx.count("blobs").await, fx.files()), (2, 2));
+}

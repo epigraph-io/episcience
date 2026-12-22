@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::auth::upload_token::{FigureTokenKey, FIGURE_UPLOAD_PATH};
 use crate::errors::ApiError;
 use crate::figures::{
-    figure_blob_id, link_all, new_file_ownership, FigureView, FileLinks, FileView,
+    check_already_stored, figure_blob_id, link_all, new_file_ownership, FigureView, FileLinks,
+    FileView,
 };
 use crate::middleware::refuse_revoked;
 use crate::routes::blobs::stage_error;
@@ -147,6 +148,7 @@ async fn upload_figure(
     if blob_id != item.blob_id {
         return Err(ApiError::Conflict(CLAIMS_CHANGED.into()));
     }
+    check_already_stored(&mut tx, &viewer, blob_id, &owner).await?;
     let blob = BlobRepository::store_staged_with_id(
         &mut tx,
         &state.blob_dir,

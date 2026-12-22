@@ -25,8 +25,8 @@ use crate::auth::upload_token::{
     UploadTokenKey,
 };
 use crate::figures::{
-    check_source, check_stored_file, figure_blob_id, link_all, new_file_ownership, FileLinks,
-    FileView, LinkView,
+    check_already_stored, check_source, check_stored_file, figure_blob_id, link_all,
+    new_file_ownership, FileLinks, FileView, LinkView,
 };
 use crate::mcp::errors::{from_api, internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::{from_refusal, EpiscienceServer};
@@ -409,7 +409,7 @@ pub async fn handle(
                     new_file_ownership(&mut tx, viewer, &claims, args.owner_group_id, visibility)
                         .await
                         .map_err(|e| at(from_api(e)))?;
-                match new_file {
+                let file = match new_file {
                     Source::Upload { sha256, size_bytes } => {
                         let blob_id =
                             figure_blob_id(auth.agent_id, &owner, &sha256_bytes(&sha256)?);
@@ -446,7 +446,11 @@ pub async fn handle(
                     Source::Stored(_) => {
                         return Err(internal_error("a stored blob is matched above"))
                     }
-                }
+                };
+                check_already_stored(&mut tx, viewer, file.blob_id(), &owner)
+                    .await
+                    .map_err(|e| at(from_api(e)))?;
+                file
             }
         };
         ready.push(Ready {

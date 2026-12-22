@@ -4,7 +4,8 @@
 
 use epigraph_db::Viewer;
 use episcience_core::{BlobClaimRelation, BlobRef, Ownership, Visibility};
-use episcience_db::{BlobClaimRepository, KernelClaimRepository, NewBlobClaim};
+use episcience_db::errors::DbError;
+use episcience_db::{BlobClaimRepository, BlobRepository, KernelClaimRepository, NewBlobClaim};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -272,6 +273,34 @@ pub fn figure_blob_id(agent: Uuid, owner: &Ownership, sha256: &[u8; 32]) -> Uuid
     let mut id = [0u8; 16];
     id.copy_from_slice(&digest[..16]);
     uuid::Builder::from_random_bytes(id).into_uuid()
+}
+
+/// Refuse a new file whose blob ([`figure_blob_id`]) is already stored for
+/// readers or an owner other than `owner`: the blob keeps the pair it has, so
+/// the file would not be what the caller is told. One narrowed from public to
+/// its group is not refused; it is attached and reported as `group`.
+///
+/// Checked before any file is placed.
+pub async fn check_already_stored(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    blob_id: Uuid,
+    owner: &Ownership,
+) -> Result<(), ApiError> {
+    let blob = match BlobRepository::get_readable(&mut *conn, blob_id, viewer).await {
+        Ok(blob) => blob,
+        Err(DbError::NotFound { .. }) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let widened =
+        owner.visibility == Visibility::Group && blob.visibility != Some(Visibility::Group);
+    if widened || blob.owner_group_id != Some(owner.owner_group_id) {
+        return Err(ApiError::Conflict(format!(
+            "these bytes are already stored as blob {blob_id} with another owner or for more \
+             readers than this file may have; nothing was stored"
+        )));
+    }
+    Ok(())
 }
 
 /// The links to write for one stored file.
