@@ -91,6 +91,12 @@ the answers of the default model, `claude-sonnet-5-6`.
     disarmed; arming it would also bind EpiScience's writes;
   - 361 admits a direct writer's claim write only under READ COMMITTED, the
     isolation every EpiScience transaction runs at;
+  - 375 queues one `embedding_generation` job in `public.jobs`, at COMMIT, for
+    each new current claim that has no vector (sealed claims, `telemetry`
+    claims and claims with an `event` property excepted). A new sample
+    observation is such a claim. The kernel's `drain_jobs` must be able to run
+    that job type (its embedding provider owns `claims.embedding`); otherwise
+    the jobs pile up and every drain run exits 4;
   - 391 and 399 guard `AUTHORED` edges and the reserved act keys; EpiScience
     writes only the synthesis PROV edges, with no properties;
   - 398 and 417 add nullable or defaulted columns to `claims` and `edges`. A
