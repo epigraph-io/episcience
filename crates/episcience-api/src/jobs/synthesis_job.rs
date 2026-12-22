@@ -114,7 +114,7 @@ pub struct SynthesisJobPayload {
 /// on, whatever other jobs' calls resolved meanwhile. An attempt none of
 /// whose calls reported a model (none made, all failed, or a provider that
 /// does not report per call) names the provider's own `model_name()`: the
-/// configured model, or `claude -p`'s selector or placeholder.
+/// configured model, or `claude -p`'s `--model` selector.
 pub struct ArcLlm {
     inner: Arc<dyn LlmProvider>,
     attempt_model: std::sync::Mutex<Option<&'static str>>,

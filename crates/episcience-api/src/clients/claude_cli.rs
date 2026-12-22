@@ -47,10 +47,9 @@
 //! Each accepted answer's model, read from its single-model `modelUsage`, is
 //! reported for THAT call (`clients::call_model::report`), so a synthesis
 //! attempt records the model its own calls ran on rather than the `--model`
-//! alias, a placeholder, or the model another job's call resolved last. The
-//! provider's own `model_name` is the configured selector (else the
-//! `claude-cli` placeholder): one provider serves every job in the process,
-//! so it keeps no resolved model.
+//! alias or the model another job's call resolved last. The provider's own
+//! `model_name` is the `--model` selector it passes: one provider serves
+//! every job in the process, so it keeps no resolved model.
 //!
 //! The child is isolated in code, not by deploy configuration: no built-in
 //! tools, no user-level settings, no MCP servers (see `ISOLATION_ARGS`), and a
@@ -60,6 +59,8 @@ use async_trait::async_trait;
 use epigraph_interfaces::{LlmError, LlmProvider};
 use std::time::Duration;
 use tokio::process::Command;
+
+use crate::providers::model_or_default;
 
 /// Default wall-clock cap for a single `claude -p` call. Compose prompts carry
 /// ~40 cluster summaries, so allow generous headroom; override with
@@ -88,8 +89,9 @@ pub const CLASSIFIER_STOP_PREFIX: &str = "claude -p stopped by safety classifier
 pub struct ClaudeCliProvider {
     /// Binary to spawn (default `claude`; override `EPISCIENCE_CLAUDE_BIN`).
     binary: String,
-    /// Optional `--model` selector; `None` uses the CLI's configured default.
-    model: Option<String>,
+    /// The `--model` selector, passed on every call: the CLI's own default
+    /// (which changes with the CLI and its user's login) never decides.
+    model: String,
     /// Per-call timeout.
     timeout: Duration,
 }
@@ -97,20 +99,25 @@ pub struct ClaudeCliProvider {
 impl ClaudeCliProvider {
     /// Build from the process environment:
     /// - `EPISCIENCE_CLAUDE_BIN` — binary path (default `claude`)
-    /// - `EPISCIENCE_LLM_MODEL` — `--model` selector (optional)
+    /// - `EPISCIENCE_LLM_MODEL` — `--model` selector (default
+    ///   [`DEFAULT_LLM_MODEL`](crate::providers::DEFAULT_LLM_MODEL))
     /// - `EPISCIENCE_CLAUDE_TIMEOUT_SECS` — per-call timeout (default 180)
+    ///
+    /// An empty value counts as unset.
     pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// [`Self::from_env`] over any variable source, so tests need not change
+    /// the process environment other tests share.
+    pub(crate) fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
         Self {
-            binary: std::env::var("EPISCIENCE_CLAUDE_BIN")
-                .ok()
+            binary: var("EPISCIENCE_CLAUDE_BIN")
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "claude".to_string()),
-            model: std::env::var("EPISCIENCE_LLM_MODEL")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            model: model_or_default(var("EPISCIENCE_LLM_MODEL")),
             timeout: Duration::from_secs(
-                std::env::var("EPISCIENCE_CLAUDE_TIMEOUT_SECS")
-                    .ok()
+                var("EPISCIENCE_CLAUDE_TIMEOUT_SECS")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(DEFAULT_TIMEOUT_SECS),
             ),
@@ -125,13 +132,9 @@ impl ClaudeCliProvider {
     /// operator's settings (plugins, hooks, the advisor, claude.ai
     /// connectors), all of which the CLI would otherwise inherit from the OS
     /// user the worker runs as. [`ISOLATION_ARGS`] closes that: it is appended
-    /// last and unconditionally, so no configuration (the `--model` override
+    /// last and unconditionally, so no configuration (the `--model` selector
     /// included) can drop it.
-    fn build_args(
-        prompt: &str,
-        model: Option<&str>,
-        schema: Option<&serde_json::Value>,
-    ) -> Vec<String> {
+    fn build_args(prompt: &str, model: &str, schema: Option<&serde_json::Value>) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "-p".into(),
             prompt.into(),
@@ -139,11 +142,9 @@ impl ClaudeCliProvider {
             "json".into(),
             "--tools".into(),
             String::new(),
+            "--model".into(),
+            model.into(),
         ];
-        if let Some(model) = model {
-            args.push("--model".into());
-            args.push(model.into());
-        }
         if let Some(schema) = schema {
             // The CLI validates the answer against it and returns the result
             // as the envelope's `structured_output` (see `parse_envelope`).
@@ -489,14 +490,14 @@ impl LlmProvider for ClaudeCliProvider {
         "claude_cli"
     }
 
-    /// The configured `--model` selector, else the `claude-cli` placeholder.
+    /// The `--model` selector: the configured one, else the default.
     /// The model a call actually ran on (the resolved id, which `--model` may
     /// only alias) is reported per call instead (`call_model::report`), and a
     /// synthesis attempt's `ArcLlm` names it: one provider serves every job in
     /// the process, so a resolved model kept here would be whichever job's
     /// call returned last.
     fn model_name(&self) -> &str {
-        self.model.as_deref().unwrap_or("claude-cli")
+        &self.model
     }
 
     fn is_active(&self) -> bool {
@@ -544,7 +545,7 @@ impl ClaudeCliProvider {
         })?;
         // Resolved before the child's cwd moves to `workdir` (see `spawn_path`).
         let mut cmd = Command::new(spawn_path(&self.binary));
-        cmd.args(Self::build_args(prompt, self.model.as_deref(), schema));
+        cmd.args(Self::build_args(prompt, &self.model, schema));
         cmd.current_dir(workdir.path());
         // Never let the CLI block on an interactive stdin prompt.
         cmd.stdin(std::process::Stdio::null());
@@ -1531,12 +1532,20 @@ mod tests {
         }
     }
 
+    /// A provider configured with only `EPISCIENCE_CLAUDE_BIN` and, when
+    /// `Some`, `EPISCIENCE_LLM_MODEL`.
+    fn provider_from_vars(binary: &str, model: Option<&str>) -> ClaudeCliProvider {
+        ClaudeCliProvider::from_lookup(|name| match name {
+            "EPISCIENCE_CLAUDE_BIN" => Some(binary.to_string()),
+            "EPISCIENCE_LLM_MODEL" => model.map(str::to_string),
+            _ => None,
+        })
+    }
+
     #[test]
     fn model_name_reflects_override() {
-        std::env::set_var("EPISCIENCE_LLM_MODEL", "claude-opus-4-8");
-        let p = ClaudeCliProvider::from_env();
+        let p = provider_from_vars("claude", Some("claude-opus-4-8"));
         assert_eq!(p.model_name(), "claude-opus-4-8");
-        std::env::remove_var("EPISCIENCE_LLM_MODEL");
     }
 
     /// Create `path` as an owner-only executable script holding `body`,
@@ -1632,15 +1641,24 @@ mod tests {
     /// working directory, then prints a success envelope. Exercises the real
     /// spawn path (no network, no real CLI).
     #[cfg(unix)]
-    async fn spawn_recorded(model: Option<&str>) -> Spawned {
-        spawn_recorded_with(model, None).await
+    async fn spawn_recorded(model: &str) -> Spawned {
+        spawn_recorded_with(|bin| test_provider(bin, model), None).await
     }
 
-    /// [`spawn_recorded`], through `complete_json_schema` when `schema` is
-    /// `Some`.
+    /// A provider over `binary` with a 30 s timeout.
+    fn test_provider(binary: &str, model: &str) -> ClaudeCliProvider {
+        ClaudeCliProvider {
+            binary: binary.to_string(),
+            model: model.to_string(),
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// [`spawn_recorded`] for the provider `make` builds over the fake's path,
+    /// through `complete_json_schema` when `schema` is `Some`.
     #[cfg(unix)]
     async fn spawn_recorded_with(
-        model: Option<&str>,
+        make: impl FnOnce(&str) -> ClaudeCliProvider,
         schema: Option<&serde_json::Value>,
     ) -> Spawned {
         let rec = tempfile::tempdir().expect("record dir");
@@ -1657,11 +1675,7 @@ mod tests {
             ),
         );
 
-        let provider = ClaudeCliProvider {
-            binary: script.display().to_string(),
-            model: model.map(str::to_string),
-            timeout: Duration::from_secs(30),
-        };
+        let provider = make(&script.display().to_string());
         let v = match schema {
             Some(schema) => {
                 provider
@@ -1714,7 +1728,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_isolates_the_cli_from_operator_settings_and_mcp() {
-        let s = spawn_recorded(None).await;
+        let s = spawn_recorded("m").await;
         assert!(
             s.argv.iter().any(|a| a == "--strict-mcp-config"),
             "argv must carry --strict-mcp-config so no MCP server (claude.ai connectors included) loads; argv: {:?}",
@@ -1741,12 +1755,38 @@ mod tests {
         );
     }
 
-    /// An `EPISCIENCE_LLM_MODEL` override adds `--model` and must not displace
-    /// any isolation flag.
+    /// The child's `--model` for `EPISCIENCE_LLM_MODEL` unset, empty and
+    /// explicit, read from the argv a real child received. Unset or empty must
+    /// name the default itself: with no `--model` the CLI would pick.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_cli_argv_names_the_default_model_unless_one_is_configured() {
+        for (configured, expected) in [
+            (None, "claude-sonnet-5-6"),
+            (Some(""), "claude-sonnet-5-6"),
+            (Some("claude-opus-4-8"), "claude-opus-4-8"),
+        ] {
+            let s = spawn_recorded_with(|bin| provider_from_vars(bin, configured), None).await;
+            assert_eq!(
+                value_after(&s.argv, "--model"),
+                Some(expected),
+                "EPISCIENCE_LLM_MODEL={configured:?}; argv: {:?}",
+                s.argv
+            );
+            assert_eq!(
+                s.argv.iter().filter(|a| *a == "--model").count(),
+                1,
+                "argv: {:?}",
+                s.argv
+            );
+        }
+    }
+
+    /// The `--model` selector must not displace any isolation flag.
     #[cfg(unix)]
     #[tokio::test]
     async fn model_override_keeps_every_isolation_flag() {
-        let s = spawn_recorded(Some("claude-opus-4-8")).await;
+        let s = spawn_recorded("claude-opus-4-8").await;
         assert_eq!(value_after(&s.argv, "--model"), Some("claude-opus-4-8"));
         assert!(
             s.argv.iter().any(|a| a == "--strict-mcp-config"),
@@ -1787,7 +1827,7 @@ mod tests {
             "properties": { "title": { "type": "string" } },
             "required": ["title"]
         });
-        let s = spawn_recorded_with(Some("m"), Some(&schema)).await;
+        let s = spawn_recorded_with(|bin| test_provider(bin, "m"), Some(&schema)).await;
         let passed = value_after(&s.argv, "--json-schema")
             .unwrap_or_else(|| panic!("argv must carry --json-schema; argv: {:?}", s.argv));
         assert_eq!(
@@ -1807,7 +1847,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn complete_json_passes_no_json_schema_flag() {
-        let s = spawn_recorded(None).await;
+        let s = spawn_recorded("m").await;
         assert!(
             !s.argv.iter().any(|a| a.starts_with("--json-schema")),
             "argv: {:?}",
@@ -1822,7 +1862,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn spawn_runs_from_a_private_working_directory() {
-        let s = spawn_recorded(None).await;
+        let s = spawn_recorded("m").await;
         let service_cwd = std::env::current_dir()
             .and_then(|p| p.canonicalize())
             .expect("test cwd");
@@ -1869,7 +1909,7 @@ mod tests {
 
         let provider = ClaudeCliProvider {
             binary: relative.clone(),
-            model: None,
+            model: "m".to_string(),
             timeout: Duration::from_secs(30),
         };
         assert!(
@@ -1899,7 +1939,7 @@ mod tests {
 
         let provider = ClaudeCliProvider {
             binary: script.display().to_string(),
-            model: None,
+            model: "m".to_string(),
             timeout: Duration::from_secs(1),
         };
         let err = provider
@@ -1938,8 +1978,8 @@ mod tests {
 
     // ── The model the CLI resolved (B71 phase 2) ─────────────────────────
     //
-    // `--model` may be an alias (`opus`) or absent (the CLI's default), so
-    // the configured string does not say which model ran. The envelope's
+    // `--model` may be an alias (`opus`), so the configured string does not
+    // say which model ran. The envelope's
     // `modelUsage` does: its key is the resolved model id.
 
     /// The model a single-model envelope reports, under its plain id even
@@ -1981,31 +2021,23 @@ mod tests {
     /// A provider over a fake `claude` that prints whatever envelope is in
     /// `<dir>/envelope` at the time of each call.
     #[cfg(unix)]
-    fn envelope_replaying_provider(
-        dir: &std::path::Path,
-        model: Option<&str>,
-    ) -> ClaudeCliProvider {
+    fn envelope_replaying_provider(dir: &std::path::Path, model: &str) -> ClaudeCliProvider {
         let script = dir.join("fake-claude");
         write_fake_claude(
             &script,
             &format!("#!/bin/sh\ncat '{}/envelope'\n", dir.display()),
         );
-        ClaudeCliProvider {
-            binary: script.display().to_string(),
-            model: model.map(str::to_string),
-            timeout: Duration::from_secs(30),
-        }
+        test_provider(&script.display().to_string(), model)
     }
 
     /// After a call, the attempt's `model_name` (what the synthesis row
     /// records as `llm_model`) is the model the CLI reported, not the
-    /// `claude-cli` placeholder and not a `--model` alias. Before any call it
-    /// is the configured selector, else the placeholder, and the provider
-    /// itself always names that: it keeps no resolved model.
+    /// `--model` selector. Before any call it is that selector, and the
+    /// provider itself always names that: it keeps no resolved model.
     #[cfg(unix)]
     #[tokio::test]
     async fn model_name_reports_the_model_the_cli_resolved() {
-        for (configured, before) in [(None, "claude-cli"), (Some("opus"), "opus")] {
+        for configured in ["claude-sonnet-5-6", "opus"] {
             let dir = tempfile::tempdir().expect("fake dir");
             std::fs::write(
                 dir.path().join("envelope"),
@@ -2014,7 +2046,7 @@ mod tests {
             .expect("write envelope");
             let p = std::sync::Arc::new(envelope_replaying_provider(dir.path(), configured));
             let a = attempt(&p);
-            assert_eq!(a.model_name(), before, "before any call ({configured:?})");
+            assert_eq!(a.model_name(), configured, "before any call");
             let v = a.complete_json("Summarize.").await.expect("a normal call");
             assert_eq!(v, serde_json::json!({"ok": true}));
             assert_eq!(
@@ -2042,7 +2074,7 @@ mod tests {
             );
             assert_eq!(
                 p.model_name(),
-                before,
+                configured,
                 "the shared provider keeps no resolved model ({configured:?})"
             );
         }
@@ -2060,7 +2092,7 @@ mod tests {
     async fn model_name_keeps_the_last_resolved_model_across_calls() {
         let dir = tempfile::tempdir().expect("fake dir");
         let envelope = dir.path().join("envelope");
-        let p = std::sync::Arc::new(envelope_replaying_provider(dir.path(), None));
+        let p = std::sync::Arc::new(envelope_replaying_provider(dir.path(), "opus"));
         let a = attempt(&p);
 
         std::fs::write(
@@ -2154,11 +2186,7 @@ mod tests {
             success_envelope_with_usage("{\"ok\":true}", &["claude-sonnet-4-6"]),
         )
         .expect("write envelope b");
-        std::sync::Arc::new(ClaudeCliProvider {
-            binary: script.display().to_string(),
-            model: Some("opus".to_string()),
-            timeout: Duration::from_secs(30),
-        })
+        std::sync::Arc::new(test_provider(&script.display().to_string(), "opus"))
     }
 
     // The model a synthesis attempt records (`llm_model`, read through the
@@ -2238,7 +2266,7 @@ mod tests {
     async fn schema_call_rejects_leaked_tool_call_markup_then_accepts_a_clean_answer() {
         let dir = tempfile::tempdir().expect("fake dir");
         let envelope = dir.path().join("envelope");
-        let p = envelope_replaying_provider(dir.path(), None);
+        let p = envelope_replaying_provider(dir.path(), "opus");
         let schema = episcience_db::synthesis::llm_schema::narration_schema();
         let cite = "[0190a3c4-1111-7000-8000-000000000001]";
 
