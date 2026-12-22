@@ -32,7 +32,7 @@ pub fn upload_body_limit(max_upload_bytes: usize) -> DefaultBodyLimit {
     DefaultBodyLimit::max(max_upload_bytes.saturating_add(MULTIPART_OVERHEAD_BYTES))
 }
 
-fn stage_error(e: BlobStageError) -> ApiError {
+pub(crate) fn stage_error(e: BlobStageError) -> ApiError {
     match e {
         BlobStageError::TooLarge { .. } => ApiError::Validation(e.to_string()),
         BlobStageError::HashMismatch { .. } => ApiError::Conflict(e.to_string()),

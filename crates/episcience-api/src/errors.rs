@@ -27,6 +27,8 @@ pub enum ApiError {
     /// 409: the request contradicts itself or the stored state (an upload
     /// whose bytes do not match its declared hash).
     Conflict(String),
+    /// 408: the request's body did not arrive in time.
+    RequestTimeout(String),
 }
 
 impl IntoResponse for ApiError {
@@ -46,6 +48,7 @@ impl IntoResponse for ApiError {
             ApiError::ServiceUnavailable(msg) => (StatusCode::SERVICE_UNAVAILABLE, msg),
             ApiError::Gone(msg) => (StatusCode::GONE, msg),
             ApiError::Conflict(msg) => (StatusCode::CONFLICT, msg),
+            ApiError::RequestTimeout(msg) => (StatusCode::REQUEST_TIMEOUT, msg),
         };
         let body = axum::Json(json!({ "error": message }));
         (status, body).into_response()

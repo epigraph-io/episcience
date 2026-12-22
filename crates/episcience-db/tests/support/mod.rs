@@ -798,7 +798,7 @@ impl Policy {
 /// `(table, policy, command, permissive, USING, WITH CHECK)` as read.
 type PolicyRow = (String, String, String, bool, Option<String>, Option<String>);
 
-/// Every policy on the 14 EpiScience tables.
+/// Every policy on the 15 EpiScience tables.
 pub async fn policies(pool: &PgPool) -> Vec<Policy> {
     let rows: Vec<PolicyRow> = sqlx::query_as(
         "SELECT c.relname::text, p.polname::text, p.polcmd::text, p.polpermissive, \

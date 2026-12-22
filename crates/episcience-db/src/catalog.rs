@@ -8,7 +8,7 @@
 //!   role, with `search_path` pinned and EXECUTE held by exactly its one
 //!   EpiScience role; no trigger on an EpiScience table runs a definer other
 //!   than the statement-level propagation (R5b: row guards are INVOKER).
-//! - [`row_security_findings`]: row security is enabled AND forced on all 14
+//! - [`row_security_findings`]: row security is enabled AND forced on all 15
 //!   tables.
 //! - [`grant_findings`]: the table ACLs are exactly the grant matrix (only
 //!   the owner, the kernel application role on the kept-SELECT set,
@@ -16,7 +16,7 @@
 //!   ledger schema grants nothing beyond its owner.
 //! - [`sentinel_findings`]: no EpiScience row is owned by the kernel's world
 //!   or seed sentinel group.
-//! - [`policy_findings`]: the policies are exactly 5036's set (table, name,
+//! - [`policy_findings`]: the policies are exactly 5036's set plus 5045's (table, name,
 //!   command, permissive or RESTRICTIVE, for PUBLIC), every expression opens
 //!   with the two bypass arms, carries no world arm and calls no function
 //!   outside the contract-v1 session helpers, and EVERY policy's USING and
@@ -56,7 +56,7 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 11] = [
+pub const DEFINERS: [Definer; 12] = [
     Definer {
         signature: "episcience_members_all_public(text,uuid)",
         execute: Some("episcience_rw"),
@@ -71,6 +71,10 @@ pub const DEFINERS: [Definer; 11] = [
     },
     Definer {
         signature: "episcience_propagate_parent_tenancy()",
+        execute: None,
+    },
+    Definer {
+        signature: "episcience_propagate_blob_tenancy()",
         execute: None,
     },
     Definer {
@@ -103,9 +107,13 @@ pub const DEFINERS: [Definer; 11] = [
     },
 ];
 
-/// The trigger function that is the one definer a trigger may run, and only
-/// from an AFTER ... FOR EACH STATEMENT trigger.
-pub const PROPAGATION: &str = "episcience_propagate_parent_tenancy";
+/// The trigger functions that are the only definers a trigger may run, and
+/// only from an AFTER ... FOR EACH STATEMENT trigger: a synthesis' or sample's
+/// pair to its children (5035), a blob's pair to its claim links (5045).
+pub const PROPAGATIONS: [&str; 2] = [
+    "episcience_propagate_parent_tenancy",
+    "episcience_propagate_blob_tenancy",
+];
 
 /// The role every definer is owned by.
 pub const DEFINER_OWNER: &str = "epigraph_maintenance";
@@ -114,7 +122,7 @@ pub const DEFINER_OWNER: &str = "epigraph_maintenance";
 pub const PINNED_SEARCH_PATH: &str = "search_path=public, pg_temp";
 
 /// The ownership tables whose rows the application reads and writes in full.
-pub const OWNERSHIP_TABLES: [&str; 10] = [
+pub const OWNERSHIP_TABLES: [&str; 11] = [
     "syntheses",
     "synthesis_clusters",
     "synthesis_embeddings",
@@ -125,6 +133,7 @@ pub const OWNERSHIP_TABLES: [&str; 10] = [
     "sample_claims",
     "protocols",
     "blobs",
+    "blob_claims",
 ];
 
 /// Read and append only for the application (their updates are definers').
@@ -265,7 +274,7 @@ pub async fn definer_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
     for r in &trig {
         let (rel, tg, f): (String, String, String) = (r.get("rel"), r.get("tg"), r.get("fn"));
         let (per_row, before): (bool, bool) = (r.get("per_row"), r.get("before"));
-        if f != PROPAGATION || per_row || before {
+        if !PROPAGATIONS.contains(&f.as_str()) || per_row || before {
             out.push(format!(
                 "R5b: trigger {tg} on {rel} runs the SECURITY DEFINER {f} (only the statement-level AFTER propagation may)"
             ));
@@ -274,7 +283,7 @@ pub async fn definer_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
     Ok(out)
 }
 
-/// Row security enabled and forced on all 14 tables.
+/// Row security enabled and forced on all 15 tables.
 pub async fn row_security_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String, bool, bool)> = sqlx::query_as(
         "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity \
@@ -358,7 +367,7 @@ pub async fn grant_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx
 }
 
 /// The 12 tables that carry the ownership pair.
-pub const TENANCY_TABLES: [&str; 12] = [
+pub const TENANCY_TABLES: [&str; 13] = [
     "syntheses",
     "synthesis_clusters",
     "synthesis_embeddings",
@@ -370,6 +379,7 @@ pub const TENANCY_TABLES: [&str; 12] = [
     "sample_claims",
     "protocols",
     "blobs",
+    "blob_claims",
     "countersignatures",
 ];
 
@@ -408,9 +418,10 @@ pub const POLICY_HELPERS: [&str; 5] = [
 
 /// The tables whose rows cite a claim: each carries a RESTRICTIVE
 /// `<t>_claim_visible` policy.
-pub const CLAIM_VISIBLE_TABLES: [&str; 4] = [
+pub const CLAIM_VISIBLE_TABLES: [&str; 5] = [
     "synthesis_claim_membership",
     "sample_claims",
+    "blob_claims",
     "countersignatures",
     "synthesis_provo_edges",
 ];
@@ -419,7 +430,7 @@ pub const CLAIM_VISIBLE_TABLES: [&str; 4] = [
 /// permissive.
 pub type ExpectedPolicy = (String, String, char, bool);
 
-/// 5036's policy set, derived from the table classes.
+/// The policy set of 5036 and 5045, derived from the table classes.
 pub fn expected_policies() -> BTreeSet<ExpectedPolicy> {
     let mut out = BTreeSet::new();
     let mut add = |t: &str, suffix: &str, cmd: char, permissive: bool| {
@@ -764,10 +775,10 @@ pub async fn findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
 mod tests {
     use super::*;
 
-    /// The three privilege classes partition the 14 tables. Kills: a table
+    /// The three privilege classes partition the 15 tables. Kills: a table
     /// dropped from (or listed twice in) the matrix.
     #[test]
-    fn the_privilege_classes_partition_the_fourteen_tables() {
+    fn the_privilege_classes_partition_the_fifteen_tables() {
         let mut all: Vec<&str> = OWNERSHIP_TABLES
             .iter()
             .chain(APPEND_TABLES.iter())
@@ -784,13 +795,13 @@ mod tests {
         assert_eq!(tenancy.len() + frozen.len(), EPISCIENCE_TABLES.len());
     }
 
-    /// 44 policies (brief 7.2): three per ownership table, four per append
+    /// 48 policies (brief 7.2, plus `blob_claims`): three per ownership table, four per append
     /// table, one per frozen table, one claim-visibility per citing table.
     /// Kills: a class dropped from or duplicated in the expected set.
     #[test]
-    fn the_expected_policy_set_is_the_forty_four() {
+    fn the_expected_policy_set_is_the_forty_eight() {
         let p = expected_policies();
-        assert_eq!(p.len(), 44);
+        assert_eq!(p.len(), 48);
         assert!(p.contains(&(
             "synthesis_jobs".into(),
             "synthesis_jobs_bypass_update".into(),

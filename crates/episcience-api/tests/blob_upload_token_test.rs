@@ -70,6 +70,7 @@ async fn rest(pool: &PgPool, blob_dir: &Path) -> TestServer {
     TestServer::new(episcience_api::create_router_with_uploads(
         state,
         Some(key()),
+        None,
     ))
     .expect("build TestServer")
 }
@@ -101,6 +102,8 @@ async fn as_caller(server: &EpiscienceServer, agent: Uuid) -> Extensions {
                 owner_id: None,
                 client_type: "human".to_string(),
                 scopes: vec!["claims:read".to_string(), "claims:write".to_string()],
+                token_jti: None,
+                token_exp: None,
             },
         )
         .await
@@ -462,6 +465,7 @@ async fn the_size_cap_is_max_upload_bytes_not_axums_default() {
     let server = TestServer::new(episcience_api::create_router_with_uploads(
         state,
         Some(key()),
+        None,
     ))
     .unwrap();
     let h1 = principal(&db.admin, "h1").await;

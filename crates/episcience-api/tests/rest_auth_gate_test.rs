@@ -151,14 +151,15 @@ async fn rest_refuses_wrong_or_missing_iss_aud_and_expired_tokens() {
     }
 }
 
-/// The tables a REST write can touch: EpiScience's 16 tables plus the kernel
+/// The tables a REST write can touch: EpiScience's 17 tables plus the kernel
 /// `claims` table (observations create claims). These are every target of an
 /// `INSERT` / `UPDATE` / `DELETE` in `episcience-db/src` and
-/// `episcience-api/src`, plus the rest of the 16. Kernel tables outside this
+/// `episcience-api/src`, plus the rest of the 17. Kernel tables outside this
 /// set are NOT counted: in CI a kernel sidecar shares the database and runs a
 /// scheduled background job, so their counts can move for reasons unrelated
 /// to this test.
-const WRITE_SURFACE: [&str; 17] = [
+const WRITE_SURFACE: [&str; 18] = [
+    "blob_claims",
     "blobs",
     "countersignatures",
     "episcience_worker_state",
@@ -216,7 +217,7 @@ async fn seed_sample(pool: &PgPool, prepared_by: Uuid) -> Uuid {
 
 // T-A2. A valid token with no `agent_id` is refused with `principal_required`
 // on EVERY REST write route, and no row changes in any table a REST write can
-// touch (exact counts of the 16 EpiScience tables and `claims`, before and
+// touch (exact counts of the 17 EpiScience tables and `claims`, before and
 // after). `sub` is set to a REAL agent that
 // owns the sample and synthesis the routes target, so a `sub` fallback (the
 // removed `unwrap_or(claims.sub)`) would pass ownership checks and write.

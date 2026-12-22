@@ -43,6 +43,12 @@ pub struct AuthContext {
     pub owner_id: Option<Uuid>,
     pub client_type: String,
     pub scopes: Vec<String>,
+    /// The access token's `jti`, named by what is issued under it (a figure
+    /// upload token).
+    pub token_jti: Option<Uuid>,
+    /// The access token's expiry (Unix seconds): nothing issued under it
+    /// lives longer.
+    pub token_exp: Option<i64>,
 }
 
 impl AuthContext {
@@ -56,6 +62,8 @@ impl AuthContext {
             owner_id: claims.owner_id,
             client_type: claims.client_type.clone(),
             scopes: claims.scopes.clone(),
+            token_jti: Some(claims.jti),
+            token_exp: Some(claims.exp),
         })
     }
 

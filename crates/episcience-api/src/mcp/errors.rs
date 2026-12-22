@@ -41,6 +41,7 @@ pub fn from_api(e: crate::errors::ApiError) -> McpError {
         | ApiError::Forbidden(m)
         | ApiError::Gone(m)
         | ApiError::Conflict(m)
+        | ApiError::RequestTimeout(m)
         | ApiError::Unauthorized(m) => invalid_params(m),
         ApiError::Internal(m) | ApiError::ServiceUnavailable(m) => internal_error(m),
     }

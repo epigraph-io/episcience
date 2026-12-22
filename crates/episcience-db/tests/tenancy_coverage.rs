@@ -1,5 +1,5 @@
 //! R1: every EpiScience relation is covered by the tenancy model, and the
-//! set of EpiScience relations is exactly the 14.
+//! set of EpiScience relations is exactly the 15.
 //!
 //! - The relations the EpiScience migrations add (a clone of the full
 //!   template minus a clone of the kernel-only template, both built by the
@@ -210,12 +210,12 @@ async fn coverage_findings(pool: &PgPool) -> Vec<String> {
     out
 }
 
-/// The EpiScience migrations add exactly the 14 tables; the kernel owns
+/// The EpiScience migrations add exactly the 15 tables; the kernel owns
 /// `experiments` / `experiment_results`. Kills: a table created by a future
 /// EpiScience migration without being added to the model (it would appear
 /// here and nowhere else).
 #[tokio::test]
-async fn the_episcience_relations_are_exactly_the_fourteen() {
+async fn the_episcience_relations_are_exactly_the_fifteen() {
     let full = TestDb::fresh().await;
     let kernel = TestDb::fresh_kernel_only().await;
     let all = relations(&full.admin).await;

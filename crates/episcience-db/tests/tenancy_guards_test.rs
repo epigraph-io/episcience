@@ -1076,7 +1076,7 @@ async fn no_before_row_guard_is_a_definer() {
         definers.is_empty(),
         "BEFORE ROW definer guards: {definers:?}"
     );
-    // The one definer trigger is the statement-level propagation.
+    // The only definer triggers are the statement-level propagations.
     let prop: Vec<(String, bool)> = sqlx::query_as(
         "SELECT c.relname::text, p.prosecdef FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
            JOIN pg_proc p ON p.oid = t.tgfoid WHERE t.tgname = 'tenancy_90_propagate' ORDER BY 1",
@@ -1087,6 +1087,7 @@ async fn no_before_row_guard_is_a_definer() {
     assert_eq!(
         prop,
         vec![
+            ("blobs".to_string(), true),
             ("samples".to_string(), true),
             ("syntheses".to_string(), true)
         ]
@@ -1132,10 +1133,14 @@ async fn the_5035_undo_script_reverts_and_5035_reapplies() {
         .await
         .unwrap();
     assert_eq!(n, 1, "the sweep ran and wrote its event");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5045-undo.sql"))
+        .execute(&db.admin)
+        .await
+        .expect("5045 is undone first");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5043-undo.sql"))
         .execute(&db.admin)
         .await
-        .expect("5043 is undone first");
+        .expect("5043 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5042-undo.sql"))
         .execute(&db.admin)
         .await
@@ -1966,7 +1971,7 @@ async fn a_rows_parent_prerequisites_and_claim_are_fixed_at_insert() {
     .await
     .unwrap();
     assert_eq!(
-        pinned, 12,
+        pinned, 13,
         "every table with a parent, prerequisite or claim column"
     );
 
@@ -2285,10 +2290,14 @@ async fn the_rollback_leaves_values_the_previous_binary_decodes() {
         sqlx::raw_sql(vocab).execute(a).await.is_err(),
         "the vocabulary script refuses while 5035 is applied"
     );
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5045-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5045 is undone first");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5043-undo.sql"))
         .execute(a)
         .await
-        .expect("5043 is undone first");
+        .expect("5043 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5042-undo.sql"))
         .execute(a)
         .await

@@ -172,19 +172,20 @@ async fn public_claim(a: &PgPool, author: &Principal) -> Uuid {
 }
 
 /// The rows a session inserts in the write matrix. `owner` is the declared
-/// owner of the roots and the attestation; the derived rows name `synthesis`
-/// or `sample` as their parent and take its pair.
+/// owner of the roots and the attestation; the derived rows name `synthesis`,
+/// `sample` or `blob` as their parent and take its pair.
 struct Targets {
     owner: Uuid,
     synthesis: Uuid,
     sample: Uuid,
+    blob: Uuid,
     claim: Uuid,
 }
 
 /// Every EpiScience write a session can attempt, by table: roots (declared),
 /// the attestation (declared), and the derived rows (their pair comes from
 /// the parent). The job row acts as the session principal (forced).
-const WRITE_CASES: [&str; 13] = [
+const WRITE_CASES: [&str; 14] = [
     "syntheses",
     "samples",
     "protocols",
@@ -198,6 +199,7 @@ const WRITE_CASES: [&str; 13] = [
     "synthesis_jobs",
     "sample_claims",
     "blobs on a sample",
+    "blob_claims",
 ];
 
 async fn try_insert(
@@ -281,6 +283,13 @@ async fn try_insert(
         )
         .bind(who)
         .bind(t.sample),
+        "blob_claims" => sqlx::query(
+            "INSERT INTO blob_claims (blob_id, claim_id, relation, attached_by) \
+             VALUES ($1, $2, 'illustrates', $3)",
+        )
+        .bind(t.blob)
+        .bind(t.claim)
+        .bind(who),
         other => panic!("unknown case {other}"),
     };
     q.execute(&mut *conn).await
@@ -304,6 +313,7 @@ async fn a_reader_cannot_write_into_a_group_it_can_read() {
         owner: c.t,
         synthesis: admin_synthesis(a, c.h1.agent, "group", c.t).await,
         sample: admin_sample(a, c.h1.agent, "group", c.t).await,
+        blob: admin_blob(a, c.h1.agent, "group", c.t).await,
         claim: public_claim(a, &c.h1).await,
     };
     let vr = viewer_of(a, c.r.agent).await;
@@ -851,6 +861,7 @@ async fn a_widening_moves_every_child_including_the_job_the_app_cannot_update() 
         owner: c.h1.personal_group,
         synthesis: s,
         sample: Uuid::nil(),
+        blob: Uuid::nil(),
         claim,
     };
     let mut tx = c.app.begin_as(&v1).await.unwrap();
@@ -1039,7 +1050,7 @@ async fn rows_citing_a_claim_disappear_when_the_claim_narrows() {
 ///   false for H2's: it reads `syntheses` under the policies, through the
 ///   kept-SELECT grant;
 /// - SELECT is refused on every other EpiScience table, and INSERT, UPDATE
-///   and DELETE on all 14 (permission denied, not row security).
+///   and DELETE on all 15 (permission denied, not row security).
 ///
 /// The throwaway role is dropped before any assertion. Kills: the kernel app
 /// role keeping a write on any table (a REVOKE removed), SELECT on a table

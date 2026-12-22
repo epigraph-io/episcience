@@ -2,8 +2,8 @@
 //! `has_function_privilege` / `has_schema_privilege` answer it (membership
 //! included):
 //! - {kernel app role, `episcience_rw`, `episcience_queue`,
-//!   `episcience_maint_ops`, kernel maintenance, PUBLIC} x the 16 tables x
-//!   {S, I, U, D}: brief 7.5 for the 14 (the kept-SELECT set computed from
+//!   `episcience_maint_ops`, kernel maintenance, PUBLIC} x the 17 tables x
+//!   {S, I, U, D}: brief 7.5 for the 15 (the kept-SELECT set computed from
 //!   the kernel's entity registry, as 5036 computes it); the two kernel-owned
 //!   tables exactly as the kernel-only schema has them (untouched);
 //! - every `episcience_*` function: a definer only by its one role (and its

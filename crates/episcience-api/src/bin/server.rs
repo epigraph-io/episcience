@@ -80,6 +80,13 @@ async fn main() {
         episcience_api::config::env_value(episcience_api::auth::upload_token::UPLOAD_TOKEN_KEY_VAR),
     )
     .unwrap_or_else(|e| refuse(e));
+    // The figure upload route, which takes no access token: on only with its
+    // own key, whatever the blob upload key is.
+    let figure_tokens = episcience_api::auth::upload_token::FigureTokenKey::from_env_value(
+        episcience_api::config::env_value(episcience_api::auth::upload_token::FIGURE_TOKEN_KEY_VAR),
+        upload_tokens.as_ref(),
+    )
+    .unwrap_or_else(|e| refuse(e));
 
     let database_url = episcience_api::config::request_database_url(
         "episcience-server",
@@ -156,7 +163,12 @@ async fn main() {
         "out-of-band blob upload ({})",
         episcience_api::auth::upload_token::UPLOAD_TOKEN_KEY_VAR
     );
-    let app = episcience_api::create_router_with_uploads(state, upload_tokens);
+    tracing::info!(
+        enabled = figure_tokens.is_some(),
+        "figure upload without an access token ({})",
+        episcience_api::auth::upload_token::FIGURE_TOKEN_KEY_VAR
+    );
+    let app = episcience_api::create_router_with_uploads(state, upload_tokens, figure_tokens);
 
     tracing::info!("EpiScience ELN server listening on {}", addr);
     tracing::info!("Health check: http://{}/health", addr);
