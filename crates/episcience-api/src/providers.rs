@@ -45,8 +45,8 @@ pub fn llm_from_env() -> Arc<dyn LlmProvider> {
 fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider> {
     // ─── LLM client ───────────────────────────────────────────────────────────
     //
-    // Default to MockLlmClient unless explicitly opted into Anthropic AND an
-    // API key is present. Mock errors are loud and deterministic, which beats
+    // Default to MockLlmClient unless explicitly opted into a real mode whose
+    // CLI (`claude_cli`) or API key (`anthropic`) is present. Mock errors are loud and deterministic, which beats
     // a misconfigured production client silently rotating retries.
     let llm_mode = var("EPISCIENCE_LLM_MODE").unwrap_or_default();
     let anthropic_key = var("ANTHROPIC_API_KEY").unwrap_or_default();
@@ -94,7 +94,7 @@ fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider>
         _ => {
             tracing::info!(
                 "Using MockLlmClient for synthesis LLM \
-             (set EPISCIENCE_LLM_MODE=anthropic + ANTHROPIC_API_KEY for real LLM)"
+             (set EPISCIENCE_LLM_MODE=claude_cli for a real LLM)"
             );
             Arc::new(MockLlmClient::new())
         }
