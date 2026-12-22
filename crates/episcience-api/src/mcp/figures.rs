@@ -25,8 +25,8 @@ use crate::auth::upload_token::{
     UploadTokenKey,
 };
 use crate::figures::{
-    check_source, check_stored_file, figure_blob_id, link_all, new_file_ownership, FileView,
-    LinkView,
+    check_source, check_stored_file, figure_blob_id, link_all, new_file_ownership, FileLinks,
+    FileView, LinkView,
 };
 use crate::mcp::errors::{from_api, internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::{from_refusal, EpiscienceServer};
@@ -200,13 +200,28 @@ struct Checked {
 enum ReadyFile {
     /// Already stored, with its SHA-256 when known.
     Stored(Box<BlobRef>, Option<[u8; 32]>),
-    Inline(Vec<u8>, Ownership),
+    /// To be stored now, under `blob_id`.
+    Inline {
+        bytes: Vec<u8>,
+        sha256: [u8; 32],
+        blob_id: Uuid,
+        owner: Ownership,
+    },
     /// In the token: stored and linked at its PUT.
     Awaited {
         blob_id: Uuid,
         sha256: String,
         file: FileView,
     },
+}
+
+impl ReadyFile {
+    fn blob_id(&self) -> Uuid {
+        match self {
+            Self::Stored(blob, _) => blob.id,
+            Self::Inline { blob_id, .. } | Self::Awaited { blob_id, .. } => *blob_id,
+        }
+    }
 }
 
 struct Ready {
@@ -419,7 +434,15 @@ pub async fn handle(
                             },
                         }
                     }
-                    Source::Inline(bytes) => ReadyFile::Inline(bytes, owner),
+                    Source::Inline(bytes) => {
+                        let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+                        ReadyFile::Inline {
+                            blob_id: figure_blob_id(auth.agent_id, &owner, &sha256),
+                            bytes,
+                            sha256,
+                            owner,
+                        }
+                    }
                     Source::Stored(_) => {
                         return Err(internal_error("a stored blob is matched above"))
                     }
@@ -459,29 +482,42 @@ pub async fn handle(
         }
     };
 
-    let mut results = Vec::with_capacity(ready.len());
-    for (index, figure) in ready.into_iter().enumerate() {
+    // Files are stored in blob_id order, and only then linked, also in a fixed
+    // order (`link_all`): two calls with the same files in another order wait
+    // for one another instead of deadlocking.
+    let mut order: Vec<usize> = (0..ready.len()).collect();
+    order.sort_by_key(|&i| ready[i].file.blob_id());
+    let mut results: Vec<Option<FigureResult>> = (0..ready.len()).map(|_| None).collect();
+    let mut attached = Vec::new();
+    for index in order {
         let at = |e: McpError| at_figure(index, e);
-        let (blob, sha256) = match figure.file {
+        let figure = &mut ready[index];
+        let (blob, sha256) = match &mut figure.file {
             ReadyFile::Awaited {
                 blob_id,
                 sha256,
                 file,
             } => {
-                results.push(FigureResult {
+                results[index] = Some(FigureResult {
                     index,
                     status: "awaiting_upload",
-                    blob_id,
+                    blob_id: *blob_id,
                     content_hash: None,
-                    sha256: Some(sha256),
-                    file,
+                    sha256: Some(std::mem::take(sha256)),
+                    file: file.clone(),
                     links: Vec::new(),
                 });
                 continue;
             }
-            ReadyFile::Stored(blob, sha256) => (*blob, sha256),
-            ReadyFile::Inline(bytes, owner) => {
-                let sha256: [u8; 32] = Sha256::digest(&bytes).into();
+            ReadyFile::Stored(blob, sha256) => ((**blob).clone(), *sha256),
+            ReadyFile::Inline {
+                bytes,
+                sha256,
+                blob_id,
+                owner,
+            } => {
+                // Taken, so its memory is freed once the file is staged.
+                let bytes = std::mem::take(bytes);
                 let stage = |e| at(from_api(crate::routes::blobs::stage_error(e)));
                 let mut stager = BlobRepository::stager(&server.blob_dir, bytes.len())
                     .await
@@ -492,7 +528,7 @@ pub async fn handle(
                     &mut tx,
                     &server.blob_dir,
                     staged,
-                    figure_blob_id(auth.agent_id, &owner, &sha256),
+                    *blob_id,
                     viewer,
                     &figure.filename,
                     &figure.mime_type,
@@ -500,38 +536,42 @@ pub async fn handle(
                     None,
                     &[],
                     &serde_json::json!({}),
-                    owner,
+                    *owner,
                 )
                 .await
                 .map_err(|e| at(from_api(e.into())))?;
-                (blob, Some(sha256))
+                (blob, Some(*sha256))
             }
         };
-        let links = link_all(
-            &mut tx,
-            viewer,
-            auth.agent_id,
-            blob.id,
-            sha256.as_ref(),
-            &figure.origin,
-            &figure.links,
-        )
+        attached.push((index, blob, sha256));
+    }
+    let files: Vec<FileLinks<'_>> = attached
+        .iter()
+        .map(|(index, blob, sha256)| FileLinks {
+            blob_id: blob.id,
+            sha256: sha256.as_ref(),
+            source: &ready[*index].origin,
+            links: &ready[*index].links,
+        })
+        .collect();
+    let links = link_all(&mut tx, viewer, auth.agent_id, &files)
         .await
-        .map_err(|e| at(from_api(e)))?;
-        results.push(FigureResult {
-            index,
+        .map_err(|(file, e)| at_figure(attached[file].0, from_api(e)))?;
+    tx.commit().await.map_err(internal_error)?;
+    for ((index, blob, sha256), links) in attached.iter().zip(links) {
+        results[*index] = Some(FigureResult {
+            index: *index,
             status: "attached",
             blob_id: blob.id,
-            file: FileView::from(&blob),
+            file: FileView::from(blob),
             content_hash: Some(hex::encode(&blob.content_hash)),
             sha256: sha256.map(hex::encode),
             links,
         });
     }
-    tx.commit().await.map_err(internal_error)?;
 
     json_result(&AttachFigureResult {
-        figures: results,
+        figures: results.into_iter().flatten().collect(),
         upload,
     })
 }

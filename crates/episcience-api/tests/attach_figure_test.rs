@@ -1118,3 +1118,67 @@ async fn a_stalled_upload_ends_with_its_token() {
     assert!(reply.starts_with("HTTP/1.1 408"), "{reply}");
     assert_eq!((fx.count("blobs").await, fx.files()), (0, 0));
 }
+
+// Two concurrent calls with the same files, and with the same links of stored
+// files, in opposite orders both succeed; each answer keeps its caller's order.
+// Kills: files stored, or links written, in the caller's order (Postgres ends
+// one of the two calls as a deadlock); the answer in the order of writing.
+#[tokio::test]
+async fn opposite_order_batches_do_not_deadlock() {
+    const FILES: usize = 12;
+    let fx = setup().await;
+    let own = fx.h1.personal_group;
+    for round in 0..5 {
+        let claims = [
+            fx.public_claim(&fx.h1, own).await,
+            fx.public_claim(&fx.h1, own).await,
+        ];
+        let bytes: Vec<Vec<u8>> = (0..FILES)
+            .map(|i| format!("round {round} file {i}").into_bytes())
+            .collect();
+        let forth: Vec<FigureArg> = bytes.iter().map(|b| inline(b, &claims[..1])).collect();
+        let back: Vec<FigureArg> = forth.iter().rev().cloned().collect();
+        let (a, b) = tokio::join!(
+            fx.attach(fx.h1.agent, many(forth)),
+            fx.attach(fx.h1.agent, many(back))
+        );
+        let (a, b) = (a.expect("in order"), b.expect("in reverse"));
+        for i in 0..FILES {
+            let expected = json!(sha256_hex(&bytes[i]));
+            for file in [&a["figures"][i], &b["figures"][FILES - 1 - i]] {
+                assert_eq!(file["sha256"], expected);
+                assert_eq!(file["links"][0]["claim_id"], json!(claims[0]));
+            }
+            assert_eq!(b["figures"][i]["index"], json!(i));
+        }
+
+        // The files are stored now, so only the links can collide.
+        let claims = [
+            fx.public_claim(&fx.h1, own).await,
+            fx.public_claim(&fx.h1, own).await,
+        ];
+        let turned = [claims[1], claims[0]];
+        let stored = |i: usize, claims: &[Uuid]| FigureArg {
+            links: links(claims),
+            blob_id: Some(id_of(&a["figures"][i]["blob_id"])),
+            ..Default::default()
+        };
+        let forth = (0..FILES).map(|i| stored(i, &claims)).collect();
+        let back = (0..FILES).rev().map(|i| stored(i, &turned)).collect();
+        let (c, d) = tokio::join!(
+            fx.attach(fx.h1.agent, many(forth)),
+            fx.attach(fx.h1.agent, many(back))
+        );
+        let (c, d) = (c.expect("in order"), d.expect("in reverse"));
+        for i in 0..FILES {
+            for (figure, claims) in [
+                (&c["figures"][i], claims),
+                (&d["figures"][FILES - 1 - i], turned),
+            ] {
+                assert_eq!(figure["blob_id"], a["figures"][i]["blob_id"]);
+                assert_eq!(figure["links"][0]["claim_id"], json!(claims[0]));
+                assert_eq!(figure["links"][1]["claim_id"], json!(claims[1]));
+            }
+        }
+    }
+}

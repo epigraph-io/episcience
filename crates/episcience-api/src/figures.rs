@@ -274,56 +274,96 @@ pub fn figure_blob_id(agent: Uuid, owner: &Ownership, sha256: &[u8; 32]) -> Uuid
     uuid::Builder::from_random_bytes(id).into_uuid()
 }
 
-/// Link `blob_id` to each claim. A link already there is left as it is, and
+/// The links to write for one stored file.
+pub struct FileLinks<'a> {
+    pub blob_id: Uuid,
+    pub sha256: Option<&'a [u8; 32]>,
+    pub source: &'a FigureSource,
+    pub links: &'a [(Uuid, BlobClaimRelation)],
+}
+
+/// Link each file to its claims. A link already there is left as it is, and
 /// reported as it is.
+///
+/// The links are written in the order of their unique key, whatever the
+/// caller's order: two calls that write the same links wait for one another
+/// instead of deadlocking. The answer has the caller's order.
+///
+/// # Errors
+/// The position in `files` of the file that failed, and why.
 pub async fn link_all(
     conn: &mut PgConnection,
     viewer: &Viewer,
     agent: Uuid,
-    blob_id: Uuid,
-    sha256: Option<&[u8; 32]>,
-    source: &FigureSource,
-    links: &[(Uuid, BlobClaimRelation)],
-) -> Result<Vec<LinkView>, ApiError> {
-    let mut out = Vec::with_capacity(links.len());
-    for (claim_id, relation) in links {
-        let created = BlobClaimRepository::link(
-            &mut *conn,
-            &NewBlobClaim {
-                blob_id,
-                claim_id: *claim_id,
-                relation: *relation,
-                figure_label: source.figure_label.as_deref(),
-                source_page: source.source_page,
-                bounding_box: source.bounding_box,
-                source_url: source.source_url.as_deref(),
-                source_sha256: sha256,
-                attached_by: agent,
-            },
-        )
-        .await?;
-        let mut view = LinkView {
-            claim_id: *claim_id,
-            relation: *relation,
-            created,
-            figure_label: source.figure_label.clone(),
-            source_page: source.source_page,
-            bounding_box: source.bounding_box.map(|b| b.to_vec()),
-            source_url: source.source_url.clone(),
-        };
-        if !created {
-            let kept = BlobClaimRepository::get_readable(
-                &mut *conn, viewer, blob_id, *claim_id, *relation,
-            )
-            .await?;
-            view.figure_label = kept.figure_label;
-            view.source_page = kept.source_page;
-            view.bounding_box = kept.bounding_box;
-            view.source_url = kept.source_url;
-        }
-        out.push(view);
+    files: &[FileLinks<'_>],
+) -> Result<Vec<Vec<LinkView>>, (usize, ApiError)> {
+    let mut order: Vec<(usize, usize)> = files
+        .iter()
+        .enumerate()
+        .flat_map(|(f, file)| (0..file.links.len()).map(move |l| (f, l)))
+        .collect();
+    order.sort_by_key(|&(f, l)| {
+        let (claim, relation) = files[f].links[l];
+        (files[f].blob_id, claim, relation.as_str())
+    });
+    let mut views: Vec<Vec<Option<LinkView>>> =
+        files.iter().map(|f| vec![None; f.links.len()]).collect();
+    for (f, l) in order {
+        let (claim, relation) = files[f].links[l];
+        let view = link_one(&mut *conn, viewer, agent, &files[f], claim, relation)
+            .await
+            .map_err(|e| (f, e))?;
+        views[f][l] = Some(view);
     }
-    Ok(out)
+    Ok(views
+        .into_iter()
+        .map(|file| file.into_iter().flatten().collect())
+        .collect())
+}
+
+async fn link_one(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    agent: Uuid,
+    file: &FileLinks<'_>,
+    claim_id: Uuid,
+    relation: BlobClaimRelation,
+) -> Result<LinkView, ApiError> {
+    let source = file.source;
+    let created = BlobClaimRepository::link(
+        &mut *conn,
+        &NewBlobClaim {
+            blob_id: file.blob_id,
+            claim_id,
+            relation,
+            figure_label: source.figure_label.as_deref(),
+            source_page: source.source_page,
+            bounding_box: source.bounding_box,
+            source_url: source.source_url.as_deref(),
+            source_sha256: file.sha256,
+            attached_by: agent,
+        },
+    )
+    .await?;
+    let mut view = LinkView {
+        claim_id,
+        relation,
+        created,
+        figure_label: source.figure_label.clone(),
+        source_page: source.source_page,
+        bounding_box: source.bounding_box.map(|b| b.to_vec()),
+        source_url: source.source_url.clone(),
+    };
+    if !created {
+        let kept =
+            BlobClaimRepository::get_readable(&mut *conn, viewer, file.blob_id, claim_id, relation)
+                .await?;
+        view.figure_label = kept.figure_label;
+        view.source_page = kept.source_page;
+        view.bounding_box = kept.bounding_box;
+        view.source_url = kept.source_url;
+    }
+    Ok(view)
 }
 
 #[cfg(test)]
