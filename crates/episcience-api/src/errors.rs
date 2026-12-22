@@ -131,6 +131,7 @@ impl From<episcience_db::errors::DbError> for ApiError {
             episcience_db::errors::DbError::NotFound { entity, id } => {
                 ApiError::NotFound(format!("{entity} {id} not found"))
             }
+            episcience_db::errors::DbError::Conflict(msg) => ApiError::Conflict(msg),
             episcience_db::errors::DbError::Io(msg) => ApiError::Internal(msg),
             episcience_db::errors::DbError::Serialization(msg) => ApiError::Internal(msg),
             episcience_db::errors::DbError::TenancyRefused(msg) => {

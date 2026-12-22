@@ -265,6 +265,35 @@ async fn repeating_an_observation_is_idempotent_and_each_sample_has_its_own_evid
     assert_evidence(a, signer, &other, h.agent, second, &content).await;
 }
 
+/// The same evidence already stored without a signature: a repeat is a clear
+/// conflict on either surface and writes nothing. Kills: an internal error
+/// (REST 500), and answering with the unsigned row.
+#[tokio::test]
+async fn a_repeat_of_evidence_stored_unsigned_is_a_conflict() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let s = surfaces(a, true).await;
+    let h = principal(a, "h").await;
+    let sample = sample(a, &h, "public").await;
+    let content = format!("a faint yellow {}", Uuid::new_v4());
+    let (_, one) = s.rest_observe(h.agent, sample, &content).await;
+    let stripped =
+        sqlx::query("UPDATE evidence SET signature = NULL, signer_id = NULL WHERE id = $1")
+            .bind(id(&one, "evidence_id"))
+            .execute(a)
+            .await
+            .unwrap();
+    assert_eq!(stripped.rows_affected(), 1);
+    let before = totals(a).await;
+
+    let (status, body) = s.rest_observe(h.agent, sample, &content).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("without a signature"), "{body}");
+    let refused = s.mcp_observe(h.agent, sample, &content).await.unwrap_err();
+    assert!(refused.contains("without a signature"), "{refused}");
+    assert_eq!(totals(a).await, before);
+}
+
 /// Kills: falling back to an unsigned write when no key is configured.
 #[tokio::test]
 async fn without_a_signing_key_observations_are_refused_and_nothing_is_written() {

@@ -267,7 +267,8 @@ impl SampleRepository {
     ///
     /// # Errors
     /// [`DbError::TenancyRefused`] when the claim may not attach to the
-    /// sample; [`DbError::Constraint`] when the kernel stored a new claim
+    /// sample; [`DbError::Conflict`] when the same evidence is already stored
+    /// unsigned; [`DbError::Constraint`] when the kernel stored a new claim
     /// without its signature; otherwise the failing statement's error. Nothing
     /// is written on any error.
     pub async fn add_observation(
@@ -443,15 +444,24 @@ impl SampleRepository {
         .await
         {
             Ok(stored) => Ok(stored.id.into()),
-            Err(epigraph_db::DbError::DuplicateKey { .. }) => Ok(sqlx::query_scalar(
+            Err(epigraph_db::DbError::DuplicateKey { .. }) => sqlx::query_scalar(
                 "SELECT id FROM evidence \
                   WHERE claim_id = $1 AND content_hash = $2 AND signature IS NOT NULL \
                   ORDER BY created_at, id LIMIT 1",
             )
             .bind(claim_id)
             .bind(&digest[..])
-            .fetch_one(&mut *conn)
-            .await?),
+            .fetch_optional(&mut *conn)
+            .await?
+            // The kernel refuses a second row whether or not the first one is
+            // signed; an unsigned one is not passed off as this observation.
+            .ok_or_else(|| {
+                DbError::Conflict(
+                    "this observation is already stored without a signature, so it cannot be \
+                     recorded again"
+                        .into(),
+                )
+            }),
             Err(e) => Err(DbError::Kernel(e)),
         }
     }
