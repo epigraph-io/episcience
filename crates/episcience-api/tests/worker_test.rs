@@ -16,10 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
 use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
+use epigraph_interfaces::{LlmError, LlmProvider};
 use episcience_api::jobs::worker::{JobOutcome, Refusal, Worker, REASON_EXPIRED, REASON_OPERATED};
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
 use episcience_api::jobs::{OwnerSession, SessionError, StageSession};

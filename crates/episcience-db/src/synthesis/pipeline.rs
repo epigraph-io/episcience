@@ -117,13 +117,10 @@ impl<L, P> SynthesisPipeline<L, P> {
     }
 }
 
-// Stage 1 needs no `LlmClient` / `EdgeProvider` bounds — it only touches
-// `self.pool` and `self.embedder`. Keeping this impl unbounded lets
-// `epigraph-cli` stay an optional dependency (gated by the `test-utils`
-// feature). Future stages that DO call `self.llm_client` or
-// `self.edge_provider` will live in their own `impl` blocks with the bounds
-// they actually need (likely re-exporting `LlmClient` through
-// `episcience_core` so the trait is visible without the cli dep).
+// Stage 1 needs no `LlmProvider` / `EdgeProvider` bounds: it only touches
+// `self.pool` and `self.embedder`. The stages that call `self.llm_client` or
+// `self.edge_provider` live in their own `impl` blocks with the bounds they
+// actually need.
 impl<L, P> SynthesisPipeline<L, P> {
     /// Stage 1 — Seed.
     ///
@@ -618,7 +615,7 @@ pub async fn fetch_claim_contents<'e, E: sqlx::PgExecutor<'e>>(
 // only pulling in the constraints each stage actually requires.
 impl<L, P> SynthesisPipeline<L, P>
 where
-    L: epigraph_cli::enrichment::llm_client::LlmProvider,
+    L: epigraph_interfaces::LlmProvider,
 {
     /// Call the LLM with response-validation + bounded retries + cost-budget
     /// enforcement.
@@ -628,7 +625,7 @@ where
     /// the response; on `Err(_)`, retries up to `max_retries` more times. On
     /// the final retry's `Err(_)`, returns the validator's error.
     ///
-    /// An [`epigraph_cli::enrichment::llm_client::LlmError::MalformedResponse`]
+    /// An [`epigraph_interfaces::LlmError::MalformedResponse`]
     /// is retried exactly like a validator rejection: both share the same
     /// `max_retries` attempt budget and the same cost budget. Usually the
     /// model answered but its text did not parse as JSON, and a fresh sample
@@ -666,7 +663,7 @@ where
     /// still runs on every answer, so a provider that ignores the schema is
     /// checked exactly as before.
     ///
-    /// [`LlmProvider::complete_json_schema`]: epigraph_cli::enrichment::llm_client::LlmProvider::complete_json_schema
+    /// [`LlmProvider::complete_json_schema`]: epigraph_interfaces::LlmProvider::complete_json_schema
     pub async fn call_llm_with_schema_retry<F>(
         &mut self,
         prompt: &str,
@@ -694,9 +691,9 @@ where
                 // The model answered, but not with parseable JSON. Like a
                 // validator rejection, a fresh sample can succeed, so retry
                 // within the same bounded attempt budget.
-                Err(epigraph_cli::enrichment::llm_client::LlmError::MalformedResponse {
-                    message,
-                }) if attempt < max_retries => {
+                Err(epigraph_interfaces::LlmError::MalformedResponse { message })
+                    if attempt < max_retries =>
+                {
                     // Log the parse error only, never the model's text.
                     let (error, message_len) = malformed_log_summary(&message);
                     tracing::warn!(
@@ -707,14 +704,11 @@ where
                         "LLM returned malformed JSON; retrying"
                     );
                     last_err = Some(SynthesisError::Llm(
-                        epigraph_cli::enrichment::llm_client::LlmError::MalformedResponse {
-                            message,
-                        }
-                        .to_string(),
+                        epigraph_interfaces::LlmError::MalformedResponse { message }.to_string(),
                     ));
                     continue;
                 }
-                Err(epigraph_cli::enrichment::llm_client::LlmError::Refusal { message }) => {
+                Err(epigraph_interfaces::LlmError::Refusal { message }) => {
                     return Err(SynthesisError::Refused(message))
                 }
                 Err(e) => return Err(SynthesisError::Llm(e.to_string())),
@@ -1106,9 +1100,9 @@ mod tests {
     use super::*;
 
     use async_trait::async_trait;
-    use epigraph_cli::enrichment::llm_client::{LlmError, LlmProvider};
     use epigraph_embeddings::errors::EmbeddingError;
     use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
+    use epigraph_interfaces::{LlmError, LlmProvider};
     use episcience_core::synthesis::skills::default_skill;
     use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType};
     use sqlx::postgres::PgPoolOptions;

@@ -32,9 +32,10 @@ epigraph-auth        = { git = "https://github.com/epigraph-io/epigraph", rev = 
 epigraph-crypto      = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
 epigraph-db          = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
 epigraph-engine      = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-cli         = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
+epigraph-interfaces  = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
+# `llm`: the LLM clients (`epigraph_service::llm`), the only part EpiScience uses.
+epigraph-service     = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8", features = ["llm"] }
 epigraph-jobs        = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-events      = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
 epigraph-embeddings  = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
 
 # Internal crates

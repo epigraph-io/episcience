@@ -35,7 +35,11 @@ ed25519-dalek.workspace = true
 epigraph-db.workspace = true
 epigraph-auth.workspace = true
 epigraph-jobs.workspace = true
-epigraph-cli.workspace = true
+# The LLM trait and error, and (feature `llm`) the kernel's concrete clients
+# (`providers.rs`). Nothing else of epigraph-service is used here: kernel DATA
+# access must not grow through this link (docs/kernel-pin.md).
+epigraph-interfaces.workspace = true
+epigraph-service.workspace = true
 epigraph-embeddings.workspace = true
 serde.workspace = true
 serde_json.workspace = true
