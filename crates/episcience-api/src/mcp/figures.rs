@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use episcience_core::{BlobClaimRelation, BlobStorage, HashAlgorithm, Visibility};
+use episcience_core::{
+    BlobClaimRelation, BlobRef, BlobStorage, HashAlgorithm, Ownership, Visibility,
+};
 use episcience_db::{BlobClaimLink, BlobClaimRepository, BlobRepository, LinkCursor};
 
 use crate::auth::upload_token::{
@@ -189,6 +191,31 @@ struct Checked {
     links: Vec<(Uuid, BlobClaimRelation)>,
 }
 
+/// The file of a figure that passed every check.
+enum ReadyFile {
+    /// Already stored, with its SHA-256 when known.
+    Stored(Box<BlobRef>, Option<[u8; 32]>),
+    Inline(Vec<u8>, Ownership),
+    /// In the token: stored and linked at its PUT.
+    Awaited {
+        blob_id: Uuid,
+        sha256: String,
+    },
+}
+
+struct Ready {
+    file: ReadyFile,
+    origin: FigureSource,
+    filename: String,
+    mime_type: String,
+    links: Vec<(Uuid, BlobClaimRelation)>,
+}
+
+fn at_figure(index: usize, mut e: McpError) -> McpError {
+    e.message = format!("figures[{index}]: {}", e.message).into();
+    e
+}
+
 fn name_or(value: Option<&str>, default: &str, field: &str) -> Result<String, String> {
     let v = value.map(str::trim).filter(|s| !s.is_empty());
     let v = v.unwrap_or(default);
@@ -318,48 +345,121 @@ pub async fn handle(
         Some((key, session))
     };
 
+    // Check everything first, then write: every claim, stored blob and the
+    // token's size are decided before the first file is placed, so a refused
+    // batch leaves nothing.
     let visibility = args.visibility.map(Visibility::from);
     let mut tx = server.db.write_as(viewer).await.map_err(from_refusal)?;
-    let mut results = Vec::with_capacity(figures.len());
+    let mut ready = Vec::with_capacity(figures.len());
     let mut items = Vec::new();
     for (index, figure) in figures.into_iter().enumerate() {
-        let at = |mut e: McpError| {
-            e.message = format!("figures[{index}]: {}", e.message).into();
-            e
-        };
+        let at = |e: McpError| at_figure(index, e);
         let claims: Vec<Uuid> = figure.links.iter().map(|(c, _)| *c).collect();
-        let owner = match &figure.source {
-            Source::Stored(_) => None,
-            _ => Some(
-                new_file_ownership(&mut tx, viewer, &claims, args.owner_group_id, visibility)
+        let file = match figure.source {
+            Source::Stored(id) => {
+                let blob = BlobRepository::get_writable(&mut *tx, id, viewer)
                     .await
-                    .map_err(from_api)
-                    .map_err(at)?,
-            ),
+                    .map_err(|e| at(from_api(e.into())))?;
+                check_stored_file(
+                    &mut tx,
+                    viewer,
+                    &claims,
+                    blob.owner_group_id,
+                    blob.visibility,
+                )
+                .await
+                .map_err(|e| at(from_api(e)))?;
+                // An external blob's bytes are not here; its declared hash is
+                // used when it is a SHA-256.
+                let sha256 = if blob.storage == BlobStorage::Local {
+                    let bytes = BlobRepository::read_content(&server.blob_dir, &blob.content_hash)
+                        .await
+                        .map_err(|e| at(from_api(e.into())))?;
+                    Some(Sha256::digest(&bytes).into())
+                } else if blob.hash_algorithm == HashAlgorithm::Sha256 {
+                    blob.content_hash.as_slice().try_into().ok()
+                } else {
+                    None
+                };
+                ReadyFile::Stored(Box::new(blob), sha256)
+            }
+            new_file => {
+                let owner =
+                    new_file_ownership(&mut tx, viewer, &claims, args.owner_group_id, visibility)
+                        .await
+                        .map_err(|e| at(from_api(e)))?;
+                match new_file {
+                    Source::Upload { sha256, size_bytes } => {
+                        let blob_id =
+                            figure_blob_id(auth.agent_id, &owner, &sha256_bytes(&sha256)?);
+                        items.push(FigureGrantItem {
+                            sha256: sha256.clone(),
+                            size_bytes,
+                            blob_id,
+                            filename: figure.filename.clone(),
+                            mime_type: figure.mime_type.clone(),
+                            source: figure.origin.clone(),
+                            links: figure.links.clone(),
+                        });
+                        ReadyFile::Awaited { blob_id, sha256 }
+                    }
+                    Source::Inline(bytes) => ReadyFile::Inline(bytes, owner),
+                    Source::Stored(_) => {
+                        return Err(internal_error("a stored blob is matched above"))
+                    }
+                }
+            }
         };
-        let (blob, sha256) = match (figure.source, owner) {
-            (Source::Upload { sha256, size_bytes }, Some(owner)) => {
-                let blob_id = figure_blob_id(auth.agent_id, &owner, &sha256_bytes(&sha256)?);
+        ready.push(Ready {
+            file,
+            origin: figure.origin,
+            filename: figure.filename,
+            mime_type: figure.mime_type,
+            links: figure.links,
+        });
+    }
+    let upload = match signer {
+        None => None,
+        Some((key, (session_jti, session_exp))) => {
+            let now = chrono::Utc::now();
+            let exp = UploadTokenKey::issued_exp_within(now.timestamp(), session_exp)
+                .ok_or_else(|| invalid_request("the session's access token has expired"))?;
+            let token = key
+                .sign_figures(&FigureGrant {
+                    agent_id: auth.agent_id,
+                    session_jti,
+                    exp,
+                    owner_group_id: args.owner_group_id,
+                    visibility,
+                    items,
+                })
+                .map_err(invalid_params)?;
+            Some(FigureUpload {
+                upload_url: figure_upload_url(server.upload_base_url.as_deref()),
+                method: "PUT",
+                token,
+                expires_at: chrono::DateTime::from_timestamp(exp, 0).unwrap_or(now),
+            })
+        }
+    };
+
+    let mut results = Vec::with_capacity(ready.len());
+    for (index, figure) in ready.into_iter().enumerate() {
+        let at = |e: McpError| at_figure(index, e);
+        let (blob, sha256) = match figure.file {
+            ReadyFile::Awaited { blob_id, sha256 } => {
                 results.push(FigureResult {
                     index,
                     status: "awaiting_upload",
                     blob_id,
                     content_hash: None,
-                    sha256: Some(sha256.clone()),
+                    sha256: Some(sha256),
                     links: Vec::new(),
-                });
-                items.push(FigureGrantItem {
-                    sha256,
-                    size_bytes,
-                    blob_id,
-                    filename: figure.filename,
-                    mime_type: figure.mime_type,
-                    source: figure.origin,
-                    links: figure.links,
                 });
                 continue;
             }
-            (Source::Inline(bytes), Some(owner)) => {
+            ReadyFile::Stored(blob, sha256) => (*blob, sha256),
+            ReadyFile::Inline(bytes, owner) => {
                 let sha256: [u8; 32] = Sha256::digest(&bytes).into();
                 let stage = |e| at(from_api(crate::routes::blobs::stage_error(e)));
                 let mut stager = BlobRepository::stager(&server.blob_dir, bytes.len())
@@ -385,34 +485,6 @@ pub async fn handle(
                 .map_err(|e| at(from_api(e.into())))?;
                 (blob, Some(sha256))
             }
-            (Source::Stored(id), _) => {
-                let blob = BlobRepository::get_writable(&mut *tx, id, viewer)
-                    .await
-                    .map_err(|e| at(from_api(e.into())))?;
-                check_stored_file(
-                    &mut tx,
-                    viewer,
-                    &claims,
-                    blob.owner_group_id,
-                    blob.visibility,
-                )
-                .await
-                .map_err(|e| at(from_api(e)))?;
-                // An external blob's bytes are not here; its declared hash is
-                // used when it is a SHA-256.
-                let sha256 = if blob.storage == BlobStorage::Local {
-                    let bytes = BlobRepository::read_content(&server.blob_dir, &blob.content_hash)
-                        .await
-                        .map_err(|e| at(from_api(e.into())))?;
-                    Some(Sha256::digest(&bytes).into())
-                } else if blob.hash_algorithm == HashAlgorithm::Sha256 {
-                    blob.content_hash.as_slice().try_into().ok()
-                } else {
-                    None
-                };
-                (blob, sha256)
-            }
-            (_, None) => return Err(internal_error("a new file without an owner")),
         };
         let links = link_all(
             &mut tx,
@@ -433,32 +505,6 @@ pub async fn handle(
             links,
         });
     }
-
-    // Signed before the commit: a batch too large for a token stores nothing.
-    let upload = match signer {
-        None => None,
-        Some((key, (session_jti, session_exp))) => {
-            let now = chrono::Utc::now();
-            let exp = UploadTokenKey::issued_exp_within(now.timestamp(), session_exp)
-                .ok_or_else(|| invalid_request("the session's access token has expired"))?;
-            let token = key
-                .sign_figures(&FigureGrant {
-                    agent_id: auth.agent_id,
-                    session_jti,
-                    exp,
-                    owner_group_id: args.owner_group_id,
-                    visibility,
-                    items,
-                })
-                .map_err(invalid_params)?;
-            Some(FigureUpload {
-                upload_url: figure_upload_url(server.upload_base_url.as_deref()),
-                method: "PUT",
-                token,
-                expires_at: chrono::DateTime::from_timestamp(exp, 0).unwrap_or(now),
-            })
-        }
-    };
     tx.commit().await.map_err(internal_error)?;
 
     json_result(&AttachFigureResult {

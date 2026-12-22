@@ -798,10 +798,12 @@ async fn a_stored_blob_is_attached_by_id() {
     );
 }
 
-// A batch with one bad figure stores nothing and issues no token; without the
-// bad figure the same batch is stored. Malformed figures are refused naming
+// A batch with one bad figure stores nothing, no row and no FILE, and issues no
+// token; without the bad figure the same batch is stored. So does one whose
+// token would be too large. Malformed figures are refused naming
 // their position.
-// Kills: a commit per figure; a source given twice or not at all accepted; a
+// Kills: a commit per figure; a file placed before a later figure's claims, or
+// the token's size, are checked; a source given twice or not at all accepted; a
 // hash declared twice (the PUT would store only the first's links).
 #[tokio::test]
 async fn a_batch_is_all_or_nothing() {
@@ -834,16 +836,25 @@ async fn a_batch_is_all_or_nothing() {
         let label = format!("{second:?}");
         let e = fx.attach(fx.h1.agent, batch(second)).await.unwrap_err();
         assert!(e.starts_with("figures[1]: "), "{label}: {e}");
-        assert_eq!(fx.count("blobs").await, 0, "{label}");
+        assert_eq!((fx.count("blobs").await, fx.files()), (0, 0), "{label}");
     }
     let twice = many(vec![upload(b"dup", &[c]), upload(b"dup", &[c])]);
     let e = fx.attach(fx.h1.agent, twice).await.unwrap_err();
     assert!(e.contains("same content_hash twice"), "{e}");
 
+    let mut too_large = vec![good.clone()];
+    too_large.extend((0..24).map(|i| FigureArg {
+        figure_label: Some("x".repeat(200)),
+        ..upload(format!("upload {i}").as_bytes(), &[c])
+    }));
+    let e = fx.attach(fx.h1.agent, many(too_large)).await.unwrap_err();
+    assert!(e.contains("fewer figures"), "{e}");
+    assert_eq!((fx.count("blobs").await, fx.files()), (0, 0));
+
     fx.attach(fx.h1.agent, batch(inline(b"also good", &[c])))
         .await
         .expect("control");
-    assert_eq!(fx.count("blobs").await, 2);
+    assert_eq!((fx.count("blobs").await, fx.files()), (2, 2));
 }
 
 // The token is the route's whole authority, so every way it can be wrong is
