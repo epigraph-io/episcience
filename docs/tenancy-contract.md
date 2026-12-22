@@ -151,7 +151,7 @@ and bound to the calling principal, never consulted for access.
 |---|---|---|
 | ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
 | DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation) |
-| CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only |
+| CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only. That `attach_figure` and its upload take a public claim only from a caller who may write the claim's owner group is a rule of the application (`figures.rs::refuse_another_teams_public_claim`), not of the database |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |
 
 Row guards (5035) are SECURITY INVOKER and fire in name order: require /
