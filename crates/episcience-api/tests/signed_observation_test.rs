@@ -381,6 +381,48 @@ async fn a_reused_unsigned_claim_gains_signed_evidence_and_is_not_altered() {
     assert_eq!((author, truth, signed), (h1.agent, 0.8, false));
 }
 
+/// Two claims state the text, the older one retired: the observation lands on
+/// the current one. Kills: choosing the oldest claim, or any claim, without
+/// asking which is current.
+#[tokio::test]
+async fn an_observation_reuses_the_current_claim_before_an_older_retired_one() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let s = surfaces(a, true).await;
+    let (h1, h2) = (principal(a, "h1").await, principal(a, "h2").await);
+    let sample = sample(a, &h2, "public").await;
+    let content = format!("stable for a week {}", Uuid::new_v4());
+    let decl = || TenancyDecl::public(h1.personal_group);
+    let retired = testdb::claim(a, h1.agent, &content, 0.8, decl()).await;
+    sqlx::query(
+        "UPDATE claims SET is_current = false, created_at = created_at - interval '1 day' \
+          WHERE id = $1",
+    )
+    .bind(retired)
+    .execute(a)
+    .await
+    .unwrap();
+    // `testdb::claim` would answer with the retired row; this always inserts.
+    let claim = epigraph_core::Claim::new(
+        content.clone(),
+        epigraph_core::AgentId::from_uuid(h1.agent),
+        [0u8; 32],
+        epigraph_core::TruthValue::new(0.8).unwrap(),
+    );
+    let mut conn = a.acquire().await.unwrap();
+    let current: Uuid = epigraph_db::ClaimRepository::create_strict(&mut conn, &claim, decl())
+        .await
+        .unwrap()
+        .id
+        .into();
+    drop(conn);
+    assert_ne!(retired, current);
+
+    let (status, body) = s.rest_observe(h2.agent, sample, &content).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(id(&body, "claim_id"), current);
+}
+
 /// Kills: a second agent per process for one key, a signer typed as a human,
 /// and a key accepted although nothing it signs would verify.
 #[tokio::test]
