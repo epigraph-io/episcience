@@ -23,6 +23,12 @@ pub const MAX_SOURCE_URL_CHARS: usize = 2048;
 pub const NAME_AN_OWNER: &str = "the claims do not determine an owner for the file: name an \
      owner_group_id the caller may write (admin or writer)";
 
+/// The refusal when a file's claims are all public and the caller did not say
+/// who may read the file.
+pub const CHOOSE_VISIBILITY: &str = "the claims are public, so say who may read the file: \
+     visibility public (everyone, and no tool makes it private again) or group (its owner \
+     group only)";
+
 /// A link as reported to the caller.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LinkView {
@@ -98,7 +104,8 @@ fn trimmed(v: Option<String>) -> Option<String> {
 /// * Any group claim: the file is `group` in that claim's group (two group
 ///   claims of different groups cannot share a file). The caller must be able
 ///   to write that group, and may not name another.
-/// * Public claims only: `public` (or `group` with `group_only`), owned by the
+/// * Public claims only: `choice`, which has no default ([`CHOOSE_VISIBILITY`]:
+///   a public file cannot be taken back), owned by the
 ///   named group, or without one by the claims' single owner. Otherwise
 ///   refused with [`NAME_AN_OWNER`]: the caller's personal group is never
 ///   assumed for a team's figures. The caller must be able to write the owner
@@ -110,7 +117,7 @@ pub async fn new_file_ownership(
     viewer: &Viewer,
     claims: &[Uuid],
     requested_group: Option<Uuid>,
-    group_only: bool,
+    choice: Option<Visibility>,
 ) -> Result<Ownership, ApiError> {
     let mut group_owners = Vec::new();
     let mut public_owners = Vec::new();
@@ -158,11 +165,7 @@ pub async fn new_file_ownership(
         (None, [g]) if writable(g) => *g,
         (None, _) => return Err(ApiError::Validation(NAME_AN_OWNER.into())),
     };
-    let visibility = if group_only {
-        Visibility::Group
-    } else {
-        Visibility::Public
-    };
+    let visibility = choice.ok_or_else(|| ApiError::Validation(CHOOSE_VISIBILITY.into()))?;
     Ok(Ownership::new(owner, visibility))
 }
 

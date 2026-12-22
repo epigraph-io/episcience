@@ -119,7 +119,7 @@ async fn upload_figure(
         &viewer,
         &claims,
         grant.owner_group_id,
-        grant.group_only,
+        grant.visibility,
     )
     .await
     .map_err(|e| match e {

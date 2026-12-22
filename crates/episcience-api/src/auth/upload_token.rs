@@ -34,7 +34,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
-use episcience_core::BlobClaimRelation;
+use episcience_core::{BlobClaimRelation, Visibility};
 use hmac::{Hmac, Mac};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -175,9 +175,9 @@ pub struct FigureGrant {
     /// The owner group the caller named, if any.
     #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
     pub owner_group_id: Option<Uuid>,
-    /// Keep the files to the owner group even when every claim is public.
-    #[serde(rename = "g", default, skip_serializing_if = "std::ops::Not::not")]
-    pub group_only: bool,
+    /// The caller's choice for files whose claims are all public, if made.
+    #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
+    pub visibility: Option<Visibility>,
     #[serde(rename = "i")]
     pub items: Vec<FigureGrantItem>,
 }
@@ -613,7 +613,7 @@ mod tests {
             session_jti: Uuid::new_v4(),
             exp: NOW + 300,
             owner_group_id: Some(Uuid::now_v7()),
-            group_only: true,
+            visibility: Some(Visibility::Group),
             items: (0..items)
                 .map(|i| FigureGrantItem {
                     sha256: "ab".repeat(32),

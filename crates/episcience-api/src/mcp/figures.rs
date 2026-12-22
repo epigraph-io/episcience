@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use episcience_core::{BlobClaimRelation, BlobStorage, HashAlgorithm};
+use episcience_core::{BlobClaimRelation, BlobStorage, HashAlgorithm, Visibility};
 use episcience_db::{BlobClaimLink, BlobClaimRepository, BlobRepository, LinkCursor};
 
 use crate::auth::upload_token::{
@@ -120,10 +120,27 @@ pub struct AttachFigureArgs {
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,
     #[schemars(
-        description = "Keep new files readable by the owner group only, even when every claim is public (default false)"
+        description = "Who may read the new files whose claims are all public; required for them, no default. public: everyone, and no tool makes the file private again. group: the owner group only. A file on a group claim is always group. Not used with blob_id"
     )]
     #[serde(default)]
-    pub group_only: bool,
+    pub visibility: Option<FigureVisibility>,
+}
+
+/// Who may read a new file on public claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FigureVisibility {
+    Public,
+    Group,
+}
+
+impl From<FigureVisibility> for Visibility {
+    fn from(v: FigureVisibility) -> Self {
+        match v {
+            FigureVisibility::Public => Self::Public,
+            FigureVisibility::Group => Self::Group,
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -302,6 +319,7 @@ pub async fn handle(
         Some((key, session))
     };
 
+    let visibility = args.visibility.map(Visibility::from);
     let mut tx = server.db.write_as(viewer).await.map_err(from_refusal)?;
     let mut results = Vec::with_capacity(figures.len());
     let mut items = Vec::new();
@@ -314,16 +332,10 @@ pub async fn handle(
         let owner = match &figure.source {
             Source::Stored(_) => None,
             _ => Some(
-                new_file_ownership(
-                    &mut tx,
-                    viewer,
-                    &claims,
-                    args.owner_group_id,
-                    args.group_only,
-                )
-                .await
-                .map_err(from_api)
-                .map_err(at)?,
+                new_file_ownership(&mut tx, viewer, &claims, args.owner_group_id, visibility)
+                    .await
+                    .map_err(from_api)
+                    .map_err(at)?,
             ),
         };
         let (blob, sha256) = match (figure.source, owner) {
@@ -436,7 +448,7 @@ pub async fn handle(
                     session_jti,
                     exp,
                     owner_group_id: args.owner_group_id,
-                    group_only: args.group_only,
+                    visibility,
                     items,
                 })
                 .map_err(invalid_params)?;

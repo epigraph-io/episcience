@@ -29,7 +29,7 @@ use episcience_api::auth::upload_token::{
 };
 use episcience_api::figures::figure_blob_id;
 use episcience_api::mcp::figures::{
-    AttachFigureArgs, FigureArg, FigureLinkArg, FigureRelation, ListFiguresArgs,
+    AttachFigureArgs, FigureArg, FigureLinkArg, FigureRelation, FigureVisibility, ListFiguresArgs,
 };
 use episcience_api::mcp::http::HostCheck;
 use episcience_api::mcp::EpiscienceServer;
@@ -284,11 +284,17 @@ fn upload(bytes: &[u8], claims: &[Uuid]) -> FigureArg {
     }
 }
 
-fn one(figure: FigureArg) -> AttachFigureArgs {
+/// A call for these figures; those on public claims are to be public.
+fn many(figures: Vec<FigureArg>) -> AttachFigureArgs {
     AttachFigureArgs {
-        figures: vec![figure],
-        ..Default::default()
+        figures,
+        owner_group_id: None,
+        visibility: Some(FigureVisibility::Public),
     }
+}
+
+fn one(figure: FigureArg) -> AttachFigureArgs {
+    many(vec![figure])
 }
 
 fn id_of(v: &Value) -> Uuid {
@@ -315,7 +321,7 @@ fn grant(by: &Principal, claim: Uuid, bytes: &[u8], ttl: i64) -> FigureGrant {
         session_jti: Uuid::new_v4(),
         exp: chrono::Utc::now().timestamp() + ttl,
         owner_group_id: None,
-        group_only: false,
+        visibility: Some(Visibility::Public),
         items: vec![FigureGrantItem {
             sha256: sha256_hex(bytes),
             size_bytes: bytes.len() as u64,
@@ -353,7 +359,7 @@ async fn an_mcp_session_uploads_a_batch_with_its_figure_token_alone() {
     assert!(client.initialize().await.is_success());
 
     let (a, b) = (vec![1u8; 70_000], vec![2u8; 50_000]);
-    let args = json!({"figures": [
+    let args = json!({"visibility": "public", "figures": [
         {"links": [{"claim_id": caption, "relation": "is_figure_for"},
                    {"claim_id": finding, "relation": "illustrates"}],
          "content_hash": sha256_hex(&a).to_uppercase(), "size_bytes": a.len(),
@@ -464,7 +470,7 @@ async fn a_figure_token_ends_with_its_session() {
         let reply = client
             .call_tool(
                 "attach_figure",
-                json!({"figures": [
+                json!({"visibility": "public", "figures": [
                     {"links": [{"claim_id": c, "relation": "illustrates"}],
                      "content_hash": sha256_hex(&bytes), "size_bytes": bytes.len()}]}),
             )
@@ -497,7 +503,7 @@ async fn a_figure_token_ends_with_its_session() {
 // a team reader sees it, an outsider sees nothing. A reader cannot attach one,
 // an outsider is told the claim does not exist, and another owner is refused.
 // Kills: the writer's personal group as owner; a public blob for a group
-// claim; the writable check removed; a hidden claim told apart from none.
+// claim (`one` asks for public); the writable check removed; a hidden claim told apart from none.
 #[tokio::test]
 async fn a_group_claims_figure_belongs_to_the_claims_group() {
     let fx = setup().await;
@@ -565,10 +571,10 @@ async fn a_group_claims_figure_belongs_to_the_claims_group() {
 
 // Public claims: the file goes to the claims' own group, or to a named group
 // when the claims have several; without either the call is refused, not
-// defaulted to the caller's personal group. `group_only` keeps it to that
-// group.
+// defaulted to the caller's personal group. `group` keeps it to that
+// group. Who may read it has no default either.
 // Kills: a personal-group default; a named group taken without the writable
-// check; `group_only` ignored.
+// check; a missing `visibility` taken as public, or `group` ignored.
 #[tokio::test]
 async fn a_public_claims_figure_has_a_named_or_evident_owner() {
     let fx = setup().await;
@@ -608,7 +614,7 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
             fx.h1.agent,
             AttachFigureArgs {
                 owner_group_id: Some(team),
-                group_only: true,
+                visibility: Some(FigureVisibility::Group),
                 ..one(inline(b"ambiguous", &both))
             },
         )
@@ -618,6 +624,18 @@ async fn a_public_claims_figure_has_a_named_or_evident_owner() {
         fx.blob_pair(id_of(&v["figures"][0]["blob_id"])).await,
         (team, "group".to_string())
     );
+    for figure in [
+        inline(b"unstated", &[of_team]),
+        upload(b"unstated", &[of_team]),
+    ] {
+        let unstated = AttachFigureArgs {
+            visibility: None,
+            ..one(figure)
+        };
+        let e = fx.attach(fx.h1.agent, unstated).await.unwrap_err();
+        assert!(e.contains("visibility public"), "{e}");
+    }
+    assert_eq!(fx.count("blobs").await, 2);
     let outsider = principal(&fx.db.admin, "outsider").await;
     assert_eq!(fx.figures_of(fx.h2.agent, of_h1).await.len(), 1);
     assert!(fx.figures_of(outsider.agent, of_h1).await.is_empty());
@@ -693,15 +711,9 @@ async fn list_figures_pages_with_a_cursor() {
             ..inline(format!("figure {i}").as_bytes(), &[c])
         })
         .collect();
-    fx.attach(
-        fx.h1.agent,
-        AttachFigureArgs {
-            figures,
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("three figures");
+    fx.attach(fx.h1.agent, many(figures))
+        .await
+        .expect("three figures");
     let mut pages = Vec::new();
     let mut cursor = None;
     loop {
@@ -797,10 +809,7 @@ async fn a_batch_is_all_or_nothing() {
     let fx = setup().await;
     let c = fx.public_claim(&fx.h1, fx.h1.personal_group).await;
     let good = inline(b"good", &[c]);
-    let batch = |second: FigureArg| AttachFigureArgs {
-        figures: vec![good.clone(), second],
-        ..Default::default()
-    };
+    let batch = |second: FigureArg| many(vec![good.clone(), second]);
     let bad = [
         inline(b"unknown claim", &[Uuid::now_v7()]),
         inline(b"", &[c]),
@@ -828,10 +837,7 @@ async fn a_batch_is_all_or_nothing() {
         assert!(e.starts_with("figures[1]: "), "{label}: {e}");
         assert_eq!(fx.count("blobs").await, 0, "{label}");
     }
-    let twice = AttachFigureArgs {
-        figures: vec![upload(b"dup", &[c]), upload(b"dup", &[c])],
-        ..Default::default()
-    };
+    let twice = many(vec![upload(b"dup", &[c]), upload(b"dup", &[c])]);
     let e = fx.attach(fx.h1.agent, twice).await.unwrap_err();
     assert!(e.contains("same content_hash twice"), "{e}");
 
@@ -921,10 +927,7 @@ async fn a_demoted_writers_token_stores_nothing() {
     let v = fx
         .attach(
             fx.h1.agent,
-            AttachFigureArgs {
-                figures: vec![upload(&first, &[c]), upload(&second, &[c])],
-                ..Default::default()
-            },
+            many(vec![upload(&first, &[c]), upload(&second, &[c])]),
         )
         .await
         .expect("issued while a writer");
@@ -955,24 +958,27 @@ async fn a_claim_whose_visibility_changed_refuses_the_upload() {
     let fx = setup().await;
     let team = team_group(&fx.db.admin, &fx.h2, &[(fx.h1.agent, "writer")]).await;
     let own = fx.h1.personal_group;
-    for (issued_as, changed_to, named) in [
-        ("group", "public", None),
-        ("public", "group", None),
+    let public = Some(FigureVisibility::Public);
+    for (issued_as, changed_to, named, visibility) in [
+        ("group", "public", None, None),
+        ("group", "public", None, public),
+        ("public", "group", None, public),
         // Named for the public claim; a group claim's file cannot have it.
-        ("public", "group", Some(own)),
+        ("public", "group", Some(own), public),
     ] {
         let c = if issued_as == "group" {
             fx.group_claim(&fx.h2, team).await
         } else {
             fx.public_claim(&fx.h2, team).await
         };
-        let bytes = format!("{issued_as} claim, owner {named:?}").into_bytes();
+        let bytes = format!("{issued_as} claim, owner {named:?}, {visibility:?}").into_bytes();
         let before = (fx.count("blobs").await, fx.files());
         let v = fx
             .attach(
                 fx.h1.agent,
                 AttachFigureArgs {
                     owner_group_id: named,
+                    visibility,
                     ..one(upload(&bytes, &[c]))
                 },
             )
