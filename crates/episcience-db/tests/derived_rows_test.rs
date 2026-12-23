@@ -15,7 +15,9 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
 use std::time::Duration;
-use support::{claim, pending_synthesis, principal, viewer_of, Principal, TestDb, MAINT_LOGIN};
+use support::{
+    claim, pending_synthesis, principal, viewer_of, Principal, TestDb, APP_LOGIN, MAINT_LOGIN,
+};
 use uuid::Uuid;
 
 struct World {
@@ -471,5 +473,29 @@ async fn the_sweep_never_widens_a_derived_row_and_verify_names_it() {
             open[1]
         )),
         "{e}"
+    );
+}
+
+/// The check counts what its session sees, so on the application login, which
+/// cannot see the group parents, it reports that instead of nothing. Kills: the
+/// check run without the test of the session.
+#[tokio::test]
+async fn the_derived_row_check_refuses_a_session_that_does_not_see_every_row() {
+    let w = world().await;
+    let open = one_row_in_each(&w, Visibility::Group).await;
+    force(&w.db.admin, &open, "public").await;
+    let app = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(w.db.login_options(APP_LOGIN))
+        .await
+        .unwrap();
+    let mut conn = app.acquire().await.unwrap();
+    let findings = episcience_db::catalog::derived_pair_findings(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(
+        findings[0].contains("does not see every row"),
+        "{findings:?}"
     );
 }

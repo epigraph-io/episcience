@@ -475,16 +475,25 @@ It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
 
 ## The parent locks (5050)
 
-Before `run`, as the migration owner, count the derived rows whose pair is not their parent's. After 5050,
-`verify` refuses while there are any:
+Before `run`, as the migration owner in a session that sees every row, count the derived rows whose pair is not
+their parent's, over all nine derived tables. `sees_every_row` must be true, or the counts mean nothing. After 5050,
+`verify` refuses while there are any, and refuses a session that does not see every row:
 
 ```sql
 BEGIN READ ONLY;
-SELECT 'blobs' AS child, p.visibility AS parent, x.visibility AS row, count(*) FROM blobs x JOIN samples p ON p.id = x.sample_id
- WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 2, 3
-UNION ALL
-SELECT 'sample_claims', p.visibility, x.visibility, count(*) FROM sample_claims x JOIN samples p ON p.id = x.sample_id
- WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 2, 3;
+SELECT public.episcience_session_is_privileged() AS sees_every_row;
+SELECT child, parent_visibility, visibility, count(*) FROM (
+  SELECT 'synthesis_clusters', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_clusters x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_embeddings', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_embeddings x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_staleness_events', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_staleness_events x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_provo_edges', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_provo_edges x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_claim_membership', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_claim_membership x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_jobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_jobs x JOIN syntheses p ON p.id = x.id UNION ALL
+  SELECT 'sample_claims', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM sample_claims x JOIN samples p ON p.id = x.sample_id UNION ALL
+  SELECT 'blobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blobs x JOIN samples p ON p.id = x.sample_id UNION ALL
+  SELECT 'blob_claims', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blob_claims x JOIN blobs p ON p.id = x.blob_id
+) AS d (child, parent_owner, parent_visibility, owner, visibility)
+ WHERE (owner, visibility) IS DISTINCT FROM (parent_owner, parent_visibility) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 COMMIT;
 ```
 

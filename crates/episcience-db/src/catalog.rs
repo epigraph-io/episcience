@@ -409,8 +409,19 @@ pub async fn sentinel_findings(conn: &mut PgConnection) -> Result<Vec<String>, s
 
 /// Every derived row carries its parent's ownership pair (5050's
 /// `episcience_derived_pair_mismatches`): one finding per child table and
-/// parent that has rows in another pair.
+/// parent that has rows in another pair. The helper counts what the session can
+/// see, so a session that does not see every row is itself a finding.
 pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    let sees_every_row: bool =
+        sqlx::query_scalar("SELECT public.episcience_session_is_privileged()")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !sees_every_row {
+        return Ok(vec![
+            "derived rows: this session does not see every row (connect as the migration owner)"
+                .into(),
+        ]);
+    }
     let rows: Vec<(String, String, uuid::Uuid, String, i64, i64)> = sqlx::query_as(
         "SELECT child_table, parent_table, parent_id, parent_visibility, n_rows, n_public
            FROM public.episcience_derived_pair_mismatches()",
