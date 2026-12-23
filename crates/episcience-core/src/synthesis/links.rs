@@ -195,6 +195,20 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
     out
 }
 
+/// `text` with a space for every address in it.
+pub(crate) fn without_addresses(text: &str) -> String {
+    let read = read(text);
+    let at = |i: usize| read.get(i).map_or(text.len(), |r| r.1);
+    let (mut out, mut done) = (String::with_capacity(text.len()), 0);
+    each_address(&read, |from, to| {
+        out.push_str(&text[done..at(from)]);
+        out.push(' ');
+        done = at(to);
+    });
+    out.push_str(&text[done..]);
+    out
+}
+
 /// The plain `[label](destination)` forms of `text` as their label. Only makes
 /// the result read well: what this leaves, the pass after it opens up.
 fn unlink(text: &str, sourced: &Sourced) -> String {

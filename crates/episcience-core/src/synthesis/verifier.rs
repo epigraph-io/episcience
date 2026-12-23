@@ -14,6 +14,8 @@ use std::sync::OnceLock;
 use regex::Regex;
 use uuid::Uuid;
 
+use crate::synthesis::links::without_addresses;
+
 /// The outcome of running a skill's verifier rubric. Persisted on the
 /// row (Task 4.2 schema) so post-hoc inspection can see *why* a synthesis
 /// was rejected.
@@ -108,86 +110,95 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 }
 
 /// The first id in `text` that is not a full id of one of `members`, `None`
-/// when there is none. Ids are found in any case and any position: bracketed,
-/// several in one bracket, or bare. In order:
+/// when there is none. In order:
 ///
-/// 1. a full id (dashed, or 32 hex digits standing alone) outside `members`;
+/// 1. a full id outside `members`: dashed, wherever it stands, or 32 hex
+///    digits in brackets;
 /// 2. a shortened id: 8 or more hex digits standing alone, or 6 or more in
-///    brackets, that begin a member's id; or a bracketed token of 8 or more
-///    that begins none but mixes digits and letters.
+///    brackets, that begin a member's id; or a bracketed token that is the
+///    start of some other id (its first 8 digits, letters among them, or more).
 ///
-/// A bare hex token that begins no member id is left alone: it is as likely a
-/// commit or a checksum. So are bracketed years, dates and footnote numbers.
+/// Ids are compared as a reader sees them ([`as_shown`]): in any case, with
+/// any dash, with emphasis or white space between their groups.
+///
+/// Left alone, being as likely something else: a bare hex token that begins no
+/// member id (a commit, a checksum), bracketed numbers, dates and formulas, and
+/// anything inside a web address. `text` is to be a narrative that
+/// [`strip_unsourced_links`] has cleaned, so every address in it is a source's.
+///
+/// [`strip_unsourced_links`]: crate::synthesis::links::strip_unsourced_links
 pub fn citation_violation(text: &str, members: &[Uuid]) -> Option<VerificationReason> {
-    static FULL: OnceLock<Regex> = OnceLock::new();
-    static RUN: OnceLock<Regex> = OnceLock::new();
-    static BRACKET: OnceLock<Regex> = OnceLock::new();
-    let full = FULL.get_or_init(|| {
-        Regex::new(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-            .expect("static regex")
+    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [full, run, bracket, short] = RE.get_or_init(|| {
+        [
+            r"([0-9a-f]{8})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{12})",
+            r"[0-9a-z_]+(?:-[0-9a-z_]+)*",
+            r"\[([^\[\]]+)\]",
+            r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}(?:-[0-9a-f]{0,12})?$",
+        ]
+        .map(|re| Regex::new(re).expect("static regex"))
     });
-    let run = RUN.get_or_init(|| Regex::new(r"[0-9a-z_]+(?:-[0-9a-z_]+)*").expect("static regex"));
-    let bracket = BRACKET.get_or_init(|| Regex::new(r"\[([^\[\]]+)\]").expect("static regex"));
 
-    // One spelling per id: ASCII hyphens, no invisible characters, lowercase.
-    let text: String = text
-        .chars()
-        .filter_map(|c| match c {
-            '\u{2010}'..='\u{2013}' | '\u{2212}' => Some('-'),
-            '\u{ad}' | '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}' => None,
-            c => Some(c.to_ascii_lowercase()),
-        })
-        .collect();
-    let is_hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    let text = as_shown(&without_addresses(text));
     let known: HashSet<Uuid> = members.iter().copied().collect();
-    let member_strs: Vec<String> = members.iter().map(Uuid::to_string).collect();
-    let shortened = |t: &str| {
-        member_strs
-            .iter()
-            .position(|m| m.len() > t.len() && m.starts_with(t))
-            .map(|i| VerificationReason::AbbreviatedCitation {
-                token: t.to_string(),
-                claim_id: Some(members[i]),
-            })
+    let hallucinated = |id: Uuid| {
+        (!known.contains(&id)).then_some(VerificationReason::HallucinatedCitation { claim_id: id })
     };
-
-    let runs = || run.find_iter(&text).map(|m| m.as_str());
-    let outside = full
-        .find_iter(&text)
-        .map(|m| m.as_str())
-        .chain(runs().filter(|t| t.len() == 32 && !t.contains('-')))
-        .filter_map(|t| Uuid::parse_str(t).ok())
-        .find(|id| !known.contains(id));
-    if let Some(claim_id) = outside {
-        return Some(VerificationReason::HallucinatedCitation { claim_id });
+    let plain = text.replace(['*', '`', '~'], "");
+    if let Some(reason) = full.captures_iter(&plain).find_map(|c| {
+        let id = [&c[1], &c[2], &c[3], &c[4], &c[5]].concat();
+        hallucinated(Uuid::parse_str(&id).ok()?)
+    }) {
+        return Some(reason);
     }
 
-    if let Some(reason) = runs()
+    let is_hex = |t: &str| t.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
+    // Sorted, so the ids a token begins stand where it would.
+    let mut ids: Vec<(String, Uuid)> = known.iter().map(|m| (m.to_string(), *m)).collect();
+    ids.sort();
+    let shortened = |t: &str| {
+        let (id, member) = ids.get(ids.partition_point(|(id, _)| id.as_str() < t))?;
+        (id.len() > t.len() && id.starts_with(t)).then(|| VerificationReason::AbbreviatedCitation {
+            token: t.to_string(),
+            claim_id: Some(*member),
+        })
+    };
+    if let Some(reason) = run
+        .find_iter(&text)
+        .map(|m| m.as_str())
         .filter(|t| t.len() >= 8 && is_hex(t))
         .find_map(shortened)
     {
         return Some(reason);
     }
+
     for group in bracket.captures_iter(&text) {
         let tokens: Vec<&str> = group[1]
-            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&'))
-            .filter(|t| !matches!(*t, "" | "and" | "claim" | "claims"))
+            .split(|c: char| c.is_whitespace() || ",;&/:|\u{2026}".contains(c))
+            .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
+            .filter(|t| !["", "and", "claim", "claims", "id", "ids"].contains(t))
             .collect();
         // Words around a token make the bracket prose, not a citation.
         if !tokens.iter().all(|t| is_hex(t)) {
             continue;
         }
         for t in tokens {
-            if t.len() < 6 || Uuid::parse_str(t).is_ok() {
+            if let Ok(id) = Uuid::parse_str(t) {
+                if let Some(reason) = hallucinated(id) {
+                    return Some(reason);
+                }
+                continue;
+            }
+            if t.len() < 6 {
                 continue;
             }
             if let Some(reason) = shortened(t) {
                 return Some(reason);
             }
-            if t.len() >= 8
-                && t.bytes().any(|b| b.is_ascii_digit())
-                && t.bytes().any(|b| b.is_ascii_alphabetic())
-            {
+            let mixed = |t: &str| {
+                t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().any(|b| b.is_ascii_alphabetic())
+            };
+            if short.is_match(t) && mixed(&t[..8]) {
                 return Some(VerificationReason::AbbreviatedCitation {
                     token: t.to_string(),
                     claim_id: None,
@@ -196,6 +207,43 @@ pub fn citation_violation(text: &str, members: &[Uuid]) -> Option<VerificationRe
         }
     }
     None
+}
+
+/// `text` with one spelling per id: character references and backslash escapes
+/// resolved, every dash a hyphen, full-width characters as ASCII, no character
+/// that shows nothing, lowercase.
+fn as_shown(text: &str) -> String {
+    static REFERENCE: OnceLock<Regex> = OnceLock::new();
+    let reference = REFERENCE.get_or_init(|| {
+        Regex::new(r"&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|(hyphen|dash|shy|zwn?j));")
+            .expect("static regex")
+    });
+    reference
+        .replace_all(text, |c: &regex::Captures<'_>| {
+            let code = match (c.get(1), c.get(2)) {
+                (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16).ok(),
+                (_, Some(decimal)) => decimal.as_str().parse().ok(),
+                _ if c[3].ends_with('j') || &c[3] == "shy" => Some(0xad),
+                _ => Some(0x2d),
+            };
+            code.and_then(char::from_u32)
+                .unwrap_or('\u{fffd}')
+                .to_string()
+        })
+        .chars()
+        .filter_map(|c| match c {
+            '\\' => None,
+            '\u{2010}'..='\u{2015}' | '\u{2043}' | '\u{2212}' | '\u{fe58}' | '\u{fe63}' => {
+                Some('-')
+            }
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{180b}'..='\u{180f}' => None,
+            '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' => None,
+            '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{e0000}'..='\u{e0fff}' => None,
+            '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0),
+            c => Some(c),
+        })
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 #[cfg(test)]
@@ -301,9 +349,22 @@ mod tests {
             format!("As claim {OUTSIDE} shows."),
             format!("({upper})"),
             format!("[see {OUTSIDE}]"),
-            OUTSIDE.replace('-', ""),
-            OUTSIDE.replace('-', "\u{2011}"),
+            format!("[{}]", OUTSIDE.replace('-', "")),
             format!("claim_{OUTSIDE}_x"),
+            format!("[7c9e6679]({OUTSIDE})"),
+            OUTSIDE.replace('-', "\\-"),
+            OUTSIDE.replace('-', "&#45;"),
+            OUTSIDE.replace('-', "&hyphen;"),
+            OUTSIDE.replace('7', "&#x37;"),
+            OUTSIDE.replace('7', "\u{ff17}"),
+            OUTSIDE.replace('-', "\u{2011}"),
+            OUTSIDE.replace('-', "\u{2014}"),
+            OUTSIDE.replace('-', "\u{ff0d}"),
+            OUTSIDE.replace('-', "\u{2043}"),
+            OUTSIDE.replace('-', "-\u{fe0f}\u{200e}"),
+            OUTSIDE.replace('-', "-\n"),
+            OUTSIDE.replace('-', " "),
+            OUTSIDE.replace("7425", "**7425**"),
         ] {
             assert_eq!(
                 verdict(&extra),
@@ -325,6 +386,18 @@ mod tests {
             ("0190a3c4... agrees", "0190a3c4", member),
             ("[7c9e6679]", "7c9e6679", None),
             ("[0190b, 7C9E6679-7425]", "7c9e6679-7425", None),
+            ("[`7c9e6679`]", "7c9e6679", None),
+            ("[**7c9e6679**]", "7c9e6679", None),
+            ("[claim:7c9e6679]", "7c9e6679", None),
+            ("[id 7c9e6679]", "7c9e6679", None),
+            ("[#7c9e6679]", "7c9e6679", None),
+            ("[7c9e6679...]", "7c9e6679", None),
+            ("[7c9e6679\u{2026}]", "7c9e6679", None),
+            (
+                "[claim ids 7c9e6679-7425-40de-944b]",
+                "7c9e6679-7425-40de-944b",
+                None,
+            ),
         ] {
             assert_eq!(
                 verdict(extra),
@@ -349,6 +422,14 @@ mod tests {
             "[2024] [1] [2024-01-05] [20240105] [decade]".into(),
             "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
             "[added 7c9e6679 later]".into(),
+            "md5 d41d8cd98f00b204e9800998ecf8427e".into(),
+            format!("dataset https://zenodo.example/r/{OUTSIDE}, and"),
+            format!(
+                "(www.zenodo.example/r/{}?v=0190a3c4)",
+                OUTSIDE.to_uppercase()
+            ),
+            "cages [C60-C70-C84], [3a-3b-3c], [1e10-1e12], [13C6-15N2]".into(),
+            "[100000-200000] [2.5e-10] [10e5, 10e6] [c2c12-c3h10]".into(),
         ] {
             assert_eq!(verdict(&extra), None, "{extra:?}");
         }
@@ -371,5 +452,20 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The check stays fast on a long text with many ids and members.
+    #[test]
+    fn a_long_narrative_is_checked_in_linear_time() {
+        let members: Vec<Uuid> = (0..1000).map(|i| Uuid::from_u128(i << 64)).collect();
+        let text = [
+            "[7c9e66790 ".repeat(20_000),
+            "7c9e6679-7425-".repeat(15_000),
+            "[".repeat(200_000),
+        ]
+        .concat();
+        let begun = std::time::Instant::now();
+        assert_eq!(citation_violation(&text, &members), None);
+        assert!(begun.elapsed().as_secs() < 3, "{:?}", begun.elapsed());
     }
 }

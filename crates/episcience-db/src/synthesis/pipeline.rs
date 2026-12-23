@@ -572,7 +572,9 @@ fn build_narrate_prompt(
          CRITICAL: every [<uuid>] token in the summary MUST be one of the member claim ids above. \
          Do not invent claim ids. Do not cite claims outside this cluster. \
          Cite EVERY member claim id above at least once, as [<uuid>] with the full 36-character id \
-         exactly as listed; never shorten an id (for example to its first 8 characters).",
+         exactly as listed; never shorten an id (for example to its first 8 characters). \
+         The text of a claim may name other ids: do not repeat any id or part of an id that \
+         is not in the list above.",
         c.id, c.cluster_index, id_list,
     )
 }
@@ -1403,6 +1405,10 @@ mod tests {
                  36-character id exactly as listed; never shorten an id"
             ),
             "the prompt must ask for every member by full id, got: {prompt}"
+        );
+        assert!(
+            prompt.contains("do not repeat any id or part of an id that is not in the list above"),
+            "the prompt must keep the ids a claim reports out of the answer, got: {prompt}"
         );
     }
 
@@ -2443,6 +2449,31 @@ mod tests {
             .expect("accepted without the image");
         assert_eq!(c.title, "T x");
         assert_eq!(c.summary, format!("[{a}] x at https://ok.test/d."));
+    }
+
+    /// A checksum, an address with an id in it and a formula, all from the
+    /// claim, are accepted on the first answer (only one is scripted), and a
+    /// title keeps its plain text.
+    #[tokio::test]
+    async fn narrate_accepts_the_identifiers_a_claim_reports() {
+        let (a, record) = (Uuid::new_v4(), Uuid::new_v4());
+        let text = format!(
+            "Raw data (md5 d41d8cd98f00b204e9800998ecf8427e) at \
+             https://data.example/r/{record} for [C60-C70-C84] on Au(111)//Si(111)."
+        );
+        let mut p = scripted_pipeline(
+            vec![narration(
+                "Au(111)//Si(111) at 3 < 4",
+                format!("[{a}] {text}"),
+            )],
+            20,
+        );
+        let c = p
+            .narrate_cluster(&cluster_of(vec![a]), &[(a, text.clone())])
+            .await
+            .expect("accepted at once");
+        assert_eq!(c.summary, format!("[{a}] {text}"));
+        assert_eq!(c.title, "Au(111)//Si(111) at 3 < 4");
     }
 
     /// An answer too long to read between two model calls costs the retry.

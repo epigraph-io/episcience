@@ -372,7 +372,7 @@ A *verifier* is a per-skill rubric that gates acceptance of a generated narrativ
 `VerificationReason` carries the reject reasons:
 
 - `UncitedMember { claim_id }` — a claim in the cluster was not cited anywhere in the narrative.
-- `HallucinatedCitation { claim_id }` — the narrative named a claim outside the cluster, in any case and position (alone, several in one bracket, or outside brackets).
+- `HallucinatedCitation { claim_id }` — the narrative named a claim outside the cluster by its full id: in either case, alone, several in one bracket, or outside brackets, with any dash or emphasis inside it. An id inside a web address does not count, and 32 hex digits without dashes count only in brackets (elsewhere they may be a checksum).
 - `AbbreviatedCitation { token, claim_id }` — the narrative shortened a claim id; `claim_id` is the member it shortens, `null` when it is none's.
 - `KernelContradiction { claim_id }` — reserved for future use; the default rubric does not check this.
 - `SkillRejection { detail }` — skill-specific veto with free-form detail.
