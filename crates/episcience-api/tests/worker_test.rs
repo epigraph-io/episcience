@@ -1371,6 +1371,97 @@ async fn t_j6_the_staleness_recheck_marks_drift_as_the_owner() {
     assert_eq!(w.run_worklist(50).await.unwrap().rechecked, 0);
 }
 
+/// d6e08012. Retiring a cited claim marks the synthesis stale at the next
+/// recheck with the reason `claim_superseded`, though no belief moved: the
+/// control is the same recheck, just before, over the same beliefs. The event
+/// names the retired claim and no other: not the cited claims still current,
+/// not a retired claim nobody cites, and not a retired cited claim the owner
+/// cannot read. Kills: comparing beliefs only, reading every retired claim,
+/// and reporting a claim outside the principal's reach.
+#[tokio::test]
+async fn retiring_a_cited_claim_marks_the_synthesis_stale_with_its_belief_unchanged() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let h2 = support::principal(a, "h2").await;
+    let id = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let w = worker(&db, valid_llm(&db, id)).await;
+    assert_eq!(w.run_once().await.expect("run"), JobOutcome::Completed(id));
+
+    let cited: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT unnest(member_claim_ids) FROM synthesis_clusters WHERE synthesis_id = $1",
+    )
+    .bind(id)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert!(
+        cited.len() > 1,
+        "a cited claim that stays current: {cited:?}"
+    );
+    let retired = cited[0];
+    let uncited = support::any_public_claim(a).await;
+    assert!(!cited.contains(&uncited));
+    let hidden = support::claim(
+        a,
+        h2.agent,
+        "a cited claim the owner can no longer read",
+        0.7,
+        epigraph_core::TenancyDecl::group(h2.personal_group),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE synthesis_clusters SET member_claim_ids = member_claim_ids || $2
+          WHERE id = (SELECT id FROM synthesis_clusters WHERE synthesis_id = $1 LIMIT 1)",
+    )
+    .bind(id)
+    .bind(hidden)
+    .execute(a)
+    .await
+    .unwrap();
+    let retire = |claims: Vec<Uuid>| async move {
+        let n = sqlx::query("UPDATE claims SET is_current = false WHERE id = ANY($1)")
+            .bind(&claims)
+            .execute(a)
+            .await
+            .unwrap()
+            .rows_affected();
+        assert_eq!(n, claims.len() as u64);
+    };
+    let recheck = || async {
+        // One recheck period (15 minutes, 5037) has passed.
+        sqlx::query(
+            "UPDATE syntheses SET staleness_checked_at = now() - interval '16 minutes' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(a)
+        .await
+        .unwrap();
+        let r = w.run_worklist(50).await.expect("worklist");
+        let reason: Option<String> =
+            sqlx::query_scalar("SELECT stale_reason FROM syntheses WHERE id = $1")
+                .bind(id)
+                .fetch_one(a)
+                .await
+                .unwrap();
+        (r.rechecked, r.marked_stale, reason)
+    };
+
+    retire(vec![uncited, hidden]).await;
+    assert_eq!(recheck().await, (1, 0, None), "nothing it can see changed");
+
+    retire(vec![retired]).await;
+    assert_eq!(recheck().await, (1, 1, Some("claim_superseded".into())));
+    let events: Vec<(String, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT trigger, affected_claim_ids FROM synthesis_staleness_events WHERE synthesis_id = $1",
+    )
+    .bind(id)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(events, vec![("claim_superseded".into(), vec![retired])]);
+}
+
 /// T-J8. The seed filter on the stamped session: for a GROUP(T) synthesis it
 /// keeps public claims and T's claims and drops a claim of H1's personal
 /// group that H1 CAN read; for a PUBLIC synthesis it keeps public claims
