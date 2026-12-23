@@ -1,4 +1,3 @@
-use epigraph_crypto::ContentHasher;
 use epigraph_db::Viewer;
 use episcience_core::{BlobRef, BlobStorage, HashAlgorithm, Ownership, VerifyStatus, Visibility};
 use sqlx::Row;
@@ -112,8 +111,9 @@ impl BlobRepository {
     /// durable only when the CALLER commits; the file is placed before that,
     /// so a rollback or commit failure leaves at worst an unreferenced
     /// content-addressed file (harmless: the next upload of the same bytes
-    /// reuses it). Content-addressed: if the hash's file already exists, it is
-    /// not re-written (dedup), and the staging file is removed on drop. Each
+    /// reuses it). Content-addressed: if the hash's file already exists and
+    /// still has that hash, it is not re-written (dedup), and the staging file
+    /// is removed on drop; a damaged one is replaced by the upload. Each
     /// upload stages under its own `create_new` name, so a leftover or
     /// concurrent upload of the same content can never have a partial file
     /// renamed into place.
@@ -230,31 +230,12 @@ impl BlobRepository {
         Ok(blob)
     }
 
-    /// Read blob content from filesystem.
+    /// Read blob content from filesystem, whole.
     pub async fn read_content(blob_dir: &Path, content_hash: &[u8]) -> Result<Vec<u8>, DbError> {
-        if content_hash.len() < 4 {
-            return Err(DbError::Constraint(format!(
-                "content_hash too short: {} bytes",
-                content_hash.len()
-            )));
-        }
-        let hex = hex::encode(content_hash);
-        let path = blob_dir
-            .join(&hex[0..2])
-            .join(&hex[2..4])
-            .join(format!("{hex}.blob"));
-
-        tokio::fs::read(&path).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                DbError::NotFound {
-                    entity: "blob_file".into(),
-                    id: hex.clone(),
-                }
-            } else {
-                tracing::warn!(path = %path.display(), error = %e, "blob read failed");
-                DbError::Io(e.to_string())
-            }
-        })
+        let path = content_path(blob_dir, content_hash)?;
+        tokio::fs::read(&path)
+            .await
+            .map_err(|e| content_error(&path, content_hash, e))
     }
 
     /// Blob metadata by ID, UNFILTERED (internal use; request handlers use
@@ -436,10 +417,13 @@ impl BlobRepository {
         Ok(row_to_blob(&row))
     }
 
-    /// Verify blob integrity: re-hash file and compare to stored hash.
+    /// Verify blob integrity: re-hash the file (in chunks, never held whole)
+    /// and compare to stored hash.
     pub async fn verify_integrity(blob_dir: &Path, stored_hash: &[u8]) -> Result<bool, DbError> {
-        let content = Self::read_content(blob_dir, stored_hash).await?;
-        let actual = ContentHasher::hash(&content);
+        let path = content_path(blob_dir, stored_hash)?;
+        let actual = hash_file(&path)
+            .await
+            .map_err(|e| content_error(&path, stored_hash, e))?;
         Ok(actual[..] == stored_hash[..])
     }
 }
@@ -487,8 +471,51 @@ fn row_to_blob(row: &sqlx::postgres::PgRow) -> BlobRef {
     }
 }
 
-/// Move a staged upload to its content-addressed path, unless a file of that
-/// hash is already there (dedup; the staging file is then removed on drop).
+/// The content-addressed path of a local blob.
+fn content_path(blob_dir: &Path, content_hash: &[u8]) -> Result<PathBuf, DbError> {
+    if content_hash.len() < 4 {
+        return Err(DbError::Constraint(format!(
+            "content_hash too short: {} bytes",
+            content_hash.len()
+        )));
+    }
+    let hex = hex::encode(content_hash);
+    Ok(blob_dir
+        .join(&hex[0..2])
+        .join(&hex[2..4])
+        .join(format!("{hex}.blob")))
+}
+
+/// A failed read of a stored file: `NotFound` when it is absent.
+fn content_error(path: &Path, content_hash: &[u8], e: std::io::Error) -> DbError {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        DbError::NotFound {
+            entity: "blob_file".into(),
+            id: hex::encode(content_hash),
+        }
+    } else {
+        tracing::warn!(path = %path.display(), error = %e, "blob read failed");
+        DbError::Io(e.to_string())
+    }
+}
+
+/// BLAKE3 of a file, read in chunks on the blocking pool.
+async fn hash_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update_reader(std::fs::File::open(path)?)?;
+        Ok(hasher.finalize().into())
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// Move a staged upload to its content-addressed path, unless the file already
+/// there still has that hash (dedup; the staging file is then removed on
+/// drop). A stored file that is damaged, or cannot be read, is replaced: the
+/// staged bytes were hashed as they arrived, and the rename is atomic, so a
+/// reader sees the old file or the whole new one.
 async fn place_staged(blob_dir: &Path, staged: &mut StagedBlob) -> Result<(), DbError> {
     let hex = hex::encode(staged.content_hash);
     let dir = blob_dir.join(&hex[0..2]).join(&hex[2..4]);
@@ -496,7 +523,19 @@ async fn place_staged(blob_dir: &Path, staged: &mut StagedBlob) -> Result<(), Db
         .await
         .map_err(|e| DbError::Io(format!("Failed to create blob dir: {e}")))?;
     let file_path = dir.join(format!("{hex}.blob"));
-    if !file_path.exists() {
+    let intact = match hash_file(&file_path).await {
+        Ok(stored) if stored == staged.content_hash => true,
+        Ok(_) => {
+            tracing::warn!(path = %file_path.display(), "stored blob is damaged; replacing it with this upload");
+            false
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!(path = %file_path.display(), error = %e, "stored blob is unreadable; replacing it with this upload");
+            false
+        }
+    };
+    if !intact {
         let tmp = staged.guard.path().to_path_buf();
         tokio::fs::rename(&tmp, &file_path)
             .await
@@ -646,6 +685,7 @@ impl StagedBlob {
 #[cfg(test)]
 mod stage_tests {
     use super::*;
+    use epigraph_crypto::ContentHasher;
 
     fn entries(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
@@ -708,5 +748,53 @@ mod stage_tests {
         );
         drop(staged);
         assert!(entries(dir.path()).is_empty(), "{:?}", entries(dir.path()));
+    }
+
+    async fn staged(dir: &Path, data: &[u8]) -> StagedBlob {
+        let mut s = BlobRepository::stager(dir, data.len()).await.unwrap();
+        s.push(data).await.unwrap();
+        s.finish().await.unwrap()
+    }
+
+    // A stored file that no longer has its hash (cut short, or altered at the
+    // same length) is replaced by the next upload of the same bytes.
+    #[tokio::test]
+    async fn placing_an_upload_replaces_a_damaged_stored_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let data = b"the bytes of the upload";
+        let hash = ContentHasher::hash(data);
+        let path = content_path(dir.path(), &hash).unwrap();
+        for damaged in [&data[..7], &b"The bytes of the upload"[..], &b""[..]] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, damaged).unwrap();
+            assert!(!BlobRepository::verify_integrity(dir.path(), &hash)
+                .await
+                .unwrap());
+            let mut s = staged(dir.path(), data).await;
+            place_staged(dir.path(), &mut s).await.unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), data);
+            assert!(BlobRepository::verify_integrity(dir.path(), &hash)
+                .await
+                .unwrap());
+        }
+    }
+
+    // An intact stored file is kept (same inode), and the staging file of the
+    // duplicate upload is removed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn placing_an_upload_keeps_an_intact_stored_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = content_path(dir.path(), &ContentHasher::hash(b"same")).unwrap();
+        let mut first = staged(dir.path(), b"same").await;
+        place_staged(dir.path(), &mut first).await.unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        let mut again = staged(dir.path(), b"same").await;
+        let staging = again.staging_path().to_path_buf();
+        place_staged(dir.path(), &mut again).await.unwrap();
+        drop(again);
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+        assert!(!staging.exists());
     }
 }
