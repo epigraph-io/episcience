@@ -272,7 +272,7 @@ This workflow exercises every MCP write tool added in the Phase 8 surface-parity
 
 ### Pre-conditions
 
-- Episcience MCP server registered in `~/.mcp.json` per [`01-quickstart-extension.md`](01-quickstart-extension.md) Step 5.
+- Episcience MCP server mounted in the EpiGraph gateway, and the gateway registered with Claude Code, per [`01-quickstart-extension.md`](01-quickstart-extension.md) Step 5.
 - `EPISCIENCE_BLOB_DIR` and `EPISCIENCE_MAX_UPLOAD_BYTES` set on the MCP server's `env` block (the blob storage root and decoded-size ceiling). The MCP `attach_blob` tool enforces the ceiling on the base64-decoded payload.
 - A pre-existing sample (`POST /api/v1/eln/samples` from the HTTP layer, or via a previous MCP turn) — the MCP surface today does **not** expose sample-creation directly; samples are created via HTTP. Capture the `sample_id` for this turn.
 - A live EpiGraph agent id available — the MCP server is configured with a service `auth_agent_id` at startup (set on `EpiscienceServer::new`). All writes in this turn will be attributed to that agent; MCP clients cannot impersonate another agent.
@@ -283,7 +283,7 @@ This workflow exercises every MCP write tool added in the Phase 8 surface-parity
 
 In Claude Code:
 
-> Use `mcp__episcience__propose_protocol` with `title="AFM scan of batch 12"`, `steps=[{"order": 1, "instruction": "Mount on mica."}, {"order": 2, "instruction": "Scan at 500nm window."}]`, `equipment=["afm-bruker-3"]`.
+> Use `mcp__epigraph__propose_protocol` with `title="AFM scan of batch 12"`, `steps=[{"order": 1, "instruction": "Mount on mica."}, {"order": 2, "instruction": "Scan at 500nm window."}]`, `equipment=["afm-bruker-3"]`.
 
 The tool inserts a `protocols` row with the MCP-authenticated agent as `authored_by`, computes the BLAKE3 `content_hash`, and returns `{ id, content_hash_hex }`. Capture the `id` as `$PROTOCOL`.
 
@@ -296,7 +296,7 @@ SELECT id, title, version, authored_by FROM protocols WHERE id = $PROTOCOL;
 
 #### 2. `add_observation`
 
-> Use `mcp__episcience__add_observation` with `sample_id="<the-pre-existing-sample-uuid>"`, `content="AFM scan shows 87% well-formed tiles in batch 12."`, `relationship="measurement"`.
+> Use `mcp__epigraph__add_observation` with `sample_id="<the-pre-existing-sample-uuid>"`, `content="AFM scan shows 87% well-formed tiles in batch 12."`, `relationship="measurement"`.
 
 The tool records a kernel `claims` row (with `truth_value = 0.5`, neutral starting belief), a signed `evidence` row naming the observer and the sample, and a `sample_claims` link row, atomically. The claim's `agent_id` is the MCP-authenticated identity. Capture the returned `claim_id` as `$CLAIM`.
 
@@ -313,7 +313,7 @@ SELECT c.id, c.truth_value, sc.relationship, sc.sample_id
 
 #### 3. `attach_blob`
 
-> Use `mcp__episcience__attach_blob` with `file_bytes_base64="<base64-encoded PNG>"`, `filename="batch-12-afm-001.png"`, `mime_type="image/png"`, `sample_id="<sample-uuid>"`.
+> Use `mcp__epigraph__attach_blob` with `file_bytes_base64="<base64-encoded PNG>"`, `filename="batch-12-afm-001.png"`, `mime_type="image/png"`, `sample_id="<sample-uuid>"`.
 
 The tool decodes the base64, enforces the `EPISCIENCE_MAX_UPLOAD_BYTES` ceiling on the decoded payload, computes the BLAKE3 hash, writes to the filesystem under `EPISCIENCE_BLOB_DIR/{hash[0:2]}/{hash[2:4]}/{hash}.blob`, and inserts the `blobs` row. Capture the `id` as `$BLOB`.
 
@@ -330,7 +330,7 @@ The bytes on disk are deduplicated — re-uploading the same PNG produces a seco
 
 #### 4. `synthesize`
 
-> Use `mcp__episcience__synthesize` with `query="What does batch 12 say about tile yield?"`, `wait_for_completion=true`.
+> Use `mcp__epigraph__synthesize` with `query="What does batch 12 say about tile yield?"`, `wait_for_completion=true`.
 
 The tool enqueues a synthesis job (a row in `syntheses` and a row in `synthesis_jobs`), polls until the row reaches a terminal state, and returns the final row. Capture the `synthesis_id` as `$SYNTH`. The synthesis runs the full pipeline including Stage 6 (verifier) and Stage 7 (novelty); the verifier-accept path is Workflow A.
 
@@ -347,7 +347,7 @@ SELECT id, status, verifier_outcome->>'kind' AS verifier
 
 Sign the observation claim from step 2 — the canonical message is `claim_id|signer_id|signature_meaning|content` where `content` is the claim's text. Sign with the MCP agent's Ed25519 private key (the agent's keypair is the responsibility of the MCP client, not the episcience server).
 
-> Use `mcp__episcience__countersign` with `claim_id="$CLAIM"`, `signature_meaning="approved"`, `signature_hex="<128 hex chars>"`, `public_key_hex="<64 hex chars>"`.
+> Use `mcp__epigraph__countersign` with `claim_id="$CLAIM"`, `signature_meaning="approved"`, `signature_hex="<128 hex chars>"`, `public_key_hex="<64 hex chars>"`.
 
 The tool fetches the claim content, recomputes the canonical message, verifies the Ed25519 signature against the supplied public key, and only then inserts the `countersignatures` row. The `signer_id` is forced to the MCP-authenticated agent — clients cannot countersign on behalf of another agent.
 
