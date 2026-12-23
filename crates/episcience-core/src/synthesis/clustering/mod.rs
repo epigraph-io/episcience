@@ -166,6 +166,27 @@ mod tests {
         }
     }
 
+    /// Claims without an embedding, however many, do not push two known topics
+    /// into one cluster. The topics are a little alike, as real ones are.
+    #[test]
+    fn claims_without_an_embedding_do_not_mix_the_topics_of_the_others() {
+        for missing in [1u128, 12, 20, 60] {
+            let claims: Vec<Uuid> = (1..=24 + missing).map(id).collect();
+            let topic = |c: &Uuid| (c.as_u128() <= 24).then_some((c.as_u128() % 2) as usize);
+            let embeddings: HashMap<Uuid, Vec<f32>> = claims
+                .iter()
+                .filter_map(|c| Some((*c, near(topic(c)?, c.as_u128()))))
+                .collect();
+            let clusters = cluster_signed(&claims, &[], &embeddings, 12);
+            assert_eq!(clusters.len(), 12);
+            assert_eq!(clusters.concat().len(), claims.len());
+            for c in &clusters {
+                let topics: std::collections::HashSet<usize> = c.iter().filter_map(topic).collect();
+                assert!(topics.len() < 2, "{missing} missing, mixed: {c:?}");
+            }
+        }
+    }
+
     /// 40 claims all alike stay spread out: none of the 12 clusters exceeds
     /// twice the mean size.
     #[test]

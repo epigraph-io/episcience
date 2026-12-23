@@ -313,6 +313,8 @@ pub fn separate_on_contradicts(
 /// `clusters.len() <= max`. Similarity is the mean cosine between the two
 /// clusters' claims in `embeddings` (a claim with no embedding counts as 0).
 ///
+/// - Clusters without any embedding merge among themselves first: nothing says
+///   what they are about, so they are kept out of the topics that are known.
 /// - A merged cluster holds at most twice the mean cluster size at `max`
 ///   clusters, so one broad topic does not end up in a single cluster. The two
 ///   smallest clusters always fit, so a pair to merge always exists.
@@ -361,19 +363,28 @@ pub fn merge_until_cap(
             }
         }
 
+        let mut unknown: Vec<bool> = clusters
+            .iter()
+            .map(|c| !c.iter().any(|id| embeddings.contains_key(id)))
+            .collect();
+
         let mut live: Vec<usize> = (0..n).collect();
         while live.len() > max {
             // In (size, min-Uuid) order the first of equal pairs is the
             // smallest, so only a strictly better pair replaces it.
             live.sort_by_key(|&i| (clusters[i].len(), clusters[i][0]));
-            let mut best: Option<((bool, f64), usize, usize)> = None;
+            let mut best: Option<((bool, bool, f64), usize, usize)> = None;
             for (x, &i) in live.iter().enumerate() {
                 for &j in &live[x + 1..] {
                     let (a, b) = (clusters[i].len(), clusters[j].len());
                     if a + b > size_cap {
                         break; // `live` is sorted by size
                     }
-                    let key = (!contradicts[i][j], sum[i][j] / (a * b) as f64);
+                    let key = (
+                        !contradicts[i][j],
+                        unknown[i] && unknown[j],
+                        sum[i][j] / (a * b) as f64,
+                    );
                     if best.map_or(true, |(top, ..)| key > top) {
                         best = Some((key, i, j));
                     }
@@ -383,6 +394,7 @@ pub fn merge_until_cap(
             let merged = std::mem::take(&mut clusters[j]);
             clusters[i].extend(merged);
             clusters[i].sort();
+            unknown[i] &= unknown[j];
             live.retain(|&k| k != j);
             for &k in &live {
                 let s = sum[i][k] + sum[j][k];
