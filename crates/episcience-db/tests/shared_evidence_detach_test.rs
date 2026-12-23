@@ -1,14 +1,14 @@
 //! T-H2 (batch E1h): migration 5040 detaches the legacy
 //! `edges_shared_evidence` trigger from the kernel's `edges` table, and its
-//! compensating undo (`docs/runbooks/5040-undo.sql`) puts it back.
+//! undo (`docs/runbooks/5040-undo.sql`) un-records 5040 without putting the
+//! trigger back (backlog c4a824b3).
 //!
 //! A database built from the 5032 baseline never had the trigger, so "an
 //! application-role edge insert succeeds after 5040" alone would pass with an
-//! EMPTY 5040. The test therefore first gives a template clone the legacy
-//! trigger (through the undo script, which recreates the last legacy
-//! definition and un-records 5040), proves the trigger acts on an
-//! application-role edge insert (it derives a `shared_evidence` factor),
-//! re-applies 5040 with `episcience-migrate`'s own `ledger::run`, and proves
+//! EMPTY 5040. The test therefore un-records 5040 with the undo script, gives
+//! the clone the last legacy definition of the trigger (read from
+//! `migrations/legacy/001_initial_schema.sql`), proves the trigger acts on an
+//! application-role edge insert (its factor write refuses it), re-applies 5040 with `episcience-migrate`'s own `ledger::run`, and proves
 //! it no longer does.
 //!
 //! Later migrations (5041 on) are recorded on every fresh database, and the
@@ -26,6 +26,7 @@ use support::{principal, viewer_of, Principal, TestDb, WORKER_LOGIN};
 use uuid::Uuid;
 
 const UNDO_5040: &str = include_str!("../../../docs/runbooks/5040-undo.sql");
+const LEGACY_SCHEMA: &str = include_str!("../../../migrations/legacy/001_initial_schema.sql");
 const UNDO_5041: &str = include_str!("../../../docs/runbooks/5041-undo.sql");
 const UNDO_5042: &str = include_str!("../../../docs/runbooks/5042-undo.sql");
 const UNDO_5043: &str = include_str!("../../../docs/runbooks/5043-undo.sql");
@@ -50,6 +51,31 @@ async fn legacy_objects(db: &TestDb) -> (bool, bool) {
     .fetch_one(&db.admin)
     .await
     .expect("catalog read")
+}
+
+/// The LAST statement of the legacy schema that starts with `start`, through
+/// `end`.
+fn legacy_statement(start: &str, end: &str) -> &'static str {
+    let from = LEGACY_SCHEMA
+        .rfind(start)
+        .unwrap_or_else(|| panic!("the legacy schema has no `{start}`"));
+    let len = LEGACY_SCHEMA[from..]
+        .find(end)
+        .unwrap_or_else(|| panic!("`{start}` has no `{end}`"));
+    &LEGACY_SCHEMA[from..from + len + end.len()]
+}
+
+/// Creates the legacy trigger and its function, as a legacy database has them.
+async fn install_legacy_trigger(db: &TestDb) {
+    let function = legacy_statement(
+        "CREATE OR REPLACE FUNCTION create_shared_evidence_factor()",
+        "$$ LANGUAGE plpgsql;",
+    );
+    let trigger = legacy_statement("CREATE TRIGGER edges_shared_evidence", ";");
+    sqlx::raw_sql(&format!("{function}\n{trigger}"))
+        .execute(&db.admin)
+        .await
+        .expect("the legacy trigger");
 }
 
 async fn ledger_versions(db: &TestDb) -> Vec<i64> {
@@ -179,7 +205,9 @@ async fn two_evidence_edges(
     Ok(claims[1])
 }
 
-/// T-H2. With the legacy trigger back in place (the undo script), an
+/// T-H2. After the undo script, which leaves the trigger off, an
+/// application-role pair of evidence edges from one analysis succeeds. With
+/// the legacy trigger back in place (installed from the legacy schema), an
 /// application-role pair of evidence edges from one analysis is REFUSED: the
 /// legacy trigger is an invoker trigger that inserts a `shared_evidence`
 /// factor, and since kernel migration 217 the application role holds no
@@ -187,7 +215,8 @@ async fn two_evidence_edges(
 /// 208 the same insert derived the factor. After `ledger::run` re-applies
 /// 5040 the trigger and its function are gone, the same application-role
 /// insert succeeds, and no factor is derived. The undo refuses while 5040 is not recorded and
-/// while either object exists, changing nothing. Kills: 5040 without its DROP
+/// while a later version is, changing nothing. Kills: an undo that restores
+/// the trigger, 5040 without its DROP
 /// TRIGGER (the factor is still derived after the re-apply), 5040 without its
 /// DROP FUNCTION (the function survives), and an undo that does not un-record
 /// 5040 (the re-apply would do nothing).
@@ -232,19 +261,28 @@ async fn t_h2_5040_detaches_the_legacy_trigger_from_kernel_edges() {
     plain.close().await;
     let p = principal(&db.admin, "shared-evidence").await;
 
-    // The legacy state, as a legacy database has it.
+    // The undo un-records 5040 and leaves the trigger off, so evidence edges
+    // keep working for the application role.
     undo_later_versions(&db).await;
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5040).execute(&db.admin).await),
         ""
     );
-    assert_eq!(legacy_objects(&db).await, (true, true));
+    assert_eq!(legacy_objects(&db).await, (false, false));
     assert!(
         !ledger_versions(&db).await.contains(&5040),
         "5040 un-recorded"
     );
     let e = db_err(sqlx::raw_sql(UNDO_5040).execute(&db.admin).await);
     assert!(e.contains("5040 is not recorded"), "{e:?}");
+
+    two_evidence_edges(&db, &scoped, &p, "undone")
+        .await
+        .expect("the application-role insert after the 5040 undo");
+
+    // The legacy state, as a legacy database has it.
+    install_legacy_trigger(&db).await;
+    assert_eq!(legacy_objects(&db).await, (true, true));
 
     // The legacy trigger acts on an application-role edge insert: it tries
     // to write `factors`, which the application role may not (kernel 217).
@@ -274,18 +312,4 @@ async fn t_h2_5040_detaches_the_legacy_trigger_from_kernel_edges() {
         0,
         "no factor is derived once the trigger is detached"
     );
-
-    // The undo refuses while either object exists (here: a stray function of
-    // that name), and records nothing.
-    sqlx::raw_sql(
-        "CREATE FUNCTION public.create_shared_evidence_factor() RETURNS trigger \
-         LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;",
-    )
-    .execute(&db.admin)
-    .await
-    .expect("a stray function");
-    undo_later_versions(&db).await;
-    let e = db_err(sqlx::raw_sql(UNDO_5040).execute(&db.admin).await);
-    assert!(e.contains("already exists; nothing changed"), "{e:?}");
-    assert_eq!(*ledger_versions(&db).await.last().unwrap(), 5040);
 }

@@ -394,8 +394,10 @@ episcience-migrate verify   # must exit 0
 busy table `run` fails with nothing applied; run it again. Effect: the kernel no longer derives
 `shared_evidence` factors from `analysis --provides_evidence--> claim` edges (EpiScience's legacy trigger
 did); existing factor rows are untouched. Rollback, on an explicit decision only:
-`docs/runbooks/5040-undo.sql` recreates the last legacy definition and un-records 5040 (it refuses unless
-5040 is recorded, and while either object exists). The previous binaries need none of the retired
+`docs/runbooks/5040-undo.sql` un-records 5040 (it refuses unless 5040 is recorded, and while a later
+version is). It does not put the trigger back: the application role may not write `factors` since kernel
+migration 217, so with the trigger in place the second evidence edge from one analysis would fail. The
+previous binaries need none of the retired
 variables: their server and MCP server warn about them and their worker refuses the client ones, so the
 environment cleaned for this step boots them unchanged.
 

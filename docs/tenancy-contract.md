@@ -15,7 +15,7 @@ Nothing outside the list may be referenced; everything on it is asserted.
 | Boot probe (`episcience_db::tenancy_contract::probe`) | the server and the MCP binary, right after connecting and before serving | the process exits non-zero, listing every failed item |
 | `episcience-migrate verify` | the function above plus ledger consistency | non-zero exit (the deploy guard) |
 | CI (`kernel_contract` tests) | all of the above against the schema the **pinned** kernel rev builds, plus a negative case per item except C1 (see the residuals register) | red build |
-| Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the same suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
+| Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the whole test suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
 
 The preamble and `verify` fail with `kernel contract v1: <item> failed: …`; the
 boot probe fails with `tenancy contract v1 probe failed: <item>: expected …`
@@ -393,8 +393,10 @@ function `create_shared_evidence_factor()` (from the hand-applied
 migration lint's only kernel-object allowlist entry, admitted at that version
 only. With it the kernel no longer derives `shared_evidence` factors from
 `analysis --provides_evidence--> claim` edges (residuals register); its
-compensating undo, on an explicit decision only, is
-`docs/runbooks/5040-undo.sql`.
+undo, on an explicit decision only, is `docs/runbooks/5040-undo.sql`. The undo
+only un-records 5040 and leaves the trigger off: kernel migration 217 took the
+application role's INSERT on `factors`, so a restored trigger would fail the
+second evidence edge from one analysis.
 
 ## Residuals register
 
@@ -439,7 +441,7 @@ it.
 | Rollback to the pre-ownership binary | that binary reads samples, protocols and blobs with no ownership filter (and countersignatures by claim), so a row written as `group` in one of those tables becomes readable by every token holder after a rollback; `docs/runbooks/e1c-rollback-vocabulary.sql` prints the per-table count first, for the operator to decide on before starting that binary | operator decision at rollback time |
 | Stranded running jobs | the worker stops between jobs on SIGTERM, but a job cut off mid-stage (a kill, a crash, a stop timeout), or one whose `finish` / `retry` call still fails transiently after four tries, stays `running`, and the claim definer never picks a running job up again; its stage transactions rolled back. (A transient database failure of the authority checks or of a stage's session is retried like any transient failure, never taken as an authority refusal) | an operator puts it back (a privileged `running -> queued`); a worker-side reclaim definer if it recurs |
 | Unstamped novelty reads (CLOSED) | the worker used to score novelty on its unstamped application pool, where the candidate's job row is owner-private, so it found no prior and scored every synthesis as fully novel (fail safe, no leak) | closed in the request-stamping batch: stage 7 reads on the stamped stage transaction as the job principal (a reader other than the job principal is refused). Syntheses scored by the worker before the fix keep their stored score until rescored |
-| Shared-evidence factors after the detach | 5040 removed the legacy EpiScience trigger that derived kernel `shared_evidence` factors from `analysis --provides_evidence--> claim` edges; nothing maintains those factors now (existing rows stay) | a kernel-owned derivation, if the factors are wanted (`docs/runbooks/5040-undo.sql` restores the legacy trigger on request) |
+| Shared-evidence factors after the detach | 5040 removed the legacy EpiScience trigger that derived kernel `shared_evidence` factors from `analysis --provides_evidence--> claim` edges; nothing maintains those factors now (existing rows stay) | a kernel-owned derivation, if the factors are wanted (the legacy trigger cannot come back: it fails edge writes since kernel migration 217) |
 | Contract test gap | C1 (a missing kernel role) is not exercised by a test: the kernel roles are cluster-scoped and shared with other workloads, and dropping or renaming one would break them. It is asserted by 5033 and the boot probe | review |
 
 Dropped blob upload follow-ups: dropped (operator 2026-11-30, backlog 77f9bea2).

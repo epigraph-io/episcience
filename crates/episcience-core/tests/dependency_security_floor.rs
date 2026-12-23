@@ -27,6 +27,17 @@
 //! - `serde_json` < 1.0.157: unbounded recursion when deserializing nested raw
 //!   values (RUSTSEC-2026-0650, fixed in 1.0.157).
 //!
+//! - The TLS and HTTP stack under `sqlx` and `reqwest`: `rustls` < 0.23.46
+//!   (RUSTSEC-2026-0285, -0346, -0348, -0349), `rustls-webpki` < 0.103.16
+//!   (RUSTSEC-2026-0382), `h2` < 0.4.16 (RUSTSEC-2026-0258) and `url` < 2.5.9
+//!   (RUSTSEC-2026-0592).
+//!
+//! - `crossbeam-epoch` < 0.9.20: RUSTSEC-2026-0204.
+//!
+//! `webpki-roots` (RUSTSEC-2026-0381) has no floor here: the lockfile also
+//! holds 0.26.11, which only re-exports the 1.x roots, and this test compares
+//! every copy. `cargo audit` (`.github/workflows/audit.yml`) covers it.
+//!
 //! Every resolved copy of a package is checked, not just the first, and the
 //! comparison is numeric (a string compare orders 0.10.9 above 0.10.80).
 
@@ -39,6 +50,11 @@ const FLOORS: &[(&str, [u64; 3])] = &[
     ("jsonwebtoken", [10, 3, 0]),
     ("rmcp", [3, 9, 0]),
     ("serde_json", [1, 0, 157]),
+    ("rustls", [0, 23, 46]),
+    ("rustls-webpki", [0, 103, 16]),
+    ("h2", [0, 4, 16]),
+    ("url", [2, 5, 9]),
+    ("crossbeam-epoch", [0, 9, 20]),
 ];
 
 fn workspace_lockfile() -> String {
