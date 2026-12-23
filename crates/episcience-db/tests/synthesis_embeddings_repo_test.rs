@@ -112,3 +112,144 @@ async fn upsert_nonexistent_synthesis_fails() {
     .await;
     assert!(result.is_err(), "should fail FK violation");
 }
+
+/// A row that reached `deleted`, `failed` or `rejected` keeps the vector it
+/// had, and search never returns it; the others stay searchable, stale ones on
+/// request. Kills: any one status dropped from the filter, and a filter that
+/// also hides live rows.
+#[tokio::test]
+async fn search_skips_deleted_failed_and_rejected_rows() {
+    let db = TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let viewer = support::viewer_of(&pool, support::principal(&pool, "reader").await.agent).await;
+    let mut live = Vec::new();
+    for status in [
+        "pending", "running", "complete", "deleted", "failed", "rejected",
+    ] {
+        let (id, _) = create_synthesis(&pool).await;
+        SynthesisEmbeddingsRepository::upsert(
+            &pool,
+            id,
+            &test_embedding(),
+            "mock",
+            "narrative_head",
+        )
+        .await
+        .unwrap();
+        let done = status == "complete";
+        sqlx::query(
+            "UPDATE syntheses SET status = $2, narrative = CASE WHEN $3 THEN 'text' END,
+                    completed_at = CASE WHEN $3 THEN now() END WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(done)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{status}: {e}"));
+        if ["pending", "running", "complete"].contains(&status) {
+            live.push(id);
+        }
+    }
+    let hits =
+        SynthesisEmbeddingsRepository::search(&pool, &test_embedding(), 50, 0.5, &viewer, true)
+            .await
+            .unwrap();
+    let mut found: Vec<Uuid> = hits.iter().map(|h| h.0).collect();
+    found.sort();
+    live.sort();
+    assert_eq!(found, live);
+}
+
+/// 4912537e. `recompute-embeddings`: a dry run counts and writes nothing; with
+/// `apply` every complete synthesis (a stale one too) gets the vector of its
+/// text past the title, under the given model name, and a failed synthesis'
+/// vector is left alone; a session row security filters is refused. Kills:
+/// embedding the title, keeping the old label, writing on a dry run, and
+/// reporting success over the rows a filtered session happens to see.
+#[tokio::test]
+async fn recompute_replaces_the_vectors_of_complete_syntheses() {
+    use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+    use episcience_db::synthesis::reembed::recompute;
+
+    let db = TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let mut ids = Vec::new();
+    for (status, stale) in [("complete", false), ("complete", true), ("failed", false)] {
+        let (id, _) = create_synthesis(&pool).await;
+        SynthesisEmbeddingsRepository::upsert(
+            &pool,
+            id,
+            &test_embedding(),
+            "text-embedding-3-small",
+            "narrative_head",
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE syntheses SET status = $2,
+                    narrative = CASE WHEN $2 = 'complete' THEN E'# The title\n\nThe finding.' END,
+                    completed_at = CASE WHEN $2 = 'complete' THEN now() END,
+                    stale_since = CASE WHEN $3 THEN now() END,
+                    stale_reason = CASE WHEN $3 THEN 'belief_drift' END
+              WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(stale)
+        .execute(&pool)
+        .await
+        .unwrap();
+        ids.push(id);
+    }
+    let embedder = MockProvider::new(EmbeddingConfig::openai(1536));
+    // (label, holds the vector of the finding) per synthesis.
+    let want = embedder.generate("The finding.").await.unwrap();
+    let stored = || async {
+        let mut out = Vec::new();
+        for id in &ids {
+            let row: (String, bool) = sqlx::query_as(
+                "SELECT embedding_model, (embedding <=> $2::real[]::vector) < 0.0001
+                   FROM synthesis_embeddings WHERE synthesis_id = $1",
+            )
+            .bind(id)
+            .bind(&want)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            out.push(row);
+        }
+        out
+    };
+    let old = ("text-embedding-3-small".to_string(), false);
+    let new = ("a-model".to_string(), true);
+    let mut admin = episcience_db::ledger::connect_with(db.admin_options())
+        .await
+        .unwrap();
+
+    let dry = recompute(&mut admin, &embedder, "a-model", false)
+        .await
+        .unwrap();
+    assert_eq!((dry.found, dry.written), (2, 0));
+    assert_eq!(
+        dry.by_model,
+        vec![("text-embedding-3-small".to_string(), 2)]
+    );
+    assert_eq!(stored().await, vec![old.clone(); 3]);
+
+    let mut narrow = episcience_db::ledger::connect_with(db.login_options(support::APP_LOGIN))
+        .await
+        .unwrap();
+    let e = recompute(&mut narrow, &embedder, "a-model", true)
+        .await
+        .expect_err("a filtered session")
+        .to_string();
+    assert!(e.contains("cannot see every synthesis"), "{e}");
+    assert_eq!(stored().await, vec![old.clone(); 3]);
+
+    let done = recompute(&mut admin, &embedder, "a-model", true)
+        .await
+        .unwrap();
+    assert_eq!((done.found, done.written), (2, 2));
+    assert_eq!(stored().await, vec![new.clone(), new, old]);
+}

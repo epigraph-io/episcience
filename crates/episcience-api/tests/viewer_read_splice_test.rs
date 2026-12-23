@@ -16,7 +16,7 @@ mod testdb;
 
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::StatusCode;
-use axum_test::TestServer;
+use axum_test::{TestResponse, TestServer};
 use chrono::{DateTime, Utc};
 use epigraph_core::TenancyDecl;
 use epigraph_crypto::ContentHasher;
@@ -26,10 +26,12 @@ use episcience_api::mcp::list_countersignatures::ListCountersignaturesArgs;
 use episcience_api::mcp::EpiscienceServer;
 use episcience_api::middleware::{AuthContext, JwtConfig};
 use episcience_api::state::ElnState;
+use episcience_db::NotebookRepository;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::Extensions;
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Duration;
 use testdb::{Principal, TestDb};
 use uuid::Uuid;
 
@@ -234,6 +236,166 @@ async fn fulltext_search_returns_what_the_kernel_would_show_the_caller() {
     let h2_hits = search_ids(&server, c.h2.agent, &c.word).await;
     assert_eq!(h2_hits, public);
     assert!(!h2_hits.contains(&c.h1_group.id));
+}
+
+async fn search(server: &TestServer, agent: Uuid, params: &[(&str, &str)]) -> TestResponse {
+    let (n, v) = bearer(&mint_test_jwt(agent));
+    let mut req = server.get("/api/v1/eln/search/fulltext").add_header(n, v);
+    for (k, val) in params {
+        req = req.add_query_param(k, val);
+    }
+    req.await
+}
+
+/// A claim that is no longer current is left out of a search unless the caller
+/// asks for it, and is then marked; its replacement is neither. Kills: the
+/// `is_current` condition dropped, the flag inverted, and the opt-in ignored.
+#[tokio::test]
+async fn fulltext_search_leaves_out_retired_claims_unless_asked() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    // As a supersede leaves the pair: the newer claim points at the older one,
+    // which stops being current.
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(c.h1_public.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE claims SET supersedes = $1 WHERE id = $2")
+        .bind(c.h1_public.id)
+        .bind(c.h1_group.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+
+    let marks = |resp: TestResponse| {
+        assert_eq!(resp.status_code(), StatusCode::OK);
+        let mut out: Vec<(Uuid, bool)> = resp
+            .json::<Vec<serde_json::Value>>()
+            .iter()
+            .map(|h| {
+                (
+                    h["claim_id"].as_str().unwrap().parse().unwrap(),
+                    h["retired"].as_bool().expect("retired is a boolean"),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut current = vec![(c.h1_group.id, false), (c.h2_public.id, false)];
+    current.sort();
+    assert_eq!(
+        marks(search(&server, c.h1.agent, &[("q", &c.word)]).await),
+        current
+    );
+    let mut all = current;
+    all.push((c.h1_public.id, true));
+    all.sort();
+    assert_eq!(
+        marks(
+            search(
+                &server,
+                c.h1.agent,
+                &[("q", &c.word), ("include_retired", "true")]
+            )
+            .await
+        ),
+        all
+    );
+}
+
+/// A limit below 1 answers one hit and one above the maximum answers the
+/// maximum. Kills: a negative LIMIT reaching Postgres (500), and no maximum.
+#[tokio::test]
+async fn fulltext_search_clamps_its_limit() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    copy_claim(&db.admin, c.h1_public.id, "clamp", 101, "now()").await;
+    for (limit, want) in [("-1", 1), ("0", 1), ("100000", 100)] {
+        let resp = search(&server, c.h1.agent, &[("q", "copy"), ("limit", limit)]).await;
+        assert_eq!(resp.status_code(), StatusCode::OK, "limit {limit}");
+        assert_eq!(
+            resp.json::<Vec<serde_json::Value>>().len(),
+            want,
+            "limit {limit}"
+        );
+    }
+}
+
+/// A search that cannot finish is stopped at its own time limit and answered
+/// 503, and the limit does not stay on the connection. Kills: no time limit
+/// (the request hangs until the lock goes), a limit set outside a transaction
+/// (it does nothing), and one left on the pooled session.
+#[tokio::test]
+async fn a_fulltext_search_is_stopped_at_its_time_limit() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+
+    let mut lock = db.admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE claims IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let limit = Duration::from_millis(NotebookRepository::SEARCH_TIMEOUT_MS.into());
+    let resp = tokio::time::timeout(limit * 3, search(&server, c.h1.agent, &[("q", &c.word)]))
+        .await
+        .expect("the search ends by itself while the table is locked");
+    assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.text().contains("took too long"), "{}", resp.text());
+    lock.rollback().await.unwrap();
+
+    let app = testdb::app_db_for(&db.admin).await;
+    let viewer = testdb::viewer_of(&db.admin, c.h1.agent).await;
+    let mut conn = app.read_as(&viewer).await.unwrap();
+    let setting = "SELECT current_setting('statement_timeout')";
+    let before: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let hits = NotebookRepository::fulltext_search(&mut conn, &viewer, &c.word, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 3, "the search runs once the lock is gone");
+    let after: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+/// The export keeps a retired claim, and its hash covers the mark: retiring
+/// one changes the hash of the export, and nothing else about it does. Kills:
+/// the export dropping retired claims, and the route never reading the flag.
+#[tokio::test]
+async fn notebook_export_keeps_and_marks_a_retired_claim() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(c.h1_public.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let mut entries = [&c.h1_public, &c.h2_public];
+    entries.sort_by_key(|e| e.created_at);
+    let mut input = String::new();
+    for e in entries {
+        input.push_str(&e.id.to_string());
+        input.push_str(&e.content);
+        input.push_str(&e.truth_value.to_string());
+        input.push_str(&e.created_at.to_rfc3339());
+        if e.id == c.h1_public.id {
+            input.push_str("RETIRED: superseded, retracted or a duplicate; not the current record");
+        }
+    }
+    assert_eq!(
+        export_hash_for(&server, c.h2.agent, &c.label).await,
+        hex::encode(ContentHasher::hash(input.as_bytes()))
+    );
 }
 
 /// `n` public claims copied from claim `like` (author, owner), each with its

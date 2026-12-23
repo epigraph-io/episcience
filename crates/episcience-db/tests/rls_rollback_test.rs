@@ -148,6 +148,9 @@ const UNDO_5042: &str = include_str!("../../../docs/runbooks/5042-undo.sql");
 const UNDO_5043: &str = include_str!("../../../docs/runbooks/5043-undo.sql");
 const UNDO_5045: &str = include_str!("../../../docs/runbooks/5045-undo.sql");
 const UNDO_5046: &str = include_str!("../../../docs/runbooks/5046-undo.sql");
+const UNDO_5047: &str = include_str!("../../../docs/runbooks/5047-undo.sql");
+const UNDO_5048: &str = include_str!("../../../docs/runbooks/5048-undo.sql");
+const UNDO_5050: &str = include_str!("../../../docs/runbooks/5050-undo.sql");
 
 async fn ledger_versions(db: &TestDb) -> Vec<i64> {
     sqlx::query_scalar("SELECT version FROM episcience_meta._sqlx_migrations ORDER BY 1")
@@ -250,8 +253,11 @@ async fn the_e1e_undo_reverts_to_e1d_and_run_reapplies_on_narrowed_data() {
         .unwrap();
     assert_eq!(n, 1);
 
-    // 5046's, 5045's, 5043's, 5042's, 5041's, E1h's and E1f's migrations come off first
+    // 5050's, 5048's, 5047's, 5046's, 5045's, 5043's, 5042's, 5041's, E1h's and E1f's migrations come off first
     // (e1e-undo refuses while they are recorded; pinned below).
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5050).execute(a).await), "");
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5048).execute(a).await), "");
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5047).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5046).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5045).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5043).execute(a).await), "");
@@ -328,7 +334,7 @@ async fn the_e1e_undo_reverts_to_e1d_and_run_reapplies_on_narrowed_data() {
     );
 
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5036 to 5046 re-apply");
+    ledger::run(&mut conn).await.expect("5036 to 5050 re-apply");
     assert_eq!(
         catalog::findings(&mut conn).await.unwrap(),
         Vec::<String>::new()
@@ -347,7 +353,10 @@ async fn the_5035_undo_refuses_while_e1e_is_recorded() {
     assert!(e.contains("run docs/runbooks/e1e-undo.sql first"), "{e:?}");
     assert_eq!(
         ledger_versions(&db).await,
-        vec![5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046]
+        vec![
+            5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046,
+            5047, 5048, 5050
+        ]
     );
 }
 
@@ -356,8 +365,7 @@ async fn the_5035_undo_refuses_while_e1e_is_recorded() {
 /// `5040-undo.sql` while 5041 is; after `5042-undo.sql`, `5041-undo.sql` and
 /// `5040-undo.sql`, `e1f-undo.sql` removes exactly 5038's guard and 5039's
 /// detector and their ledger rows, after which `verify` refuses (pending) and
-/// `episcience-migrate run` re-applies 5038 to 5042 (the 5040 detach
-/// removes the legacy trigger the 5040 undo put back) and `verify` passes.
+/// `episcience-migrate run` re-applies 5038 to 5042 and `verify` passes.
 /// Kills: the ordering guard removed from e1e-undo (it would strand 5038/5039
 /// over an E1d catalog) or from e1f-undo (it would strand 5040 over an E1e
 /// ledger), and e1f-undo missing an object (the re-apply fails on "already
@@ -370,7 +378,10 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
     assert!(e.contains("run docs/runbooks/e1f-undo.sql first"), "{e:?}");
     assert_eq!(
         ledger_versions(&db).await,
-        vec![5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046]
+        vec![
+            5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046,
+            5047, 5048, 5050
+        ]
     );
     let e = db_err(sqlx::raw_sql(E1F_UNDO).execute(a).await);
     assert!(
@@ -379,7 +390,10 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
     );
     assert_eq!(
         ledger_versions(&db).await,
-        vec![5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046]
+        vec![
+            5032, 5033, 5034, 5035, 5036, 5037, 5038, 5039, 5040, 5041, 5042, 5043, 5045, 5046,
+            5047, 5048, 5050
+        ]
     );
 
     let e = db_err(sqlx::raw_sql(UNDO_5040).execute(a).await);
@@ -387,6 +401,9 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
         e.contains("a later EpiScience migration is recorded"),
         "{e:?}"
     );
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5050).execute(a).await), "");
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5048).execute(a).await), "");
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5047).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5046).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5045).execute(a).await), "");
     assert_eq!(db_err(sqlx::raw_sql(UNDO_5043).execute(a).await), "");
@@ -415,9 +432,9 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
     assert!(
         ledger::verify(&mut conn).await.is_err(),
-        "5038 to 5046 pending"
+        "5038 to 5050 pending"
     );
-    ledger::run(&mut conn).await.expect("5038 to 5046 re-apply");
+    ledger::run(&mut conn).await.expect("5038 to 5050 re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
     assert_eq!(
         count(
@@ -426,7 +443,7 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
         )
         .await,
         0,
-        "the re-applied 5040 detached the trigger the undo put back"
+        "neither the 5040 undo nor the re-apply leaves the legacy trigger"
     );
 }
 
@@ -470,10 +487,22 @@ async fn the_5041_undo_narrows_the_skill_check_and_run_reapplies_it() {
     let db = TestDb::fresh().await;
     let p = support::principal(&db.admin, "wiki-undo").await;
     let fresh = ledger_versions(&db).await;
-    assert_eq!(*fresh.last().unwrap(), 5046);
-    // 5046 (the queue defer), 5045 (the claim links), 5043 (the external-blob columns) and 5042 (the
+    assert_eq!(*fresh.last().unwrap(), 5050);
+    // 5050 (the parent locks), 5048 (the deleted text), 5047 (the queue leases), 5046 (the queue defer), 5045 (the claim links), 5043 (the external-blob columns) and 5042 (the
     // wiki columns) come off first: 5041-undo refuses while either is recorded (pinned in
     // `the_5042_undo_drops_the_wiki_columns_and_run_reapplies_them`).
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5050).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5048).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5047).execute(&db.admin).await),
+        ""
+    );
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5046).execute(&db.admin).await),
         ""
@@ -535,7 +564,7 @@ async fn the_5041_undo_narrows_the_skill_check_and_run_reapplies_it() {
     assert!(e.contains("5041 is not recorded"), "{e:?}");
 
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5041 to 5046 re-apply");
+    ledger::run(&mut conn).await.expect("5041 to 5050 re-apply");
     assert_eq!(ledger_versions(&db).await, fresh);
     ledger::verify(&mut conn).await.expect("verify passes");
     skill_row(&db, &p, "wiki_article")
@@ -577,10 +606,22 @@ async fn the_5042_undo_drops_the_wiki_columns_and_run_reapplies_them() {
     let db = TestDb::fresh().await;
     let p = support::principal(&db.admin, "wiki-cols-undo").await;
     let fresh = ledger_versions(&db).await;
-    assert_eq!(*fresh.last().unwrap(), 5046);
+    assert_eq!(*fresh.last().unwrap(), 5050);
     assert_eq!(wiki_objects(&db).await, 5);
-    // 5046, 5045 and 5043 come off first: 5042-undo refuses while 5043 is recorded (pinned in
+    // 5050, 5048, 5047, 5046, 5045 and 5043 come off first: 5042-undo refuses while 5043 is recorded (pinned in
     // `the_5043_undo_refuses_external_rows_and_drops_its_columns`).
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5050).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5048).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5047).execute(&db.admin).await),
+        ""
+    );
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5046).execute(&db.admin).await),
         ""
@@ -640,7 +681,7 @@ async fn the_5042_undo_drops_the_wiki_columns_and_run_reapplies_them() {
     assert!(e.contains("5042 is not recorded"), "{e:?}");
 
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5042 to 5046 re-apply");
+    ledger::run(&mut conn).await.expect("5042 to 5050 re-apply");
     assert_eq!(ledger_versions(&db).await, fresh);
     ledger::verify(&mut conn).await.expect("verify passes");
     assert_eq!(wiki_objects(&db).await, 5);
@@ -720,7 +761,7 @@ async fn the_5043_undo_refuses_external_rows_and_drops_its_columns() {
     let db = TestDb::fresh().await;
     let p = support::principal(&db.admin, "ext-blob-undo").await;
     let fresh = ledger_versions(&db).await;
-    assert_eq!(*fresh.last().unwrap(), 5046);
+    assert_eq!(*fresh.last().unwrap(), 5050);
     assert_eq!(external_blob_objects(&db).await, 17);
 
     let e = db_err(sqlx::raw_sql(UNDO_5042).execute(&db.admin).await);
@@ -735,6 +776,18 @@ async fn the_5043_undo_refuses_external_rows_and_drops_its_columns() {
     assert!(
         e.contains("a later EpiScience migration is recorded"),
         "{e:?}"
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5050).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5048).execute(&db.admin).await),
+        ""
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5047).execute(&db.admin).await),
+        ""
     );
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5046).execute(&db.admin).await),
@@ -779,7 +832,7 @@ async fn the_5043_undo_refuses_external_rows_and_drops_its_columns() {
     assert!(e.contains("5043 is not recorded"), "{e:?}");
 
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5043 to 5046 re-apply");
+    ledger::run(&mut conn).await.expect("5043 to 5050 re-apply");
     assert_eq!(ledger_versions(&db).await, fresh);
     ledger::verify(&mut conn).await.expect("verify passes");
     assert_eq!(external_blob_objects(&db).await, 17);
@@ -828,7 +881,7 @@ async fn the_5043_undo_refuses_a_session_that_cannot_see_every_blob() {
     let db = TestDb::fresh().await;
     let p = support::principal(&db.admin, "ext-blob-undo-rls").await;
     let fresh = ledger_versions(&db).await;
-    assert_eq!(*fresh.last().unwrap(), 5046);
+    assert_eq!(*fresh.last().unwrap(), 5050);
     let hidden = uuid::Uuid::now_v7();
     sqlx::query(
         "INSERT INTO blobs (id, filename, mime_type, size_bytes, content_hash, uploader_id, \
@@ -889,4 +942,75 @@ async fn the_5043_undo_refuses_a_session_that_cannot_see_every_blob() {
         .await,
         1
     );
+}
+
+/// The 5048 undo refuses while a deleted synthesis still carries its text (the
+/// 5032 checks reject the row) and changes nothing then; once decided about,
+/// it restores the 5032 rule, un-records 5048, and `run` re-applies it. Under
+/// 5048 only a deleted row may carry a text without being complete. Kills: an
+/// undo that fails half way, one that leaves the wide rule, and a 5048 that
+/// drops the rule for every status.
+#[tokio::test]
+async fn the_5048_undo_refuses_deleted_text_and_run_reapplies_it() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let p = support::principal(a, "delete-undo").await;
+    let id = support::pending_synthesis(a, &p, episcience_core::Visibility::Group).await;
+    let set = |status: &'static str| async move {
+        db_err(
+            sqlx::query(
+                "UPDATE syntheses SET status = $2, narrative = 'text', completed_at = now()
+                  WHERE id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .execute(a)
+            .await,
+        )
+    };
+    for status in ["pending", "running", "failed", "rejected"] {
+        let e = set(status).await;
+        assert!(e.contains("syntheses_check"), "{status}: {e:?}");
+    }
+    assert_eq!(set("complete").await, "");
+    assert_eq!(set("deleted").await, "");
+
+    let fresh = ledger_versions(&db).await;
+    let e = db_err(sqlx::raw_sql(UNDO_5048).execute(a).await);
+    assert!(
+        e.contains("a later EpiScience migration is recorded"),
+        "{e:?}"
+    );
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5050).execute(a).await), "");
+    let without_later = ledger_versions(&db).await;
+    assert_eq!(without_later.last(), Some(&5048));
+    let e = db_err(sqlx::raw_sql(UNDO_5048).execute(a).await);
+    assert!(e.contains("still carry their text"), "{e:?}");
+    assert_eq!(ledger_versions(&db).await, without_later);
+
+    sqlx::query("UPDATE syntheses SET narrative = NULL, completed_at = NULL WHERE id = $1")
+        .bind(id)
+        .execute(a)
+        .await
+        .expect("a deleted row without its text");
+    assert_eq!(db_err(sqlx::raw_sql(UNDO_5048).execute(a).await), "");
+    assert_eq!(
+        ledger_versions(&db).await,
+        without_later[..without_later.len() - 1].to_vec()
+    );
+    let e = set("deleted").await;
+    assert!(
+        e.contains("syntheses_check"),
+        "the 5032 rule is back: {e:?}"
+    );
+    let e = db_err(sqlx::raw_sql(UNDO_5048).execute(a).await);
+    assert!(e.contains("5048 is not recorded"), "{e:?}");
+
+    let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
+    ledger::run(&mut conn)
+        .await
+        .expect("5048 and later re-apply");
+    ledger::verify(&mut conn).await.expect("verify passes");
+    assert_eq!(ledger_versions(&db).await, fresh);
+    assert_eq!(set("deleted").await, "");
 }

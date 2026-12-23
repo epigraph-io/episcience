@@ -178,6 +178,7 @@ async fn run_owned(
         resolve_pool,
         principal,
         synthesis_id: payload.synthesis_id,
+        claim: None,
     });
     handler.run(&session, payload, principal).await
 }
@@ -1069,17 +1070,16 @@ async fn uncited_narration_fails_the_job_at_stage_4_without_compose_or_refinemen
     cleanup(&pool, synthesis_id).await;
 }
 
-/// The LLM usage on the row is PER ATTEMPT, on the failure path as on the
-/// success path: a first attempt that fails at Stage 4 records its own
-/// provider and its 2 calls; the queue's retry (a fresh run of the same row,
-/// here with another provider) overwrites them with the retry's provider and
-/// exactly the calls the retry made, never the sum of both attempts.
+/// The LLM usage on the row covers every attempt: a first attempt that fails
+/// at Stage 4 records its own provider and its 2 calls; the queue's retry (a
+/// fresh run of the same row, here with another provider) records its own
+/// provider and the calls of BOTH attempts, which the call budget counts.
 ///
 /// Kills: recording usage on success only (attempt 1 would leave the
-/// create-time values); a cumulative count across attempts; a failure-path
-/// record that a later attempt does not replace.
+/// create-time values); a count that restarts with each attempt; a
+/// failure-path provider that a later attempt does not replace.
 #[tokio::test]
-async fn llm_usage_is_recorded_per_attempt_across_a_failed_attempt_and_its_retry() {
+async fn llm_usage_covers_a_failed_attempt_and_its_retry() {
     let pool = connect().await;
     let synthesis_id = Uuid::now_v7();
     let query = "origami";
@@ -1137,9 +1137,8 @@ async fn llm_usage_is_recorded_per_attempt_across_a_failed_attempt_and_its_retry
         .await
         .expect("status");
     assert_eq!(status, "complete");
-    // `assert_records_the_llm_that_ran` compares against exactly the retry's
-    // own count, so `first_calls + second.calls()` fails it.
-    assert_records_the_llm_that_ran(&pool, synthesis_id, "live-stage5", second.calls()).await;
+    let calls = first_calls + second.calls();
+    assert_records_the_llm_that_ran(&pool, synthesis_id, "live-stage5", calls).await;
 
     cleanup(&pool, synthesis_id).await;
 }
@@ -1264,7 +1263,7 @@ impl epigraph_interfaces::LlmProvider for PerCallModelLlm {
     }
 }
 
-/// An LLM double (`inner`) whose FIRST call soft-deletes the synthesis
+/// An LLM double (`inner`) whose `on_call`-th call soft-deletes the synthesis
 /// through the write `DELETE /syntheses/{id}` makes ([`delete_as_owner`]),
 /// then answers as `inner` would: the user removes the row while its
 /// job is in Stage 4. Its own `name()` / `model_name()` tell a recorded
@@ -1273,21 +1272,22 @@ struct DeletingLlm<I> {
     pool: PgPool,
     synthesis_id: Uuid,
     inner: I,
-    deleted: std::sync::atomic::AtomicBool,
+    /// The call it deletes the row on, counted down to 0.
+    calls_left: std::sync::atomic::AtomicI32,
 }
 
 impl<I> DeletingLlm<I> {
-    fn new(pool: PgPool, synthesis_id: Uuid, inner: I) -> Self {
+    fn new(pool: PgPool, synthesis_id: Uuid, on_call: i32, inner: I) -> Self {
         Self {
             pool,
             synthesis_id,
             inner,
-            deleted: std::sync::atomic::AtomicBool::new(false),
+            calls_left: std::sync::atomic::AtomicI32::new(on_call),
         }
     }
 
     fn deleted(&self) -> bool {
-        self.deleted.load(std::sync::atomic::Ordering::SeqCst)
+        self.calls_left.load(std::sync::atomic::Ordering::SeqCst) <= 0
     }
 }
 
@@ -1311,7 +1311,11 @@ impl<I: epigraph_interfaces::LlmProvider> epigraph_interfaces::LlmProvider for D
         &self,
         prompt: &str,
     ) -> Result<serde_json::Value, epigraph_interfaces::LlmError> {
-        if !self.deleted.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if self
+            .calls_left
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+            == 1
+        {
             delete_as_owner(&self.pool, self.synthesis_id).await;
         }
         self.inner.complete_json(prompt).await
@@ -1385,6 +1389,7 @@ async fn a_synthesis_deleted_mid_job_records_no_usage_and_stays_deleted() {
     let llm = Arc::new(DeletingLlm::new(
         pool.clone(),
         synthesis_id,
+        3, // the compose, the last call
         LiveStage5Llm::new(pool.clone(), synthesis_id),
     ));
     let handler = SynthesisJobHandler::new(
@@ -1404,8 +1409,8 @@ async fn a_synthesis_deleted_mid_job_records_no_usage_and_stays_deleted() {
 
     assert_eq!(
         llm_usage(&pool, synthesis_id).await,
-        ("mock".into(), "mock-model".into(), 0),
-        "no LLM usage is recorded on a row deleted mid-job"
+        ("mock".into(), "mock-model".into(), 3),
+        "a row deleted mid-job keeps the calls made and names no LLM"
     );
     assert_eq!(
         status_narrative_and_edges(&pool, synthesis_id).await,
@@ -1485,7 +1490,7 @@ async fn a_retry_of_a_deleted_synthesis_does_not_restart_it() {
 }
 
 /// A run that FAILS after the user deleted its synthesis (here Stage 4: the
-/// row is deleted on the first narration, and every narration cites no
+/// row is deleted on the second narration, and every narration cites no
 /// member) records nothing on the row either and says nothing about it: the
 /// failure path's usage record is conditional too, so the row keeps its
 /// create-time `llm_*` values, and finding the row no longer live there
@@ -1493,7 +1498,7 @@ async fn a_retry_of_a_deleted_synthesis_does_not_restart_it() {
 /// `synthesis.failed` event for the public row (events on), no retry.
 ///
 /// Kills: an unconditional `record_llm_usage` on the failure path (the row
-/// would name `deleting-mock` with the attempt's 2 calls); a failure path
+/// would name `deleting-mock`); a failure path
 /// that ignores the 0-row record (a retryable `Failed`, and
 /// `synthesis.failed` published for the deleted row).
 #[tokio::test]
@@ -1519,6 +1524,7 @@ async fn a_synthesis_deleted_before_a_failed_attempt_ends_records_no_usage() {
     let llm = Arc::new(DeletingLlm::new(
         pool.clone(),
         synthesis_id,
+        2, // the first cluster's second and last try
         UncitedNarrationLlm::new(pool.clone(), synthesis_id),
     ));
     let handler = SynthesisJobHandler::new(
@@ -1538,8 +1544,8 @@ async fn a_synthesis_deleted_before_a_failed_attempt_ends_records_no_usage() {
 
     assert_eq!(
         llm_usage(&pool, synthesis_id).await,
-        ("mock".into(), "mock-model".into(), 0),
-        "a failed attempt records no LLM usage on a row deleted mid-job"
+        ("mock".into(), "mock-model".into(), 2),
+        "a row deleted mid-job keeps the calls made and names no LLM"
     );
     assert_eq!(
         status_narrative_and_edges(&pool, synthesis_id).await,
@@ -1978,10 +1984,11 @@ async fn run_deleted_before(
     }
     let payload_value = plain_payload(synthesis_id, "origami");
     insert_synthesis_job_row(pool, synthesis_id, &payload_value).await;
-    // Stage 4's first narration is the run's first model call.
+    // Stage 4's last narration is the run's second model call.
     let deleting = Arc::new(DeletingLlm::new(
         pool.clone(),
         synthesis_id,
+        2,
         LiveStage5Llm::new(pool.clone(), synthesis_id),
     ));
     let live = Arc::new(LiveStage5Llm::new(pool.clone(), synthesis_id));
@@ -2027,7 +2034,7 @@ async fn run_deleted_before(
 /// transactions holds the row and stops on a deleted one, like every write
 /// after stage 9b. The job runs no model after the deletion it can see, ends
 /// with the terminal `Authority` stop naming the deletion, and leaves the
-/// row as the user left it (no LLM record, outcome, provenance or event).
+/// row as the user left it (no outcome, provenance or event).
 ///
 /// Kills, each on its own deletion point: the stage-2 write opened without
 /// the live check (snapshot and membership stored on the deleted row, then
@@ -2082,8 +2089,8 @@ async fn a_synthesis_deleted_before_a_stage_2_to_4_write_gets_none_of_its_rows()
         );
         assert_eq!(
             usage,
-            ("mock".to_string(), 0),
-            "{point:?}: no LLM record on the deleted row"
+            ("mock".to_string(), i32::try_from(calls).unwrap()),
+            "{point:?}: only the calls made while the row was live"
         );
         match result {
             Err(RunError::Authority(m)) => assert!(
@@ -2330,9 +2337,10 @@ async fn synthesis_events_are_published_for_public_syntheses_only() {
 /// E1d review R10: stage 6 plans its prerequisite (`COMPOSED_OF`) edges from
 /// the synthesis ROW, the source every publishability check reads, not from
 /// the job payload: a prerequisite named only in the payload gets no edge,
-/// the row's gets one. Kills: planning from `payload.prereq_synthesis_ids`
+/// the row's gets one, provided its text was given to the composer: one with
+/// no result gets none. Kills: planning from `payload.prereq_synthesis_ids`
 /// (a payload that disagrees with the row would publish an edge to an input
-/// the checks never saw).
+/// the checks never saw), planning every prerequisite of the row.
 #[tokio::test]
 async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     let pool = connect().await;
@@ -2340,8 +2348,19 @@ async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     insert_synthesis_row(&pool, synthesis_id, "origami").await;
     let on_row = Uuid::now_v7();
     insert_synthesis_row(&pool, on_row, "row prerequisite").await;
-    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = ARRAY[$2]::uuid[] WHERE id = $1")
+    sqlx::query(
+        "UPDATE syntheses SET status = 'complete', narrative = 'n', completed_at = now() \
+          WHERE id = $1",
+    )
+    .bind(on_row)
+    .execute(&pool)
+    .await
+    .expect("the prerequisite's result");
+    let without_result = Uuid::now_v7();
+    insert_synthesis_row(&pool, without_result, "no result").await;
+    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = ARRAY[$2, $3]::uuid[] WHERE id = $1")
         .bind(synthesis_id)
+        .bind(without_result)
         .bind(on_row)
         .execute(&pool)
         .await
@@ -2382,6 +2401,7 @@ async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     assert_eq!(targets, vec![on_row]);
     cleanup(&pool, synthesis_id).await;
     cleanup(&pool, on_row).await;
+    cleanup(&pool, without_result).await;
 }
 
 // `UncitedNarrationLlm` answers every Stage 4 narrate prompt with a summary

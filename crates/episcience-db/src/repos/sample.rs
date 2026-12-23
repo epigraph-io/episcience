@@ -191,33 +191,43 @@ impl SampleRepository {
         rows.iter().map(row_to_sample).collect()
     }
 
-    /// Change the status of a sample `viewer` may edit; `NotFound` when it is
-    /// absent or not writable (authorization and write in one statement).
-    pub async fn update_status_as<'e, E: sqlx::PgExecutor<'e>>(
-        executor: E,
+    /// Change the status of a sample `viewer` may edit from `expected` (the
+    /// status the caller checked the transition against) to `new_status`:
+    /// `NotFound` when it is absent or not writable, `Conflict` when its status
+    /// is no longer `expected`. The check and the write are one statement, so
+    /// of two concurrent changes from the same status only one is applied.
+    pub async fn update_status_as(
+        conn: &mut sqlx::PgConnection,
         id: Uuid,
+        expected: SampleStatus,
         new_status: SampleStatus,
         viewer: &Viewer,
     ) -> Result<Sample, DbError> {
         let sql = viewer.splice_write(
             &format!(
                 "UPDATE samples s SET status = $2, updated_at = NOW()
-                  WHERE s.id = $1 /* {{WRITABLE:s}} */
+                  WHERE s.id = $1 AND s.status = $3 /* {{WRITABLE:s}} */
                   RETURNING {SAMPLE_COLS}"
             ),
-            3,
+            4,
         );
-        let mut q = sqlx::query(&sql).bind(id).bind(new_status.as_str());
+        let mut q = sqlx::query(&sql)
+            .bind(id)
+            .bind(new_status.as_str())
+            .bind(expected.as_str());
         if let Some(groups) = viewer.writable_bind() {
             q = q.bind(groups);
         }
-        let row = q
-            .fetch_optional(executor)
-            .await?
-            .ok_or_else(|| DbError::NotFound {
-                entity: "sample".into(),
-                id: id.to_string(),
-            })?;
+        let changed = q.fetch_optional(&mut *conn).await?;
+        if changed.is_none() {
+            // Absent or not writable is `NotFound`, raised here.
+            Self::get_writable(&mut *conn, id, viewer).await?;
+        }
+        let row = changed.ok_or_else(|| {
+            DbError::Conflict(format!(
+                "the status of sample {id} is no longer {expected}: read it again"
+            ))
+        })?;
         row_to_sample(&row)
     }
 

@@ -9,6 +9,7 @@ use axum_extra::extract::Multipart;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use crate::auth::tenancy::{bound_identity, RequestedOwnership, RequestedVisibility};
@@ -386,6 +387,43 @@ async fn get_blob_metadata(
 
 // ── Download content ──────────────────────────────────────────────────
 
+/// Bytes read from a stored file per chunk of a download.
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A response body that reads `file` as the client takes it, one chunk at a
+/// time: a download never holds the whole file in memory.
+fn file_body(file: tokio::fs::File) -> Body {
+    Body::from_stream(futures_util::stream::try_unfold(file, |mut file| async {
+        let mut chunk = Vec::with_capacity(DOWNLOAD_CHUNK_BYTES);
+        let n = file.read_buf(&mut chunk).await?;
+        Ok::<_, std::io::Error>((n > 0).then_some((chunk, file)))
+    }))
+}
+
+/// `Content-Disposition` for a download named `filename` (any string the
+/// uploader chose), per RFC 6266: a quoted ASCII `filename`, where a character
+/// that would end or alter the quoted string, or is not printable ASCII, is
+/// `_`, and the exact name percent-encoded in `filename*` (RFC 8187).
+fn attachment_disposition(filename: &str) -> String {
+    let ascii: String = filename
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' => '_',
+            ' '..='~' => c,
+            _ => '_',
+        })
+        .collect();
+    let mut exact = String::with_capacity(filename.len());
+    for b in filename.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            exact.push(char::from(b));
+        } else {
+            exact.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{exact}")
+}
+
 async fn download_blob(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -400,17 +438,18 @@ async fn download_blob(
     if blob.storage != BlobStorage::Local {
         return Ok(external_location_response(&blob));
     }
-    let content = BlobRepository::read_content(&state.blob_dir, &blob.content_hash).await?;
+    let (file, len) = BlobRepository::open_content(&state.blob_dir, &blob.content_hash).await?;
     let hash_hex = hex::encode(&blob.content_hash);
 
     let response = Response::builder()
         .header(header::CONTENT_TYPE, &blob.mime_type)
         .header(
             header::CONTENT_DISPOSITION,
-            format!("attachment; filename=\"{}\"", blob.filename),
+            attachment_disposition(&blob.filename),
         )
+        .header(header::CONTENT_LENGTH, len)
         .header("X-Content-Hash", &hash_hex)
-        .body(Body::from(content))
+        .body(file_body(file))
         .map_err(|e| ApiError::Internal(format!("failed to build response: {e}")))?;
 
     Ok(response)

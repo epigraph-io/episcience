@@ -20,6 +20,31 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The longest query a synthesis may carry, in bytes. The compose call sends
+/// the query with every cluster summary as one process argument, which Linux
+/// caps at 128 KiB; the narration calls do not carry it, so an oversize query
+/// would fail only after they were all paid for.
+pub const MAX_QUERY_BYTES: usize = 16 * 1024;
+
+/// The longest query the pipeline runs, in bytes: one stored before
+/// [`MAX_QUERY_BYTES`] was enforced, or inherited from such a synthesis, still
+/// leaves the compose call half its argument for the summaries.
+pub const MAX_STORED_QUERY_BYTES: usize = 64 * 1024;
+
+/// Refuse a query over `limit` bytes.
+///
+/// # Errors
+/// The message to report, naming both sizes.
+pub fn check_query_len(query: &str, limit: usize) -> Result<(), String> {
+    if query.len() > limit {
+        return Err(format!(
+            "query is {} bytes; the limit is {limit}",
+            query.len()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SynthesisStatus {
@@ -194,6 +219,32 @@ pub struct Synthesis {
     pub failure_reason: Option<String>,
     /// Autonomy level that produced this synthesis: "co_pilot" | "autopilot" | "autonomous".
     /// `None` is equivalent to "autopilot" (group visibility, countersign required).
+    pub autonomy_level: Option<String>,
+}
+
+/// A [`Synthesis`] as a list shows it: everything but the narrative and the
+/// subgraph snapshot, which can be large. Read those with the single-row get.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SynthesisSummary {
+    pub id: Uuid,
+    pub query: String,
+    pub agent_id: Uuid,
+    pub status: SynthesisStatus,
+    pub parent_synthesis_id: Option<Uuid>,
+    pub narrative_format: Option<String>,
+    pub clustering_method: String,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub llm_call_count: i32,
+    pub prereq_synthesis_ids: Option<Vec<Uuid>>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub stale_since: Option<DateTime<Utc>>,
+    pub stale_reason: Option<String>,
+    pub content_hash: Vec<u8>,
+    pub visibility: Visibility,
+    pub owner_group_id: Option<Uuid>,
+    pub failure_reason: Option<String>,
     pub autonomy_level: Option<String>,
 }
 

@@ -225,6 +225,165 @@ async fn post_syntheses_empty_query_returns_422() {
     );
 }
 
+/// Input the pipeline cannot use is refused at submission (422) with nothing
+/// written, on create and on refine: a query over the limit, an unknown
+/// `traversal_config` field, an out-of-range value, and (public only) a
+/// `workflow_run_id` that names no workflow the caller can read (absent, or
+/// another group's, with the same message) or one of a group it only reads.
+/// The boundary query, a partial config, and a group synthesis naming that
+/// workflow are accepted. Kills: any check missing from either route, one that
+/// writes first, and a workflow check that ignores the visibility, tests read
+/// access only, or tells the two unreadable cases apart.
+#[tokio::test]
+async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let me = testdb::principal(&pool, "submitter").await;
+    let other = testdb::principal(&pool, "other").await;
+    let (hn, hv) = bearer(&mint_test_jwt(me.agent));
+    let limit = episcience_core::synthesis::MAX_QUERY_BYTES;
+    let team = testdb::team_group(&pool, &other, &[(me.agent, "reader")]).await;
+    let (theirs, read_only) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, owner) in [(theirs, other.personal_group), (read_only, team)] {
+        sqlx::query(
+            "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
+             VALUES ($1, $2, 'a goal', 'group', $3)",
+        )
+        .bind(id)
+        .bind(format!("wf-{id}"))
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("another group's workflow");
+    }
+    let absent = Uuid::now_v7();
+    let mine = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM syntheses WHERE agent_id = $1 ORDER BY id")
+            .bind(me.agent)
+            .fetch_all(&pool)
+            .await
+            .expect("my syntheses")
+    };
+
+    let resp = server
+        .post("/api/v1/eln/syntheses")
+        .add_header(hn.clone(), hv.clone())
+        .json(&serde_json::json!({
+            "query": "q".repeat(limit),
+            "traversal_config": {"max_hops": 1},
+            "workflow_run_id": absent,
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 202, "{}", resp.text());
+    let parent: Uuid = resp.json::<serde_json::Value>()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(mine().await, vec![parent]);
+
+    let refine = format!("/api/v1/eln/syntheses/{parent}/refine");
+    let mut workflow_refusals = Vec::new();
+    for (path, body, says) in [
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q".repeat(limit + 1)}),
+            "the limit is",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "traversal_config": {"max_hop": 1}}),
+            "max_hop",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "traversal_config": {"relevance_prune": 2}}),
+            "relevance_prune",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": absent}),
+            "names no workflow",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": theirs}),
+            "names no workflow",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": read_only}),
+            "may not write to",
+        ),
+        (
+            refine.as_str(),
+            serde_json::json!({"query": "q".repeat(limit + 1)}),
+            "the limit is",
+        ),
+        (
+            refine.as_str(),
+            serde_json::json!({"traversal_config": {"max_hop": 1}}),
+            "max_hop",
+        ),
+    ] {
+        let resp = server
+            .post(path)
+            .add_header(hn.clone(), hv.clone())
+            .json(&body)
+            .await;
+        let text = resp.text();
+        assert_eq!(resp.status_code(), 422, "{path} ({says}): {text}");
+        assert!(text.contains(says), "{path}: {text}");
+        if says == "names no workflow" {
+            workflow_refusals.push(
+                text.replace(&absent.to_string(), "ID")
+                    .replace(&theirs.to_string(), "ID"),
+            );
+        }
+    }
+    assert_eq!(workflow_refusals[0], workflow_refusals[1]);
+    assert_eq!(mine().await, vec![parent], "a refusal writes nothing");
+    cleanup_synthesis(&pool, parent).await;
+}
+
+/// Refining a synthesis whose stored query is over the submission limit is not
+/// refused for text the caller did not send; only one too long to run is, and
+/// the message says whose query it is. Kills: the submission limit applied to
+/// the inherited query, and no limit on it.
+#[tokio::test]
+async fn a_refinement_may_inherit_a_query_over_the_submission_limit() {
+    use episcience_core::synthesis::{MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES};
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let me = testdb::principal(&pool, "refiner").await;
+    let (hn, hv) = bearer(&mint_test_jwt(me.agent));
+    let parent = testdb::pending_synthesis(&pool, &me, episcience_core::Visibility::Group).await;
+    for (bytes, status) in [
+        (MAX_QUERY_BYTES + 1, 202),
+        (MAX_STORED_QUERY_BYTES + 1, 422),
+    ] {
+        sqlx::query("UPDATE syntheses SET query = repeat('q', $2) WHERE id = $1")
+            .bind(parent)
+            .bind(i32::try_from(bytes).unwrap())
+            .execute(&pool)
+            .await
+            .expect("a query stored before the limit");
+        let resp = server
+            .post(&format!("/api/v1/eln/syntheses/{parent}/refine"))
+            .add_header(hn.clone(), hv.clone())
+            .json(&serde_json::json!({}))
+            .await;
+        assert_eq!(resp.status_code(), status, "{}", resp.text());
+        if status == 422 {
+            let text = resp.text();
+            assert!(
+                text.contains("the query inherited from synthesis"),
+                "{text}"
+            );
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Test 4: no auth header → 401
 // ──────────────────────────────────────────────────────────────────────────────
@@ -1465,6 +1624,153 @@ async fn patch_visibility_owner_succeeds_to_public() {
     cleanup_synthesis(&pool, id).await;
 }
 
+/// A public synthesis with its job row: its owner and its id.
+async fn public_synthesis_with_job(pool: &PgPool) -> (Uuid, Uuid) {
+    let owner = testdb::principal(pool, "owner").await;
+    let id = Uuid::now_v7();
+    SynthesisRepository::create_pending(
+        pool,
+        id,
+        "narrowed while a run writes",
+        owner.agent,
+        None,
+        &[],
+        "anthropic",
+        "claude-sonnet-4-6",
+        episcience_core::Ownership::new(owner.personal_group, Visibility::Public),
+    )
+    .await
+    .expect("seed synthesis");
+    sqlx::query(
+        "INSERT INTO synthesis_jobs (id, job_type, payload, state, principal_id) \
+         VALUES ($1, 'synthesis', jsonb_build_object('synthesis_id', $1), 'queued', $2)",
+    )
+    .bind(id)
+    .bind(owner.agent)
+    .execute(pool)
+    .await
+    .expect("seed job");
+    (owner.agent, id)
+}
+
+/// The PATCH that makes synthesis `id` a group one.
+async fn narrow(server: &TestServer, who: Uuid, id: Uuid) -> TestResponse {
+    let (hn, hv) = bearer(&mint_test_jwt(who));
+    server
+        .patch(&format!("/api/v1/eln/syntheses/{id}/visibility"))
+        .add_header(hn, hv)
+        .json(&serde_json::json!({"visibility": "group"}))
+        .await
+}
+
+async fn visibility_of(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT visibility FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("visibility")
+}
+
+/// A visibility change that meets a run's write in a real deadlock still
+/// succeeds: the run holds the job row and then writes the synthesis, the
+/// request holds the synthesis and waits for the job row. Kills: the retry of
+/// `update_visibility` removed.
+#[tokio::test]
+async fn patch_visibility_survives_a_deadlock_with_a_run() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = &db.admin;
+    let server = build_test_server(pool.clone()).await;
+    let (owner, id) = public_synthesis_with_job(pool).await;
+
+    let mut run = pool.begin().await.unwrap();
+    // The request, which waits first, is the one the database ends.
+    sqlx::query("SET LOCAL deadlock_timeout = '60s'")
+        .execute(&mut *run)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM synthesis_jobs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *run)
+        .await
+        .unwrap();
+    let runs_write = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                    AND query LIKE 'UPDATE syntheses%')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Only gets through once the request has let the synthesis go.
+        sqlx::query("UPDATE syntheses SET failure_reason = 'written by the run' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *run)
+            .await
+            .expect("the run's write");
+        run.commit().await.unwrap();
+    };
+    let (resp, ()) = tokio::time::timeout(std::time::Duration::from_secs(50), async {
+        tokio::join!(narrow(&server, owner, id), runs_write)
+    })
+    .await
+    .expect("the deadlock is broken");
+
+    assert_eq!(
+        resp.status_code(),
+        axum::http::StatusCode::NO_CONTENT,
+        "{}",
+        resp.text()
+    );
+    assert_eq!(visibility_of(pool, id).await, "group");
+}
+
+/// The retry is bounded, and only a deadlock is retried: a request that loses
+/// every time ends with an error after three runs of its transaction, another
+/// database error after one. Kills: a retry without an end, or of every error.
+#[tokio::test]
+async fn patch_visibility_gives_up_after_three_deadlocks() {
+    for (code, runs) in [("40P01", 3_i64), ("55P03", 1)] {
+        let db = testdb::TestDb::fresh().await;
+        let pool = &db.admin;
+        let server = build_test_server(pool.clone()).await;
+        let (owner, id) = public_synthesis_with_job(pool).await;
+        // A sequence keeps its count when the transaction rolls back.
+        for ddl in [
+            "CREATE SEQUENCE public.test_runs".to_string(),
+            "GRANT USAGE ON SEQUENCE public.test_runs TO PUBLIC".to_string(),
+            format!(
+                "CREATE FUNCTION public.test_lose() RETURNS trigger LANGUAGE plpgsql AS \
+                 $f$ BEGIN PERFORM nextval('public.test_runs'); \
+                 RAISE EXCEPTION 'lost' USING ERRCODE = '{code}'; END $f$"
+            ),
+            "CREATE TRIGGER test_lose BEFORE UPDATE OF visibility ON syntheses \
+             FOR EACH ROW EXECUTE FUNCTION public.test_lose()"
+                .to_string(),
+        ] {
+            sqlx::query(&ddl).execute(pool).await.expect("test trigger");
+        }
+        let resp = narrow(&server, owner, id).await;
+        assert_eq!(
+            resp.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{code}"
+        );
+        let ran: i64 = sqlx::query_scalar("SELECT last_value FROM public.test_runs")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(ran, runs, "{code}");
+        assert_eq!(visibility_of(pool, id).await, "public", "{code}");
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Test 28: PATCH visibility — non-owner 403
 // ──────────────────────────────────────────────────────────────────────────────
@@ -2314,4 +2620,190 @@ async fn a_team_writer_lists_gets_and_edits_a_team_synthesis() {
     assert_eq!((vis.as_str(), status.as_str()), ("public", "deleted"));
     cleanup_synthesis(&pool, team_id).await;
     cleanup_synthesis(&pool, personal).await;
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// The list is bounded and carries no narrative or snapshot
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Kills: a negative limit or offset reaching Postgres (500), a list without a
+/// maximum, and a list that returns the narrative or the snapshot.
+#[tokio::test]
+async fn the_list_is_bounded_and_returns_summaries() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let server = build_test_server(pool.clone()).await;
+    let owner = testdb::principal(&pool, "owner").await;
+    let id = testdb::pending_synthesis(&pool, &owner, Visibility::Group).await;
+    SynthesisRepository::save_narrative(&pool, id, "the whole narrative", &[7; 32])
+        .await
+        .expect("complete it");
+    sqlx::query(
+        "INSERT INTO syntheses (id, query, agent_id, status, content_hash, subgraph_snapshot, \
+                                clustering_method, llm_provider, llm_model, visibility, owner_group_id, created_at) \
+         SELECT gen_random_uuid(), 'filler', agent_id, 'pending', content_hash, subgraph_snapshot, \
+                clustering_method, llm_provider, llm_model, visibility, owner_group_id, created_at - interval '1 day' \
+           FROM syntheses, generate_series(1, 500) WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("500 more rows");
+
+    let list = |limit: &'static str, offset: &'static str| {
+        let (hn, hv) = bearer(&mint_test_jwt(owner.agent));
+        let req = server
+            .get("/api/v1/eln/syntheses")
+            .add_query_param("limit", limit)
+            .add_query_param("offset", offset)
+            .add_header(hn, hv);
+        async move {
+            let resp = req.await;
+            assert_eq!(resp.status_code(), axum::http::StatusCode::OK, "{limit}");
+            resp.json::<Vec<serde_json::Value>>()
+        }
+    };
+    assert_eq!(list("100000", "0").await.len(), 500);
+    let rows = list("-1", "-5").await;
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    assert_eq!(row["id"], serde_json::json!(id), "newest first");
+    assert_eq!(row["status"], "complete");
+    assert_eq!(row["query"], "fixture synthesis");
+    for absent in ["narrative", "subgraph_snapshot"] {
+        assert!(!row.contains_key(absent), "{absent} is not in a list");
+    }
+
+    // The single-row read still has both.
+    let (hn, hv) = bearer(&mint_test_jwt(owner.agent));
+    let one: serde_json::Value = server
+        .get(&format!("/api/v1/eln/syntheses/{id}"))
+        .add_header(hn, hv)
+        .await
+        .json();
+    assert_eq!(one["narrative"], "the whole narrative");
+    assert!(one["subgraph_snapshot"].is_object());
+}
+
+/// Kills: a negative limit on the samples list reaching Postgres (500).
+#[tokio::test]
+async fn the_samples_list_clamps_a_negative_limit() {
+    let db = testdb::TestDb::fresh().await;
+    let server = build_test_server(db.admin.clone()).await;
+    let agent = testdb::principal(&db.admin, "agent").await.agent;
+    let (hn, hv) = bearer(&mint_test_jwt(agent));
+    let resp = server
+        .get("/api/v1/eln/samples")
+        .add_query_param("limit", "-1")
+        .add_header(hn, hv)
+        .await;
+    assert_eq!(resp.status_code(), axum::http::StatusCode::OK);
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 179c0c80: DELETE of a COMPLETED synthesis
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Deleting a completed synthesis answers 204 and takes it out of the list,
+/// the search and the by-id reads, while a completed neighbour with the same
+/// text stays in all of them. A second DELETE answers 404. Kills: the 5032
+/// checks (500), a search that ranks deleted rows, and a by-id read that still
+/// returns the text.
+#[tokio::test]
+async fn deleting_a_completed_synthesis_removes_it_from_lists_and_search() {
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let owner = testdb::principal(&pool, "owner").await;
+    let query = format!("a completed synthesis to delete {}", Uuid::now_v7());
+    let vector = MockProvider::new(EmbeddingConfig::openai(1536))
+        .generate(&query)
+        .await
+        .expect("mock embed");
+    let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+    for id in [gone, kept] {
+        SynthesisRepository::create_pending(
+            &pool,
+            id,
+            &query,
+            owner.agent,
+            None,
+            &[],
+            "anthropic",
+            "claude-sonnet-4-6",
+            episcience_core::Ownership::new(owner.personal_group, Visibility::Group),
+        )
+        .await
+        .expect("seed synthesis");
+        sqlx::query(
+            "UPDATE syntheses SET status = 'complete', narrative = 'its text', completed_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("complete it");
+        episcience_db::SynthesisEmbeddingsRepository::upsert(
+            &pool,
+            id,
+            &vector,
+            "mock",
+            "narrative_head",
+        )
+        .await
+        .expect("its vector");
+    }
+    let token = mint_test_jwt(owner.agent);
+    // Which of `gone` and `kept` the list and the search return, in that order
+    // (the suite's database holds other tests' public rows too).
+    let seen = || async {
+        let mut out = Vec::new();
+        let (hn, hv) = bearer(&token);
+        let listed: TestResponse = server.get("/api/v1/eln/syntheses").add_header(hn, hv).await;
+        let (hn, hv) = bearer(&token);
+        let found: TestResponse = server
+            .post("/api/v1/eln/syntheses/search")
+            .add_header(hn, hv)
+            .json(&serde_json::json!({ "query": query, "limit": 50, "include_stale": true }))
+            .await;
+        for (resp, key) in [(listed, "id"), (found, "synthesis_id")] {
+            assert_eq!(resp.status_code(), axum::http::StatusCode::OK, "{key}");
+            let body: Vec<serde_json::Value> = resp.json();
+            let mut ids: Vec<Uuid> = body
+                .iter()
+                .map(|v| v[key].as_str().unwrap().parse().unwrap())
+                .filter(|id| [gone, kept].contains(id))
+                .collect();
+            ids.sort();
+            out.push(ids);
+        }
+        out
+    };
+    assert_eq!(seen().await, vec![vec![gone, kept]; 2], "both before");
+
+    let delete = || async {
+        let (hn, hv) = bearer(&token);
+        let r: TestResponse = server
+            .delete(&format!("/api/v1/eln/syntheses/{gone}"))
+            .add_header(hn, hv)
+            .await;
+        r.status_code()
+    };
+    assert_eq!(delete().await, axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        seen().await,
+        vec![vec![kept]; 2],
+        "only its neighbour after"
+    );
+    for path in ["", "/clusters", "/snapshot", "/staleness"] {
+        let (hn, hv) = bearer(&token);
+        let r: TestResponse = server
+            .get(&format!("/api/v1/eln/syntheses/{gone}{path}"))
+            .add_header(hn, hv)
+            .await;
+        assert_eq!(r.status_code(), axum::http::StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(delete().await, axum::http::StatusCode::NOT_FOUND, "again");
+
+    cleanup_synthesis(&pool, gone).await;
+    cleanup_synthesis(&pool, kept).await;
 }

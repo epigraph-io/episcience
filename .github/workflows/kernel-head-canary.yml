@@ -9,18 +9,12 @@ name: Kernel HEAD canary
 #
 # It builds the kernel's `epigraph-migrate` at `main` HEAD, builds a test
 # template with it (scripts/e1-test-db.sh, override E1_KERNEL_MIGRATE_BIN),
-# runs `episcience-migrate run` on top, and then the SQL seam suite:
-#   - migration_lint (R8), kernel_contract (R10, T-S1, the boot probe,
-#     whose C15 needs the kernel token denylist of migration 141),
-#     session_privileged_test, roles_block_test (5033's role adoption rules),
-#     ledger_isolation_test (R9);
-#   - the row-security catalog ratchets R1-R5 (tenancy_coverage,
-#     owner_scoped_writes, policy_arms, privilege_matrix, definers) and the
-#     SQL-only application-login suites (tenancy_guards_test,
-#     rls_policies_test, queue_definers_test, publishability_test,
-#     rls_rollback_test): a kernel
-#     change to a helper the policies call, to the kernel app role's grants
-#     or to `claims` row security shows up here first;
+# runs `episcience-migrate run` on top, and then:
+#   - the whole test suite, by the script CI runs (scripts/ci-run-tests.sh).
+#     Not a list of suites: the contract and row-security suites alone never
+#     wrote a claim, an evidence row or an edge through the application
+#     logins, so a kernel trigger that refuses those writes went unseen
+#     (backlog c4a824b3). A new suite is covered without an edit here;
 #   - `episcience-migrate verify`.
 #
 # EpiScience's Rust still compiles against the PINNED kernel crates
@@ -98,29 +92,15 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo build --locked --bin epigraph-migrate
 
-      - name: SQL seam suite on a kernel-HEAD schema
+      - name: Tests on a kernel-HEAD schema
         run: |
           E1_KERNEL_MIGRATE_BIN="$GITHUB_WORKSPACE/upstream-epigraph/target/debug/epigraph-migrate" \
-          scripts/e1-test-db.sh canary -- bash -c '
-            set -euo pipefail
-            cargo test -p episcience-db \
-              --test migration_lint \
-              --test kernel_contract \
-              --test session_privileged_test \
-              --test roles_block_test \
-              --test ledger_isolation_test \
-              --test tenancy_coverage \
-              --test owner_scoped_writes \
-              --test policy_arms \
-              --test privilege_matrix \
-              --test definers \
-              --test tenancy_guards_test \
-              --test rls_policies_test \
-              --test queue_definers_test \
-              --test publishability_test \
-              --test rls_rollback_test \
-              -- --test-threads=4
-            env -u DATABASE_URL \
-              EPISCIENCE_MIGRATION_DATABASE_URL="${E1_TEST_ADMIN_URL%/*}/$E1_TEMPLATE_DB" \
-              cargo run -q --bin episcience-migrate -- verify
-          '
+          scripts/e1-test-db.sh canary -- \
+            scripts/ci-run-tests.sh -- --test-threads=4
+
+      - name: episcience-migrate verify on a kernel-HEAD schema
+        if: ${{ !cancelled() }}
+        run: |
+          E1_KERNEL_MIGRATE_BIN="$GITHUB_WORKSPACE/upstream-epigraph/target/debug/epigraph-migrate" \
+          scripts/e1-test-db.sh canary -- bash -c \
+            'env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL="${E1_TEST_ADMIN_URL%/*}/$E1_TEMPLATE_DB" cargo run -q --bin episcience-migrate -- verify'

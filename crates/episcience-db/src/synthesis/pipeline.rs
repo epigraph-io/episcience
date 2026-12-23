@@ -997,21 +997,39 @@ where
     ///   refused the prompt (not retried; terminal for the job).
     pub async fn stage5_compose(
         &mut self,
+        synthesis_id: Uuid,
+        query: &str,
+        clusters: &[Cluster],
+    ) -> Result<String, SynthesisError> {
+        self.stage5_compose_after(synthesis_id, query, clusters, &[])
+            .await
+    }
+
+    /// [`Self::stage5_compose`] with the `(id, query, narrative)` of the
+    /// synthesis' finished prerequisites as background text in the prompt
+    /// ([`prerequisite_block`]). None: the same prompt as without them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::stage5_compose`].
+    pub async fn stage5_compose_after(
+        &mut self,
         _synthesis_id: Uuid,
         query: &str,
         clusters: &[Cluster],
+        prerequisites: &[(Uuid, String, String)],
     ) -> Result<String, SynthesisError> {
         let section = self
             .skill
             .section(episcience_core::synthesis::skill::SynthesisStage::Composition)
             .unwrap_or("");
-        let prompt = build_compose_prompt(section, query, clusters);
+        let prompt = compose_prompt(section, query, &prerequisite_block(prerequisites), clusters);
         let schema = crate::synthesis::llm_schema::composition_schema();
         let members: Vec<Uuid> = clusters
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
-        let sources = compose_sources(query, clusters);
+        let sources = compose_sources(query, prerequisites, clusters);
         let sourced = sourced_addresses(sources.iter().map(|t| t.to_string()).collect()).await?;
         let finish = |json: &serde_json::Value| {
             splice_compose_placeholders(answer_text(json, "narrative")?, clusters, &sourced)
@@ -1044,15 +1062,25 @@ where
     }
 }
 
-/// The texts a composed narrative is written from: the query and the clusters'
+/// The texts a composed narrative is written from: the query, the prerequisites'
+/// queries and narratives as they are stored (the prompt shows them cut and
+/// without their citations, see [`prerequisite_block`]), and the clusters'
 /// summaries. Stages 5 and 6 both check it against these.
-pub fn compose_sources<'a>(query: &'a str, clusters: &'a [Cluster]) -> Vec<&'a str> {
+pub fn compose_sources<'a>(
+    query: &'a str,
+    prerequisites: &'a [(Uuid, String, String)],
+    clusters: &'a [Cluster],
+) -> Vec<&'a str> {
+    let earlier = prerequisites
+        .iter()
+        .flat_map(|(_, query, narrative)| [query.as_str(), narrative.as_str()]);
     std::iter::once(query)
+        .chain(earlier)
         .chain(clusters.iter().map(|c| c.summary.as_str()))
         .collect()
 }
 
-/// The placeholder [`build_compose_prompt`] assigns to the cluster at 1-based
+/// The placeholder [`compose_prompt`] assigns to the cluster at 1-based
 /// position `n` of the compose slice.
 fn compose_placeholder(n: usize) -> String {
     format!("{{{{CLUSTER_{n}}}}}")
@@ -1167,24 +1195,104 @@ impl<L, P> SynthesisPipeline<L, P> {
     }
 }
 
-/// Build the Stage 5 compose prompt.
+/// The most prerequisite text one compose prompt carries, in bytes, shared
+/// evenly between the prerequisites. The `claude -p` provider passes the prompt
+/// as one argument, which the system limits to 128 KiB.
+const MAX_PREREQUISITE_BYTES: usize = 24 * 1024;
+
+/// The most of a prerequisite's query the background section shows, in bytes:
+/// the rest of its share is its narrative's.
+const MAX_PREREQUISITE_QUERY_BYTES: usize = 300;
+
+/// What the compose prompt says about the text of [`prerequisite_block`], which
+/// stands in the data block.
+const BACKGROUND_RULE: &str =
+    "The first item below, \"background\", holds the results of earlier syntheses that this one \
+     builds on. Use them to frame and connect the narrative where they bear on the query. They are \
+     not evidence of their own: cite no claim id for them.\n\n";
+
+/// The compose prompt's background text: each prerequisite's query (at most
+/// [`MAX_PREREQUISITE_QUERY_BYTES`]) and narrative, cut to its share of
+/// [`MAX_PREREQUISITE_BYTES`]. Empty for none.
 ///
-/// The titles and summaries go in a [`data_block`]: they are built from claim
-/// text.
+/// Its citations are taken out (the verifier rejects a citation of a claim
+/// outside this synthesis' clusters), and so are `{{CLUSTER_` marks (a
+/// placeholder that is not this prompt's own), also one that only forms once a
+/// citation inside it is gone.
+fn prerequisite_block(prerequisites: &[(Uuid, String, String)]) -> String {
+    if prerequisites.is_empty() {
+        return String::new();
+    }
+    let citation = regex::Regex::new(r"\s?\[[0-9a-fA-F-]{36}\]").expect("static regex");
+    let placeholder = regex::Regex::new(r"\{{2,}CLUSTER_").expect("static regex");
+    let clean = |text: &str| {
+        let mut text = text.to_string();
+        while citation.is_match(&text) {
+            text = citation.replace_all(&text, "").into_owned();
+        }
+        placeholder.replace_all(&text, "CLUSTER_").into_owned()
+    };
+    let share = MAX_PREREQUISITE_BYTES / prerequisites.len();
+    let mut block = String::new();
+    for (i, (_, query, narrative)) in prerequisites.iter().enumerate() {
+        let query = cut_to(&clean(query), MAX_PREREQUISITE_QUERY_BYTES);
+        let narrative = cut_to(&clean(narrative), share.saturating_sub(query.len()));
+        block.push_str(&format!(
+            "Earlier result {}, query: {query}\n{narrative}\n\n",
+            i + 1
+        ));
+    }
+    block
+}
+
+/// `text` cut to `max` bytes on a character boundary, marked when it was cut.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} (cut here)", &text[..end])
+}
+
+/// [`compose_prompt`] with no background text.
+#[cfg(test)]
+fn build_compose_prompt(skill_section: &str, query: &str, clusters: &[Cluster]) -> String {
+    compose_prompt(skill_section, query, "", clusters)
+}
+
+/// Build the Stage 5 compose prompt. `background` is [`prerequisite_block`]'s.
+///
+/// The titles, the summaries and the background go in a [`data_block`]: they are
+/// built from claim text.
 ///
 /// Names one placeholder per cluster (`{{CLUSTER_n}}`, 1-based in slice
 /// order, see [`compose_placeholder`]) and shows the cluster's title and
 /// summary next to it as context. The model writes only the connective text
 /// and places each placeholder once; [`splice_compose_placeholders`] then
 /// puts the stored summaries in, so nothing the model must copy can drift.
-fn build_compose_prompt(skill_section: &str, query: &str, clusters: &[Cluster]) -> String {
-    let cluster_blocks = data_block(clusters.iter().enumerate().map(|(i, c)| {
+fn compose_prompt(
+    skill_section: &str,
+    query: &str,
+    background: &str,
+    clusters: &[Cluster],
+) -> String {
+    let (background_rule, background) = if background.is_empty() {
+        ("", None)
+    } else {
+        let item = serde_json::json!({ "background": background });
+        (BACKGROUND_RULE, Some(item))
+    };
+    let cluster_items = clusters.iter().enumerate().map(|(i, c)| {
         serde_json::json!({
             "placeholder": compose_placeholder(i + 1),
             "title": c.title,
             "summary": c.summary,
         })
-    }));
+    });
+    let blocks = data_block(background.into_iter().chain(cluster_items));
     // The query must appear in the intro sentence (not appended after the
     // skill guidance) — otherwise the non-empty-section branch reads as
     // "Skill guidance: <text>: <query>." which attaches the query to the
@@ -1198,14 +1306,14 @@ fn build_compose_prompt(skill_section: &str, query: &str, clusters: &[Cluster]) 
         )
     };
     format!(
-        "{intro}\n\n\
+        "{intro}\n\n{background_rule}\
          You are given the following per-cluster summaries, each with its placeholder. \
          Write the narrative around them: put each cluster's placeholder where that \
          cluster's summary belongs, exactly once, in whatever order reads best. Do not \
          copy or reword a summary yourself: after you answer, each placeholder is \
          replaced by that cluster's summary exactly as shown here. Use no placeholder \
          that is not listed below.\n\n\
-         {cluster_blocks}\n\n\
+         {blocks}\n\n\
          Return strict JSON: {{\"narrative\": \"<full markdown text containing every placeholder>\"}}.\n\
          CRITICAL: every placeholder listed above must appear exactly once, spelled exactly as given. \
          Name no claim id that is not in the summaries, and never shorten one.",
@@ -1996,6 +2104,61 @@ mod tests {
         assert_eq!(malformed_log_summary("bad").0, "bad");
     }
 
+    /// Background text reaches the prompt without citations or placeholders
+    /// and within its byte limit, cut on a character boundary; no prerequisite
+    /// adds nothing. Kills: the citation or placeholder filter dropped, an
+    /// unbounded or byte-split text, a placeholder formed by the filters
+    /// themselves (split by a citation, or by further braces), a long query
+    /// that leaves no room for the narratives.
+    #[test]
+    fn prerequisite_text_is_bounded_and_carries_no_citation_or_placeholder() {
+        let id = Uuid::new_v4();
+        let long = "\u{e9}".repeat(MAX_PREREQUISITE_BYTES);
+        let block = prerequisite_block(&[
+            (
+                id,
+                "q1".into(),
+                format!("Fact one [{id}]. {{{{CLUSTER_7}}}} kept"),
+            ),
+            (id, "q2".into(), long),
+        ]);
+        assert!(
+            block.contains("query: q1\nFact one. CLUSTER_7}} kept"),
+            "{block}"
+        );
+        assert!(!block.contains(&id.to_string()));
+        assert!(!block.contains("{{CLUSTER_"));
+        assert!(block.contains("(cut here)"));
+        assert!(block.len() < MAX_PREREQUISITE_BYTES, "{}", block.len());
+        let prompt = compose_prompt("", "q", &block, &[]);
+        assert_eq!(split_data_block(&prompt).0[0]["background"], block.as_str());
+        assert_eq!(prerequisite_block(&[]), "");
+
+        for text in [
+            format!("{{{{CLU[{id}]STER_1}}}}"),
+            format!(
+                "{{{{CLU[{}[{id}]{}]STER_1}}}}",
+                &id.to_string()[..8],
+                &id.to_string()[8..]
+            ),
+            "{{{{CLUSTER_1}}}}".to_string(),
+        ] {
+            for (query, narrative) in [(text.clone(), String::new()), ("q".into(), text.clone())] {
+                let block = prerequisite_block(&[(id, query, narrative)]);
+                assert!(block.contains("CLUSTER_1"), "{block}");
+                assert!(!block.contains("{{CLUSTER_"), "{block}");
+            }
+        }
+
+        let ten: Vec<(Uuid, String, String)> = (0..10)
+            .map(|i| (id, "x".repeat(2600), format!("narrative {i}.")))
+            .collect();
+        let block = prerequisite_block(&ten);
+        for i in 0..10 {
+            assert!(block.contains(&format!("narrative {i}.")), "{i}: {block}");
+        }
+    }
+
     /// Empty `skill_section` preserves the original compose prompt byte-for-
     /// byte: no "Skill guidance:" line and the colon-splice keeps the query
     /// inline as `": test query."` immediately after the intro sentence.
@@ -2440,15 +2603,24 @@ mod tests {
             ..compose_cluster(&hostile)
         };
         let compose = || build_compose_prompt("", "q", &[cluster.clone(), compose_cluster("S")]);
+        let background = prerequisite_block(&[(id, "q0".into(), hostile.clone())]);
+        let after = || compose_prompt("", "q", &background, std::slice::from_ref(&cluster));
+        assert_eq!(
+            split_data_block(&after()).0[0]["background"],
+            background.as_str()
+        );
+        assert!(background.contains("HOSTILE two"));
 
         for (first, second, fields) in [
             (narrate(), narrate(), &["text"][..]),
             (compose(), compose(), &["title", "summary"][..]),
+            (after(), after(), &["title", "summary"][..]),
         ] {
             let (items, marker, rest) = split_data_block(&first);
             assert_eq!(items.len(), 2, "{first}");
+            let item = items.iter().find(|i| i.get("background").is_none());
             for field in fields {
-                assert_eq!(items[0][*field], hostile.as_str(), "{field}");
+                assert_eq!(item.unwrap()[*field], hostile.as_str(), "{field}");
             }
             assert!(!rest.contains("HOSTILE"), "{rest}");
             // No line break of any kind but the one after each item.
@@ -2691,7 +2863,7 @@ mod tests {
             .expect("composes");
         assert_eq!(narrative, format!("Of [2b3c4d5e], [1a2b3c4d] : {summary}"));
         assert_eq!(p.llm_call_count, 2);
-        let sources = compose_sources("q", &clusters);
+        let sources = compose_sources("q", &[], &clusters);
         for (sources, accepted) in [(&sources[..], true), (&[], false)] {
             let outcome = p
                 .stage6_verify(Uuid::new_v4(), "q", &narrative, &[member], sources)
@@ -2699,6 +2871,41 @@ mod tests {
                 .expect("verifies");
             let is_accept = matches!(outcome, verifier::VerificationOutcome::Accept { .. });
             assert_eq!(is_accept, accepted, "{outcome:?}");
+        }
+    }
+
+    /// What an earlier synthesis says is a source of the one composed after it:
+    /// its address and its lot number stay in the narrative, and stage 6 accepts
+    /// them. An address that only the cut in the prompt made is no source's.
+    #[tokio::test]
+    async fn an_earlier_synthesis_is_a_source_in_stages_5_and_6() {
+        let member = Uuid::new_v4();
+        let summary = format!("S [{member}].");
+        let clusters = [Cluster {
+            member_claim_ids: vec![member],
+            ..compose_cluster(&summary)
+        }];
+        let text = "Lot 1a2b3c4d, see https://ok.test/d.".to_string();
+        let earlier = [(Uuid::new_v4(), "at https://ok.test/q".to_string(), text)];
+        let reply = "Of [1a2b3c4d]: https://ok.test/d https://ok.test/q https://ok.test/ \
+                     {{CLUSTER_1}}";
+        let kept =
+            format!("Of [1a2b3c4d] : https://ok.test/d https://ok.test/q (link removed) {summary}");
+        for (earlier, calls) in [(&earlier[..], 1), (&[], 2)] {
+            let mut p = scripted_pipeline(vec![composed(reply), composed(reply)], 20);
+            let narrative = p
+                .stage5_compose_after(Uuid::new_v4(), "q", &clusters, earlier)
+                .await
+                .expect("composes");
+            assert_eq!(narrative == kept, !earlier.is_empty(), "{narrative}");
+            assert_eq!(p.llm_call_count, calls);
+            let sources = compose_sources("q", earlier, &clusters);
+            let outcome = p
+                .stage6_verify(Uuid::new_v4(), "q", &kept, &[member], &sources)
+                .await
+                .expect("verifies");
+            let accepted = matches!(outcome, verifier::VerificationOutcome::Accept { .. });
+            assert_eq!(accepted, !earlier.is_empty(), "{outcome:?}");
         }
     }
 

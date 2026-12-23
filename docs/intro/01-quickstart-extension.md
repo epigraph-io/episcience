@@ -114,11 +114,15 @@ Notes on the env vars above:
 
 The server also accepts `EPISCIENCE_BLOB_DIR` (default `/var/lib/episcience/blobs`), `EPISCIENCE_MAX_UPLOAD_BYTES` (default 100 MB) and `EPISCIENCE_EMBED_MODE=openai` + `OPENAI_API_KEY` (defaults to a mock embedder, for its search route). The worker takes the model settings: `EPISCIENCE_LLM_MODE=claude_cli` with a signed-in `claude` CLI (defaults to a mock LLM; the `anthropic` mode cannot read the default model's answers until the kernel pin includes the client fix, see `docs/deploy.md`) and the same embedder variables. For the verification step below, the mock LLM and mock embedder are fine — no third-party API keys needed on the episcience side.
 
-## Step 5 — Register the MCP server with Claude Code
+## Step 5 — Reach the MCP server through the EpiGraph gateway
 
-Every EpiScience MCP tool acts as the **authenticated caller**: the `agent_id` in the EpiGraph access token
-that made the call. A stdio session carries no token, so over stdio the server can list its tools but refuses
-every call. Run the MCP server on the HTTP transport instead:
+Every EpiScience MCP tool acts as the **authenticated caller**: the `agent_id` in the token that made the
+call. `tools/call` accepts only a token with `aud = "episcience"`, and only the EpiGraph MCP gateway obtains
+one, by exchanging the caller's own token for each call. So Claude Code connects to the EpiGraph gateway, not
+to EpiScience. Registered directly, this server lists its tools and refuses every call: a stdio session
+carries no token, and an EpiGraph access token has `aud = "epigraph-api"`.
+
+First run the EpiScience MCP server on the HTTP transport:
 
 ```bash
 DATABASE_URL=postgres://episcience_app:<app password>@localhost:5432/epigraph \
@@ -127,10 +131,34 @@ EPISCIENCE_LISTEN=127.0.0.1:8093 \
   /home/youruser/episcience/target/release/episcience-mcp-server
 ```
 
-Then either federate it into your EpiGraph MCP gateway (`EPIGRAPH_MCP_EXTENSIONS`), which forwards each
-caller's own token, or register `http://127.0.0.1:8093/mcp` in `~/.mcp.json` as an HTTP server with an
-`Authorization: Bearer <EpiGraph access token>` header. The token needs an `agent_id`, plus `claims:read`
-for the read tools and `claims:write` for the write tools.
+Then mount it in EpiGraph:
+
+1. Restart the EpiGraph API with `EPIGRAPH_TOKEN_EXCHANGE_AUDIENCES=episcience`. Without it, the API refuses
+   the token exchange.
+2. Start the EpiGraph MCP server on HTTP (the stdio server of the EpiGraph quickstart carries no caller
+   token), from your EpiGraph checkout:
+
+   ```bash
+   DATABASE_URL=<the EpiGraph MCP server's application DSN> \
+   EPIGRAPH_JWT_SECRET=<your EpiGraph API's EPIGRAPH_JWT_SECRET> \
+   EPIGRAPH_MCP_EXTENSIONS="episcience=tcp:127.0.0.1:8093;scope=claims:read" \
+   EPIGRAPH_MCP_DISCOVERY_TOKEN=<an EpiGraph access token, used to list the tools> \
+   EPIGRAPH_MCP_TOKEN_EXCHANGE_URL=http://127.0.0.1:8080/oauth/token \
+     ./target/release/epigraph-mcp-full --listen 127.0.0.1:8094
+   ```
+
+   The extension's name must be `episcience`: it becomes the audience of the exchanged token. `scope` is what
+   a caller needs before the gateway forwards any call; EpiScience then checks `claims:read` for the read
+   tools and `claims:write` for the write tools itself.
+3. Register the gateway with Claude Code, with an EpiGraph access token that carries an `agent_id`,
+   `claims:read` and `claims:write`:
+
+   ```bash
+   claude mcp add --transport http epigraph http://127.0.0.1:8094/mcp --header "Authorization: Bearer <EpiGraph access token>"
+   ```
+
+The EpiScience tools then appear beside EpiGraph's own, as `mcp__epigraph__<tool>`. The gateway's settings are
+described in EpiGraph's [deploy runbook](https://github.com/epigraph-io/epigraph/blob/main/docs/deploy.md).
 
 Replace `/home/youruser/episcience` with the absolute path you cloned to. The MCP server exposes eight tools — four read/synthesis tools and four ELN write tools at parity with the HTTP routes:
 
@@ -139,7 +167,7 @@ Read + synthesis:
 - `synthesize` — enqueue a synthesis job over a natural-language query, optionally polling to completion.
 - `recall_synthesis` — semantic search over completed syntheses the calling agent can read.
 - `get_synthesis` — fetch a single synthesis by id.
-- `list_syntheses` — list readable syntheses, most-recent first.
+- `list_syntheses` — list readable syntheses, most-recent first, without their narratives (`get_synthesis` returns one in full).
 
 ELN writes (Phase 8 — surface parity with HTTP):
 
@@ -172,13 +200,13 @@ Restart Claude Code so it picks up the new server.
 
 Open Claude Code and ask:
 
-> Use `mcp__episcience__synthesize` with `query="Verification that episcience is installed"` and `wait_for_completion=true`.
+> Use `mcp__epigraph__synthesize` with `query="Verification that episcience is installed"` and `wait_for_completion=true`.
 
-The synthesize tool takes a natural-language `query` (not a `content` + `source_claims` shape) — the worker discovers source claims by embedding the query and searching the kernel. With `wait_for_completion=true`, the call blocks until the synthesis reaches a terminal state (cap: 600s). Against a fresh, near-empty kernel the worker will write a synthesis row with a short narrative even when no claims match — the mock LLM is deterministic.
+The synthesize tool takes a natural-language `query` (not a `content` + `source_claims` shape) — the worker discovers source claims by embedding the query and searching the kernel. With `wait_for_completion=true`, the call blocks until the synthesis reaches a terminal state or the wait expires (at most 240 s); an expired wait returns the id with the current `status` (`pending` or `running`), and `get_synthesis` follows it up. Against a fresh, near-empty kernel the worker will write a synthesis row with a short narrative even when no claims match — the mock LLM is deterministic.
 
 You should see a JSON response with a `synthesis_id` and `status: "complete"` (plus a `narrative` field). Then:
 
-> Use `mcp__episcience__recall_synthesis` with `query="verification"`.
+> Use `mcp__epigraph__recall_synthesis` with `query="verification"`.
 
 The synthesis you just wrote should appear in the result, paired with a cosine score.
 
@@ -194,8 +222,9 @@ If both calls return successfully, episcience is wired up end-to-end on top of t
 | `Address already in use` on `8091` | Pick a different `EPISCIENCE_PORT`. Avoid `8080` (EpiGraph). |
 | `<VARIABLE> is set: episcience-… refuses to start with a retired service-client or service-identity variable` | Unset it (`EPIGRAPH_CLIENT_ID`, `EPIGRAPH_CLIENT_SECRET`, `EPIGRAPH_SERVICE_TOKEN` or `EPIGRAPH_SERVICE_AGENT_ID`): nothing reads them any more. |
 | `the session is privileged or switched` at boot | The DSN names a superuser (or a login that can reach one). Use the application logins of Step 3. |
-| MCP tool not found / not callable | Wrong URL in `~/.mcp.json`, or Claude Code wasn't restarted after editing the file. |
-| MCP tool call refused with `Unauthorized` | The session has no valid token (stdio, or a missing/expired bearer), or the token has no `agent_id` (`principal_required`). Use the HTTP transport with an EpiGraph access token. |
+| MCP tool not found / not callable | Claude Code is not registered with the EpiGraph gateway (Step 5) or was not restarted, or the gateway could not list the EpiScience tools: check `EPIGRAPH_MCP_EXTENSIONS` and `EPIGRAPH_MCP_DISCOVERY_TOKEN`, and its log. |
+| MCP tool call refused with `Unauthorized` | The session has no valid token (stdio, or a missing/expired bearer), or the token has no `agent_id` (`principal_required`). Call through the EpiGraph gateway (Step 5) with an EpiGraph access token. |
+| MCP tools are listed but every call is refused | The client is registered with EpiScience directly, so its token has the wrong audience, or the gateway cannot exchange tokens: check `EPIGRAPH_MCP_TOKEN_EXCHANGE_URL` on the gateway and `EPIGRAPH_TOKEN_EXCHANGE_AUDIENCES` on the EpiGraph API (Step 5). |
 | MCP or REST call refused with `insufficient_scope` | The token lacks `claims:read` (reads) or `claims:write` (writes). |
 | Synthesize call returns `status: "queued"` and never completes | Jobs are run by `episcience-worker` (Step 4), not by the API server. If the worker is not running (or refused to start: its log names why), jobs sit in `synthesis_jobs` indefinitely. |
 

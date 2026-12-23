@@ -50,8 +50,12 @@ use epigraph_embeddings::EmbeddingService;
 use epigraph_interfaces::{LlmError, LlmProvider};
 use epigraph_jobs::{JobError, JobResult, JobResultMetadata};
 use episcience_core::synthesis::errors::SynthesisError;
+use episcience_core::synthesis::refinement::{RefinedSkill, RefinementTemperature};
+use episcience_core::synthesis::skill::SynthesisSkill;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};
-use episcience_db::repos::synthesis::RowLiveness;
+use episcience_core::synthesis::verifier::VerificationOutcome;
+use episcience_core::synthesis::{check_query_len, MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES};
+use episcience_db::repos::synthesis::{CallCharge, RowLiveness};
 use episcience_db::synthesis::{pipeline, publish};
 use episcience_db::{SynthesisPipeline, SynthesisRepository};
 use futures_util::FutureExt;
@@ -70,9 +74,10 @@ use crate::jobs::session::{SessionError, StageSession, StageTx};
 pub struct SynthesisJobPayload {
     pub synthesis_id: Uuid,
     pub query: String,
-    /// JSON form of `episcience_core::synthesis::traversal::TraversalConfig`.
-    /// `None` means "use defaults"; an unparseable JSON value also falls back
-    /// to defaults (we don't fail the job on a malformed knob).
+    /// The fields of `episcience_core::synthesis::traversal::TraversalConfig`
+    /// the caller sets; an omitted one keeps the skill's value, else the
+    /// default ([`resolve_traversal_config`]). Submission refuses an unknown
+    /// field or an invalid value ([`check_submission`]).
     pub traversal_config: Option<serde_json::Value>,
     pub agent_id: Uuid,
     pub parent_synthesis_id: Option<Uuid>,
@@ -116,9 +121,57 @@ pub struct SynthesisJobPayload {
 /// whose calls reported a model (none made, all failed, or a provider that
 /// does not report per call) names the provider's own `model_name()`: the
 /// configured model, or `claude -p`'s `--model` selector.
+///
+/// With a [`CallMeter`] every call is charged to the synthesis before it is
+/// made; one that may not be made never reaches the provider, and
+/// [`Self::take_stop`] says why.
 pub struct ArcLlm {
     inner: Arc<dyn LlmProvider>,
     attempt_model: std::sync::Mutex<Option<&'static str>>,
+    meter: Option<CallMeter>,
+    stop: std::sync::Mutex<Option<StageError>>,
+}
+
+/// Charges model calls to a synthesis' row, each in its own transaction
+/// stamped as the acting principal.
+struct CallMeter {
+    session: StageSession,
+    synthesis_id: Uuid,
+    /// The most calls all attempts may make ([`call_ceiling`]).
+    ceiling: u32,
+}
+
+impl CallMeter {
+    /// Charge one call, or say why it may not be made.
+    async fn charge(&self) -> Result<(), StageError> {
+        let mut tx = self.session.begin().await?;
+        let charge = SynthesisRepository::charge_llm_call(&mut tx, self.synthesis_id, self.ceiling)
+            .await
+            .map_err(|e| db_err(format!("charge a model call: {e}")))?;
+        match charge {
+            CallCharge::Charged => tx.commit().await.map_err(db_err),
+            CallCharge::AtCeiling => Err(StageError::Synth(SynthesisError::CostBudgetExceeded {
+                limit: self.ceiling,
+            })),
+            CallCharge::NotLive(seen) => Err(no_longer_live(self.synthesis_id, seen.as_str())),
+        }
+    }
+
+    /// Take back the charge of a call the provider served nothing for. Best effort:
+    /// a charge that stays only brings the ceiling closer.
+    async fn refund(&self) {
+        let refunded = async {
+            let mut tx = self.session.begin().await.map_err(|e| e.to_string())?;
+            let written = SynthesisRepository::refund_llm_call(&mut *tx, self.synthesis_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            tx.commit().await.map(|()| written)
+        }
+        .await;
+        if refunded != Ok(true) {
+            tracing::warn!(synthesis_id = %self.synthesis_id, ?refunded, "a turned-away model call stays charged");
+        }
+    }
 }
 
 impl ArcLlm {
@@ -128,16 +181,51 @@ impl ArcLlm {
         Self {
             inner,
             attempt_model: std::sync::Mutex::new(None),
+            meter: None,
+            stop: std::sync::Mutex::new(None),
         }
     }
 
-    /// Run one forwarded call, keeping the model it reported (if any).
+    fn metered(inner: Arc<dyn LlmProvider>, meter: CallMeter) -> Self {
+        Self {
+            meter: Some(meter),
+            ..Self::new(inner)
+        }
+    }
+
+    /// Why the last call was not made, when the meter stopped it. The provider
+    /// trait can only report a failed request.
+    fn take_stop(&self) -> Option<StageError> {
+        self.stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Charge and run one forwarded call, keeping the model it reported (if
+    /// any).
     async fn call<T>(
         &self,
         call: impl std::future::Future<Output = Result<T, LlmError>>,
     ) -> Result<T, LlmError> {
-        let (out, model) = call_model::capture(call).await;
-        if let Some(model) = model {
+        if let Some(meter) = &self.meter {
+            if let Err(e) = meter.charge().await {
+                *self
+                    .stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                return Err(LlmError::RequestFailed {
+                    message: "the call was not made: it could not be charged".into(),
+                });
+            }
+        }
+        let (out, said) = call_model::capture(call).await;
+        // The error alone does not show that nothing was served: one call may
+        // cover several API requests.
+        if let (Some(meter), true, Err(_)) = (&self.meter, said.not_served, &out) {
+            meter.refund().await;
+        }
+        if let Some(model) = said.model {
             *self
                 .attempt_model
                 .lock()
@@ -240,6 +328,8 @@ pub struct SynthesisJobHandler {
     pub embedder: Arc<dyn EmbeddingService>,
     pub llm: Arc<dyn LlmProvider>,
     pub edge_provider: Arc<dyn EdgeProvider + Send + Sync>,
+    /// The most model calls one attempt may make; [`call_limit`] derives the
+    /// ceiling over all attempts of a synthesis from it.
     pub cost_budget: u32,
     /// Stored alongside the embedding for audit; written to
     /// `synthesis_embeddings.embedding_model`.
@@ -259,9 +349,10 @@ pub enum RunError {
     /// `failed: authority: …` and never retries it. Nothing was written for
     /// the refused stage.
     Authority(String),
-    /// Any other failure; the synthesis row was marked failed (best effort).
-    /// The worker retries it when [`JobError::should_retry`] says so (a
-    /// refusal is `PermanentFailure`, never retried).
+    /// Any other failure. The worker retries it when
+    /// [`JobError::should_retry`] says so (a refusal is `PermanentFailure`,
+    /// never retried) and the job has an attempt left: the synthesis row is
+    /// then back to `pending`; otherwise it was marked failed (best effort).
     Failed(JobError),
     /// The model could not serve any request (a usage limit, with its retry
     /// time, or an outage). The synthesis row is back to `pending` (best
@@ -333,10 +424,13 @@ impl SynthesisJobHandler {
     }
 
     /// Mark the synthesis failed and publish `synthesis.failed` (public
-    /// syntheses only), in one stage transaction; best effort. An authority
-    /// refusal writes nothing (the principal may not write the row). An
-    /// unavailable model is not a failure of the synthesis: its row goes back
-    /// to `pending`, with no event.
+    /// syntheses only), in one stage transaction that holds the job's claim
+    /// ([`StageSession::begin_claimed`]: a run that lost it writes nothing);
+    /// best effort. Only when this attempt is the last: one the worker will retry ([`retry_follows`]) puts
+    /// the row back to `pending` with no event, so callers never see a failure
+    /// that a later attempt takes back. An authority refusal writes nothing
+    /// (the principal may not write the row). An unavailable model is not a
+    /// failure of the synthesis either: `pending`, no event.
     async fn fail(
         &self,
         session: &StageSession,
@@ -358,7 +452,7 @@ impl SynthesisJobHandler {
         {
             let reason = e.to_string();
             let written = async {
-                let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+                let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
                 SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -375,25 +469,27 @@ impl SynthesisJobHandler {
         }
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
         let failure_reason = e.to_string();
+        let job_err = synth_err_to_job_err(e);
         let written = async {
-            let mut tx = session.begin().await.map_err(|e| e.to_string())?;
-            SynthesisRepository::mark_failed(&mut *tx, synthesis_id, &failure_reason)
-                .await
-                .map_err(|e| e.to_string())?;
-            if self.publish_events {
-                publish::publish_synthesis_event_conn(
-                    &mut tx,
-                    synthesis_id,
-                    "synthesis.failed",
-                    Some(acting),
-                    &serde_json::json!({
-                        "synthesis_id": synthesis_id,
-                        "workflow_run_id": workflow_run_id,
-                        "failure_reason": failure_reason,
-                    }),
-                )
-                .await;
+            let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
+            if job_err.should_retry()
+                && retry_follows(&mut tx, synthesis_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return tx.commit().await;
             }
+            self.write_failure(
+                &mut tx,
+                synthesis_id,
+                workflow_run_id,
+                acting,
+                &failure_reason,
+            )
+            .await?;
             tx.commit().await
         }
         .await;
@@ -401,16 +497,93 @@ impl SynthesisJobHandler {
             tracing::warn!(
                 %synthesis_id,
                 error = %db_e,
-                "failed to mark synthesis failed; original error: {e}"
+                "failed to record the failed attempt; original error: {failure_reason}"
             );
         }
-        RunError::Failed(synth_err_to_job_err(e))
+        RunError::Failed(job_err)
     }
+
+    /// Mark the synthesis failed and publish `synthesis.failed`, both only if
+    /// it was not at an end already: a complete row (a stage after completion
+    /// failed) or a failed one has nothing to announce.
+    async fn write_failure(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        synthesis_id: Uuid,
+        workflow_run_id: Option<Uuid>,
+        acting: Uuid,
+        reason: &str,
+    ) -> Result<(), String> {
+        let failed = SynthesisRepository::mark_failed(&mut *conn, synthesis_id, reason)
+            .await
+            .map_err(|e| e.to_string())?;
+        if failed && self.publish_events {
+            publish::publish_synthesis_event_conn(
+                conn,
+                synthesis_id,
+                "synthesis.failed",
+                Some(acting),
+                &serde_json::json!({
+                    "synthesis_id": synthesis_id,
+                    "workflow_run_id": workflow_run_id,
+                    "failure_reason": reason,
+                }),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// The queue would not take the job back, so no attempt follows the one
+    /// that left the synthesis waiting: record the failure now. Only while the
+    /// job is still running under this session's claim with no attempt left:
+    /// for any other claim's job nothing is written or published. Best effort,
+    /// and nothing to do when the attempt recorded it itself.
+    pub(crate) async fn no_attempt_follows(
+        &self,
+        session: &StageSession,
+        synthesis_id: Uuid,
+        workflow_run_id: Option<Uuid>,
+        acting: Uuid,
+        reason: &str,
+    ) {
+        let written = async {
+            let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
+            if retry_follows(&mut tx, synthesis_id)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(());
+            }
+            self.write_failure(&mut tx, synthesis_id, workflow_run_id, acting, reason)
+                .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(e) = written {
+            tracing::warn!(%synthesis_id, error = %e, "failed to record that no attempt follows");
+        }
+    }
+}
+
+/// Whether the queue will take synthesis `id`'s job back for another attempt:
+/// the condition `episcience_queue_retry` puts on it (running, attempts left).
+/// The job's id is the synthesis'. No job row, or one that is not running,
+/// answers `false`: nothing will retry it. Whose claim it runs under is not
+/// answered here: call it in a [`StageSession::begin_claimed`] transaction.
+async fn retry_follows(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT state = 'running' AND attempts < max_attempts FROM synthesis_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(false))
 }
 
 /// Record on the synthesis row, in its own stage transaction, the LLM that
 /// ran this attempt: the provider's name, the model THIS attempt's calls ran
-/// on ([`ArcLlm`]'s per-attempt `model_name`) and the calls `pipeline` made
+/// on ([`ArcLlm`]'s per-attempt `model_name`)
 /// ([`SynthesisRepository::record_llm_usage`]). `false` when
 /// the UPDATE matched no row (the row is deleted, complete or rejected,
 /// absent, or not visible to the acting principal), and so nothing was
@@ -426,7 +599,6 @@ async fn record_llm_usage(
         synthesis_id,
         pipeline.llm_client.name(),
         pipeline.llm_client.model_name(),
-        pipeline.llm_call_count,
     )
     .await
     .map_err(|e| db_err(format!("record llm usage: {e}")))?;
@@ -508,6 +680,65 @@ pub async fn refinement_principal(
     .flatten())
 }
 
+/// The checks every enqueue path (REST and MCP) makes on a request before it
+/// writes anything: the query's length and the `traversal_config`'s fields and
+/// ranges.
+///
+/// # Errors
+/// The message to report to the caller.
+pub fn check_submission(
+    query: &str,
+    traversal_config: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    check_query_len(query, MAX_QUERY_BYTES)?;
+    check_traversal_config(traversal_config)
+}
+
+/// The `traversal_config` half of [`check_submission`].
+///
+/// # Errors
+/// The message to report to the caller.
+pub fn check_traversal_config(traversal_config: Option<&serde_json::Value>) -> Result<(), String> {
+    if let Some(json) = traversal_config {
+        TraversalConfig::default().with_overrides(json)?;
+    }
+    Ok(())
+}
+
+/// Refuse a `workflow_run_id` the session behind `conn` cannot link to: one it
+/// cannot read (missing and unreadable get the same message), or a group's
+/// that it cannot write. Only for a PUBLIC synthesis: publishing writes its
+/// `REFINES` edge to the workflow as that principal, the kernel gives an edge
+/// to a group's workflow to that group, and row security refuses the edge to
+/// a session that may not write there. Any other synthesis defers its edges,
+/// so it can complete.
+///
+/// # Errors
+/// The outer error is the read's; the inner one the message to report.
+pub async fn check_public_workflow(
+    conn: &mut sqlx::PgConnection,
+    workflow_run_id: Uuid,
+) -> Result<Result<(), String>, sqlx::Error> {
+    let linkable: Option<bool> = sqlx::query_scalar(
+        "SELECT coalesce(visibility = 'public'
+                         OR owner_group_id = ANY (public.epigraph_writable_groups()), false)
+           FROM workflows WHERE id = $1",
+    )
+    .bind(workflow_run_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match linkable {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "workflow_run_id {workflow_run_id} names a workflow of a group the caller may not \
+             write to, so a public synthesis cannot link to it"
+        )),
+        None => Err(format!(
+            "workflow_run_id {workflow_run_id} names no workflow the caller can read"
+        )),
+    })
+}
+
 /// Convert a [`SynthesisError`] into a `JobError`.
 ///
 /// A refusal ([`SynthesisError::Refused`]: the model or a safety classifier
@@ -515,7 +746,11 @@ pub async fn refinement_principal(
 /// `failed` without a retry: a re-run re-sends the same prompts, pays for
 /// them again and gets the same refusal. So does a panic
 /// ([`SynthesisError::Panicked`]): a re-run repeats the model calls up to the
-/// same defect.
+/// same defect. So does input that can never run
+/// ([`SynthesisError::InvalidRequest`]), and an exhausted call budget
+/// ([`SynthesisError::CostBudgetExceeded`],
+/// [`SynthesisError::BudgetTooSmall`]): the work does not fit one attempt, or
+/// the synthesis has no calls left for another ([`call_limit`]).
 ///
 /// Most other synthesis errors are transient (LLM transport, malformed JSON,
 /// DB blip, edge-service hiccup) so they map to `ProcessingFailed`, which the
@@ -524,13 +759,113 @@ pub async fn refinement_principal(
 /// permanent once we have observed which retries are useful in production.
 fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
-        SynthesisError::Refused(_) | SynthesisError::Panicked => JobError::PermanentFailure {
+        SynthesisError::Refused(_)
+        | SynthesisError::Panicked
+        | SynthesisError::CostBudgetExceeded { .. }
+        | SynthesisError::BudgetTooSmall { .. }
+        | SynthesisError::InvalidRequest(_) => JobError::PermanentFailure {
             message: e.to_string(),
         },
         e => JobError::ProcessingFailed {
             message: e.to_string(),
         },
     }
+}
+
+/// The worker's own check, before any model call, that `payload` can run to the
+/// end: what submission refuses now may have been queued before it did, and a
+/// workflow can go away while the job waits.
+async fn check_runnable(
+    conn: &mut sqlx::PgConnection,
+    payload: &SynthesisJobPayload,
+) -> Result<(), StageError> {
+    check_query_len(&payload.query, MAX_STORED_QUERY_BYTES)
+        .map_err(SynthesisError::InvalidRequest)?;
+    let Some(workflow) = payload.workflow_run_id else {
+        return Ok(());
+    };
+    let public: bool =
+        sqlx::query_scalar("SELECT visibility = 'public' FROM syntheses WHERE id = $1")
+            .bind(payload.synthesis_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if public {
+        // The refusal goes on a public row and into its event: one text,
+        // whether the workflow is missing, unreadable or not writable.
+        if let Err(why) = check_public_workflow(conn, workflow)
+            .await
+            .map_err(db_err)?
+        {
+            tracing::warn!(synthesis_id = %payload.synthesis_id, why, "refusing a queued job's workflow");
+            return Err(SynthesisError::InvalidRequest(format!(
+                "a public synthesis cannot be linked to workflow_run_id {workflow}"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// How often the calls of one attempt may be spent over all attempts of a
+/// synthesis, so that an attempt an outage cut short can be made up for.
+const ATTEMPTS_PAID_FOR: u32 = 2;
+
+/// The call count at which an attempt that starts with `spent` calls on its
+/// row must stop: its own `per_attempt` calls, or the synthesis' ceiling over
+/// all attempts, whichever comes first.
+fn call_limit(spent: u32, per_attempt: u32) -> u32 {
+    spent
+        .saturating_add(per_attempt)
+        .min(call_ceiling(per_attempt))
+}
+
+/// The most calls all attempts of a synthesis may make.
+fn call_ceiling(per_attempt: u32) -> u32 {
+    per_attempt.saturating_mul(ATTEMPTS_PAID_FOR)
+}
+
+/// The model calls earlier attempts of synthesis `id` made, as recorded on its
+/// row.
+async fn calls_spent(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<u32, StageError> {
+    let spent: i32 = sqlx::query_scalar("SELECT llm_call_count FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| db_err(format!("read llm_call_count: {e}")))?;
+    Ok(u32::try_from(spent).unwrap_or(0))
+}
+
+/// What an automatic refinement (a row with a `refinement_temperature`)
+/// changes against its rejected parent: the temperature its traversal config
+/// is thawed by, and `skill` with the parent's rejection added to its prompts.
+/// Any other synthesis gets the cold temperature and `skill` as it is.
+async fn refinement_of(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    skill: Arc<dyn SynthesisSkill>,
+) -> Result<(RefinementTemperature, Arc<dyn SynthesisSkill>), StageError> {
+    let (temperature, outcome): (Option<serde_json::Value>, Option<serde_json::Value>) =
+        sqlx::query_as(
+            "SELECT s.refinement_temperature, p.verifier_outcome
+               FROM syntheses s LEFT JOIN syntheses p ON p.id = s.parent_synthesis_id
+              WHERE s.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| db_err(format!("read the refinement: {e}")))?;
+    let Some(temperature) = temperature.and_then(|t| serde_json::from_value(t).ok()) else {
+        return Ok((RefinementTemperature::default(), skill));
+    };
+    let skill: Arc<dyn SynthesisSkill> = match outcome.and_then(|o| serde_json::from_value(o).ok())
+    {
+        Some(VerificationOutcome::Reject { reason, .. }) => {
+            Arc::new(RefinedSkill::new(skill, &reason))
+        }
+        _ => skill,
+    };
+    Ok((temperature, skill))
 }
 
 /// Resolve `syntheses.skill_name` for `id` into a concrete skill. Unknown
@@ -597,30 +932,30 @@ pub use episcience_db::synthesis::novelty::select_novelty_backend;
 
 /// Resolve the effective traversal config for this run.
 ///
-/// Precedence (highest first):
-/// 1. Payload's explicit `traversal_config` (if present and parseable as
-///    `TraversalConfig`).
+/// Per field, precedence (highest first):
+/// 1. The payload's `traversal_config`, for each field it names.
 /// 2. Skill's `traversal_config()` override (skills with strong domain
 ///    opinions return `Some(_)`; baseline returns `None`).
 /// 3. `TraversalConfig::default()` — the schema default.
 ///
-/// A malformed payload config falls through to step 2, not to step 3 —
-/// rejecting an unparseable payload as a "no opinion" lets the skill
-/// have a say. This mirrors how the job handler already treats
-/// unparseable payloads as defaults (it does not fail the job).
+/// Submission refuses a malformed config ([`check_submission`]). Of one stored
+/// before it did, what can be used is
+/// ([`TraversalConfig::with_stored_overrides`]), with a warning.
 pub fn resolve_traversal_config(
     payload_cfg: Option<&serde_json::Value>,
     skill: &dyn episcience_core::synthesis::skill::SynthesisSkill,
 ) -> TraversalConfig {
-    if let Some(json) = payload_cfg {
-        if let Ok(cfg) = serde_json::from_value::<TraversalConfig>(json.clone()) {
-            return cfg;
+    let base = skill.traversal_config().unwrap_or_default();
+    let Some(json) = payload_cfg else {
+        return base;
+    };
+    match base.clone().with_overrides(json) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, "using only part of a queued job's traversal_config");
+            base.with_stored_overrides(json)
         }
     }
-    if let Some(cfg) = skill.traversal_config() {
-        return cfg;
-    }
-    TraversalConfig::default()
 }
 
 impl SynthesisJobHandler {
@@ -637,7 +972,8 @@ impl SynthesisJobHandler {
     /// written for that stage);
     /// [`RunError::Unavailable`] when the model could serve no request (the
     /// row goes back to `pending`, best effort);
-    /// [`RunError::Failed`] otherwise (the row is marked failed, best effort).
+    /// [`RunError::Failed`] otherwise (the row is marked failed, or put back
+    /// to `pending` when a retry follows; best effort).
     /// A panic in a stage is a failure like any other: its open transaction
     /// rolls back, the row is marked failed and the job ends without a retry,
     /// so one bad input cannot take the worker process down.
@@ -681,8 +1017,9 @@ impl SynthesisJobHandler {
         //    row already complete or rejected (a redelivery after the
         //    completing or reject-and-refine commit) is not re-run: the job
         //    finishes `Ok`, reporting it, so a rejected row is never refined
-        //    twice.
-        let skill = {
+        //    twice. The row also has the calls earlier attempts made,
+        //    and a refinement's temperature.
+        let (skill, temperature, spent) = {
             let mut tx = session.begin().await?;
             match SynthesisRepository::mark_running(&mut tx, synthesis_id)
                 .await
@@ -713,11 +1050,14 @@ impl SynthesisJobHandler {
                 }
                 RowLiveness::Deleted => return Err(no_longer_live(synthesis_id, "deleted")),
             }
+            check_runnable(&mut tx, payload).await?;
             let skill = resolve_skill_for_row(&mut *tx, synthesis_id)
                 .await
                 .map_err(|e| db_err(format!("{e:?}")))?;
+            let (temperature, skill) = refinement_of(&mut tx, synthesis_id, skill).await?;
+            let spent = calls_spent(&mut tx, synthesis_id).await?;
             tx.commit().await.map_err(db_err)?;
-            skill
+            (skill, temperature, spent)
         };
 
         // 2. Precompute the query embedding for Stage 2 traversal pruning.
@@ -745,16 +1085,38 @@ impl SynthesisJobHandler {
         let mut pipeline: SynthesisPipeline<ArcLlm, ArcEdgeProvider> = SynthesisPipeline::new(
             self.pool.clone(),
             self.embedder.clone(),
-            ArcLlm::new(self.llm.clone()),
+            ArcLlm::metered(
+                self.llm.clone(),
+                CallMeter {
+                    session: session.clone(),
+                    synthesis_id,
+                    ceiling: call_ceiling(self.cost_budget),
+                },
+            ),
             ArcEdgeProvider(self.edge_provider.clone()),
             query_embedding,
-            self.cost_budget,
+            call_limit(spent, self.cost_budget),
         )
         .with_skill(skill);
+        // The count goes on from the earlier attempts'.
+        pipeline.llm_call_count = spent;
 
         let result = self
-            .run_on_pipeline(session, payload, acting, &mut pipeline, started)
+            .run_on_pipeline(
+                session,
+                payload,
+                acting,
+                &mut pipeline,
+                temperature,
+                started,
+            )
             .await;
+        // A call the meter stopped came back as a failed request: report what
+        // stopped it.
+        let result = match pipeline.llm_client.take_stop() {
+            Some(stop) => Err(stop),
+            None => result,
+        };
         // A failed attempt records the LLM that ran too, as far as it got
         // (best effort: the failure itself is what the caller reports). Not
         // after an authority refusal: the principal may not write the row.
@@ -797,6 +1159,7 @@ impl SynthesisJobHandler {
         payload: &SynthesisJobPayload,
         acting: Uuid,
         pipeline: &mut SynthesisPipeline<ArcLlm, ArcEdgeProvider>,
+        temperature: RefinementTemperature,
         started: std::time::Instant,
     ) -> Result<JobResult, StageError> {
         let synthesis_id = payload.synthesis_id;
@@ -847,8 +1210,10 @@ impl SynthesisJobHandler {
         //    the next of those writes. A delete during the stage-4 narrate
         //    loop is seen only at the stage-4 persist, so the remaining
         //    narration calls still run; the job then stops before stage 5.
-        let cfg =
-            resolve_traversal_config(payload.traversal_config.as_ref(), pipeline.skill.as_ref());
+        let cfg = temperature.apply(resolve_traversal_config(
+            payload.traversal_config.as_ref(),
+            pipeline.skill.as_ref(),
+        ));
         let snapshot = pipeline.stage2_compute(&owner, seeds, &cfg).await?;
         {
             let mut tx = begin_live(session, synthesis_id).await?;
@@ -878,6 +1243,20 @@ impl SynthesisJobHandler {
             tx.commit().await.map_err(db_err)?;
         }
 
+        // Stage 4 makes at least one call per cluster and stage 5 at least
+        // one: when the calls left cannot cover them, stop before paying for any.
+        let needed = u32::try_from(clusters.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let (limit, spent) = (pipeline.cost_budget, pipeline.llm_call_count);
+        if spent.saturating_add(needed) > limit {
+            return Err(StageError::Synth(SynthesisError::BudgetTooSmall {
+                limit,
+                spent,
+                needed,
+            }));
+        }
+
         // 7. Stage 4 — Narrate: read every cluster's member text in one
         //    transaction, narrate with no transaction open, store the text in
         //    a second one (authority re-checked).
@@ -903,9 +1282,19 @@ impl SynthesisJobHandler {
             tx.commit().await.map_err(db_err)?;
         }
 
-        // 8. Stage 5 — Compose (no database).
+        // 8. Stage 5 — Compose. The claim held this job until its
+        //    prerequisites (the ROW's) finished; the narratives of those that
+        //    completed are background text for the composer.
+        let prerequisites = {
+            let mut tx = session.begin().await?;
+            let found = SynthesisRepository::prerequisite_narratives(&mut *tx, synthesis_id)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            found
+        };
         let narrative = pipeline
-            .stage5_compose(synthesis_id, &payload.query, &clusters)
+            .stage5_compose_after(synthesis_id, &payload.query, &clusters, &prerequisites)
             .await?;
 
         // 9. Stage 6 — Verify (pure).
@@ -919,7 +1308,7 @@ impl SynthesisJobHandler {
                 &payload.query,
                 &narrative,
                 &cluster_member_ids,
-                &pipeline::compose_sources(&payload.query, &clusters),
+                &pipeline::compose_sources(&payload.query, &prerequisites, &clusters),
             )
             .await?;
         let outcome_json = serde_json::to_value(&outcome).map_err(|e| {
@@ -957,28 +1346,29 @@ impl SynthesisJobHandler {
         }
 
         // 10. Stage 7 — Publish.
-        // 10a. Plan provo edges. The parent and prerequisites come from the
-        //      ROW, the same source every publishability check reads, never
-        //      the payload.
+        // 10a. Plan provo edges. The parent comes from the ROW, the same
+        //      source every publishability check reads, never the payload, and
+        //      so do the prerequisites: those of the row's whose text stage 5
+        //      was given. The checks still read all of them.
         let cited: Vec<Uuid> = clusters
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
+        let used_prereqs: Vec<Uuid> = prerequisites.iter().map(|(id, _, _)| *id).collect();
         {
             let mut tx = begin_live(session, synthesis_id).await?;
-            let (row_parent, row_prereqs) = sqlx::query_as::<_, (Option<Uuid>, Option<Vec<Uuid>>)>(
-                "SELECT parent_synthesis_id, prereq_synthesis_ids FROM syntheses WHERE id = $1",
-            )
-            .bind(synthesis_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let row_parent: Option<Uuid> =
+                sqlx::query_scalar("SELECT parent_synthesis_id FROM syntheses WHERE id = $1")
+                    .bind(synthesis_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             publish::stage6_plan_edges_conn(
                 &mut tx,
                 synthesis_id,
                 &cited,
                 row_parent,
-                row_prereqs.as_deref().unwrap_or(&[]),
+                &used_prereqs,
                 acting,
                 workflow_run_id,
             )

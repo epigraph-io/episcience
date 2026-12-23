@@ -138,7 +138,7 @@ impl ClaudeCliProvider {
 
     /// [`Self::from_env`] over any variable source, so tests need not change
     /// the process environment other tests share.
-    pub(crate) fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             binary: var("EPISCIENCE_CLAUDE_BIN")
                 .filter(|s| !s.is_empty())
@@ -204,7 +204,7 @@ impl ClaudeCliProvider {
             message: "claude -p produced no JSON envelope on stdout".to_string(),
         })?;
 
-        if let Some(e) = envelope_error(&envelope) {
+        if let Some(e) = failed_call(&envelope) {
             return Err(e);
         }
 
@@ -329,6 +329,35 @@ impl ClaudeCliProvider {
             message: format!("claude -p `result` is not JSON: {last_strict_err}. Raw: {trimmed}"),
         })
     }
+}
+
+/// [`envelope_error`], reporting to [`call_model`] a call for which the CLI
+/// was served nothing.
+///
+/// [`call_model`]: crate::clients::call_model
+fn failed_call(envelope: &serde_json::Value) -> Option<LlmError> {
+    let error = envelope_error(envelope)?;
+    if served_nothing(envelope) {
+        crate::clients::call_model::report_not_served();
+    }
+    Some(error)
+}
+
+/// Whether the envelope shows that no API request of the call was served: no
+/// cost, no model used, no tokens. One `claude -p` run can make several
+/// requests, so it can end in an error after an answer, or in the middle of
+/// one; its envelope then carries usage (measured on claude 2.1.354, where a
+/// run whose every request was refused reports zeros). An answer broken off
+/// early can show in the input tokens alone. A figure that is missing shows
+/// nothing.
+fn served_nothing(envelope: &serde_json::Value) -> bool {
+    let tokens = |key: &str| envelope["usage"][key].as_u64();
+    envelope["total_cost_usd"].as_f64() == Some(0.0)
+        && envelope["modelUsage"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && tokens("input_tokens") == Some(0)
+        && tokens("output_tokens") == Some(0)
 }
 
 /// The error an envelope reports, `None` for a success envelope.
@@ -653,10 +682,12 @@ impl ClaudeCliProvider {
             // The CLI reports a failed API call in the envelope, not on stderr.
             if let Some(e) = last_envelope(&String::from_utf8_lossy(&output.stdout))
                 .as_ref()
-                .and_then(envelope_error)
+                .and_then(failed_call)
             {
                 return Err(e);
             }
+            // Without an envelope nothing shows whether a request was served, so
+            // the call counts, a limit read off stderr included.
             let stderr = String::from_utf8_lossy(&output.stderr);
             let lower = stderr.to_lowercase();
             if lower.contains("rate limit")
@@ -2343,6 +2374,68 @@ mod tests {
             std::fs::read_to_string(dir.path().join("retries")).unwrap(),
             "3"
         );
+    }
+
+    /// A failed call is reported as not served only when its envelope shows
+    /// that. The figures are those claude 2.1.354 reports when every request is
+    /// refused, when a request is refused after an answered turn, and when an
+    /// answer breaks off (with and without a cost); the rest leave one figure
+    /// out or set it alone. Kills: reading the error alone, dropping any one
+    /// figure from the rule, and taking a missing figure for a zero.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_call_is_not_served_only_when_its_envelope_shows_it() {
+        let dir = tempfile::tempdir().expect("fake dir");
+        let script = dir.path().join("fake-claude");
+        let d = dir.path().display().to_string();
+        write_fake_claude(
+            &script,
+            &format!("#!/bin/sh\ncat '{d}/envelope'\necho 'HTTP 429' >&2\nexit 1\n"),
+        );
+        let p = test_provider(&script.display().to_string(), "claude-sonnet-5-6");
+        let none = serde_json::json!({});
+        let used = serde_json::json!({"claude-sonnet-5-6": {"outputTokens": 700}});
+        let zero = serde_json::json!({"input_tokens": 0, "output_tokens": 0});
+        let some = serde_json::json!({"input_tokens": 900, "output_tokens": 700});
+        let started = serde_json::json!({"input_tokens": 900, "output_tokens": 0});
+        let output = serde_json::json!({"input_tokens": 0, "output_tokens": 1});
+        let null = serde_json::Value::Null;
+        for (status, cost, models, usage, not_served) in [
+            (Some(429), Some(0.0), &none, &zero, true),
+            (Some(529), Some(0.0), &none, &zero, true),
+            (None, Some(0.0), &none, &zero, true),
+            (Some(429), Some(0.0088), &used, &some, false),
+            (Some(529), Some(0.0088), &used, &some, false),
+            (None, Some(0.0052), &used, &some, false),
+            (None, Some(0.0), &none, &started, false),
+            (Some(529), Some(0.0), &none, &output, false),
+            (Some(529), Some(0.0), &used, &zero, false),
+            (Some(529), Some(0.0088), &none, &zero, false),
+            (Some(529), None, &none, &zero, false),
+            (Some(529), Some(0.0), &null, &zero, false),
+            (Some(529), Some(0.0), &none, &null, false),
+        ] {
+            let envelope = serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": true,
+                "api_error_status": status, "terminal_reason": "api_error",
+                "result": "API Error: fake", "total_cost_usd": cost,
+                "modelUsage": models, "usage": usage,
+            });
+            std::fs::write(dir.path().join("envelope"), envelope.to_string()).unwrap();
+            let (out, said) = crate::clients::call_model::capture(p.complete_json("q")).await;
+            assert!(
+                matches!(
+                    out,
+                    Err(LlmError::RateLimited { .. } | LlmError::NotAvailable(_))
+                ),
+                "{envelope}: {out:?}"
+            );
+            assert_eq!(said.not_served, not_served, "{envelope}");
+        }
+        std::fs::write(dir.path().join("envelope"), "").unwrap();
+        let (out, said) = crate::clients::call_model::capture(p.complete_json("q")).await;
+        assert!(matches!(out, Err(LlmError::RateLimited { .. })), "{out:?}");
+        assert!(!said.not_served, "a limit read off stderr shows nothing");
     }
 
     /// A provider over a fake `claude` that prints whatever envelope is in

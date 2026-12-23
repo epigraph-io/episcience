@@ -114,7 +114,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (default: the system's temporary directory). Use one that, with every directory above it, only root or the worker's user can write, for example a systemd `RuntimeDirectory=`. |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
-| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
+| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). Without `EPISCIENCE_EMBED_MODE=openai` and a key the mock embedder runs: it logs a warning, and its vectors are stored under the model name `mock`, whatever `EPISCIENCE_EMBEDDING_MODEL` says. The budget is the most model calls one attempt at a synthesis may make (default 20); all its attempts together may make twice that (40). Reaching either limit fails the synthesis without a retry. A call counts unless the provider's answer shows that it served nothing for it. An attempt cut short by an outage, a usage limit or a transient error is retried only while the calls left cover a whole attempt (one per cluster and one for the narrative, so 13 for 12 clusters). A refinement child has its own limits, so a request with all three refinements makes at most 160 calls. |
 
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.
@@ -137,8 +137,20 @@ or to a value that is not UTF-8), and
 on a privileged or switched session: a role switch at connect time (`options=-c role=…`, a per-role default),
 or a login from which a superuser, a BYPASSRLS role or the kernel maintenance role is reachable by
 membership. `episcience-maint` applies the same check. Its sessions carry `application_name=episcience-worker`. It stops between jobs on
-SIGTERM, so the unit's `TimeoutStopSec` must cover one synthesis; a job killed mid-stage stays `running`
-(the queue never picks a running job up again) until an operator puts it back.
+SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed mid-stage stays `running`
+until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
+A job cut off on its third and last attempt ends `failed` with its synthesis.
+
+A worker session waits at most 10 seconds for a lock (`lock_timeout`, set at connect time unless the DSN sets it;
+the queue's claim and finish calls: 1 second). A stage that meets a longer one fails, and its job is tried again.
+
+**Turns, limits and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the
+caller whose last turn is longest ago (best effort when two claims run at the same moment). A caller may have 50
+jobs open (queued or running), counted over the jobs its own session can see; a request over that is refused (409,
+or the MCP tool's error) until one ends. The refinement of a rejected synthesis is not held to the limit. A synthesis may name at most 10 prerequisites; its job
+waits until theirs have ended, and the narratives of those that completed are given to its compose step. A
+prerequisite that failed holds nothing back and adds no text. A job still waiting 24 hours after it was created
+ends `failed: expired`.
 
 ### `episcience-maint` (names only)
 
@@ -216,6 +228,8 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate run
 env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
+# When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
+# `episcience-maint tick` between the two (see "The parent locks (5050)"). One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -395,8 +409,10 @@ episcience-migrate verify   # must exit 0
 busy table `run` fails with nothing applied; run it again. Effect: the kernel no longer derives
 `shared_evidence` factors from `analysis --provides_evidence--> claim` edges (EpiScience's legacy trigger
 did); existing factor rows are untouched. Rollback, on an explicit decision only:
-`docs/runbooks/5040-undo.sql` recreates the last legacy definition and un-records 5040 (it refuses unless
-5040 is recorded, and while either object exists). The previous binaries need none of the retired
+`docs/runbooks/5040-undo.sql` un-records 5040 (it refuses unless 5040 is recorded, and while a later
+version is). It does not put the trigger back: the application role may not write `factors` since kernel
+migration 217, so with the trigger in place the second evidence edge from one analysis would fail. The
+previous binaries need none of the retired
 variables: their server and MCP server warn about them and their worker refuses the client ones, so the
 environment cleaned for this step boots them unchanged.
 
@@ -473,6 +489,105 @@ Rollback, on an explicit decision only, in this order:
    recorded, and while any external blob exists).
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
+
+## Deleting a completed synthesis (5048)
+
+```sh
+episcience-migrate run      # 5048: a deleted synthesis may keep its text (two CHECKs on syntheses)
+episcience-migrate verify   # must exit 0
+```
+
+No row changes. It takes a short lock on `syntheses` and reads the table once to check the new rules (5 s lock
+timeout: if `run` fails, nothing was applied; run it again). Until it is applied,
+`DELETE /api/v1/eln/syntheses/{id}` fails for a completed synthesis; the previous binaries run unchanged on the
+migrated database, but let a reader of a deleted synthesis still open it by id. Rollback, on an explicit decision
+only: `docs/runbooks/5048-undo.sql`, the step before `5047-undo.sql`. It refuses while a deleted synthesis still
+carries its text: decide about those rows first.
+
+## Recomputing the search vectors
+
+Search compares a query with the vector stored for each synthesis, and two vectors compare only when the same
+model embedded the same kind of text. After a deploy that changes what is embedded (the vector now covers the
+start of the narrative past its title, up to 1,000 bytes), or after a change of embedder, recompute the stored
+ones. Nothing does this automatically. Run it as the migration owner, once the new worker and servers are running,
+with the worker's embedder variables set:
+
+```sh
+episcience-migrate recompute-embeddings           # counts, by stored model name; writes nothing
+episcience-migrate recompute-embeddings --apply   # one embedder call per complete synthesis
+```
+
+It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
+a real model's name before this version may be a mock one (both had the same name), so recompute them all.
+
+## The parent locks (5050)
+
+Before `run`, as the migration owner in a session that sees every row, count the derived rows whose pair is not
+their parent's. `sees_every_row` must be true, or the counts mean nothing. After 5050,
+`verify` refuses while there are any, and refuses a session that does not see every row. This works on a database
+at 5036 or later:
+
+```sql
+BEGIN READ ONLY;
+SELECT public.episcience_session_is_privileged() AS sees_every_row;
+SELECT child, parent_visibility, visibility, count(*) FROM (
+  SELECT 'synthesis_clusters', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_clusters x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_embeddings', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_embeddings x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_staleness_events', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_staleness_events x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_provo_edges', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_provo_edges x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_claim_membership', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_claim_membership x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
+  SELECT 'synthesis_jobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_jobs x JOIN syntheses p ON p.id = x.id UNION ALL
+  SELECT 'sample_claims', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM sample_claims x JOIN samples p ON p.id = x.sample_id UNION ALL
+  SELECT 'blobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blobs x JOIN samples p ON p.id = x.sample_id
+) AS d (child, parent_owner, parent_visibility, owner, visibility)
+ WHERE (owner, visibility) IS DISTINCT FROM (parent_owner, parent_visibility) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+COMMIT;
+```
+
+The ninth derived table, `blob_claims`, exists from 5045 on. On a database at 5045 or later, count it too (below 5045
+there is nothing to count, and the table arrives empty):
+
+```sql
+SELECT p.visibility AS parent_visibility, x.visibility, count(*) FROM blob_claims x JOIN blobs p ON p.id = x.blob_id
+ WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 1, 2;
+```
+
+The order is run, tick, verify: the tick narrows rows that `verify` would otherwise refuse.
+
+```sh
+episcience-migrate run      # 5050: the insert guards lock the parent; the sweep and verify check derived rows
+episcience-maint tick       # narrows the derived rows left public under a group parent
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version. Restart the worker promptly after `run`: with the previous worker binary, two rechecks of one synthesis
+at the same time can end in "deadlock detected" (one rolls back and its item stays due). After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
+nine derived tables. The tick narrows only: a group row under a public parent, or a row in another group than its
+group parent, stays and `verify` names it; decide each one, then set the row's pair to its parent's in a privileged
+session. Rollback, on an explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5048-undo.sql`;
+then use a pre-5050 `episcience-migrate`.
+
+## The queue leases (5047)
+
+```sh
+# stop episcience-worker first, and check that it is gone
+episcience-migrate run      # 5047: claim leases and tokens; the queue definers take them
+episcience-migrate verify   # must exit 0
+# install and start the 5047+ worker
+```
+
+The worker and the migration go together: the queue calls changed, so an earlier worker claims nothing once 5047
+is applied, and a 5047+ worker claims nothing before it (each logs a missing function; no job is lost or charged
+an attempt). Stop the earlier worker before 5047: a job it is still running can no longer be finished by it, and is
+claimed again ten minutes after it started, at once if it started earlier than that, at the cost of one attempt.
+The API and MCP servers run unchanged on either side. No row's state changes at migration time. Jobs left
+`running` by earlier interruptions are settled by the new worker's first claims: run again when they have
+attempts left, ended when they have none, and ended `failed: expired` when older than 24 hours, each with its
+synthesis, and one `synthesis.failed` event for each public one ended. A synthesis left `pending` or `running` by a
+job that had already ended before 5047 is not repaired. Rollback, on an explicit decision only: stop the worker,
+run `docs/runbooks/5047-undo.sql` (the step before `5046-undo.sql`; it sends the jobs left `running` back to the
+queue), then install and start the pre-5047 worker.
 
 ## The queue defer (5046)
 

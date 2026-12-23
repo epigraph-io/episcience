@@ -159,7 +159,7 @@ async fn list_samples(
         &viewer,
         params.status.as_deref(),
         params.sample_type.as_deref(),
-        params.limit.min(100),
+        params.limit.clamp(1, 100),
         params.offset.max(0),
     )
     .await?;
@@ -192,7 +192,10 @@ async fn update_status(
         )));
     }
 
-    let updated = SampleRepository::update_status_as(&mut *tx, id, new_status, &viewer).await?;
+    // 409 when the status changed since the read above.
+    let updated =
+        SampleRepository::update_status_as(&mut tx, id, current.status, new_status, &viewer)
+            .await?;
     tx.commit().await?;
     Ok(Json(updated))
 }

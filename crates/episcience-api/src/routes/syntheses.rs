@@ -23,7 +23,10 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use episcience_core::synthesis::{Cluster, StalenessEvent, Synthesis, SynthesisStatus};
+use episcience_core::synthesis::{
+    check_query_len, Cluster, StalenessEvent, Synthesis, SynthesisStatus, SynthesisSummary,
+    Visibility, MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES,
+};
 use episcience_core::wiki::WIKI_SKILL_NAME;
 use episcience_core::Ownership;
 use episcience_db::errors::DbError;
@@ -34,17 +37,26 @@ use episcience_db::{
 
 use crate::auth::tenancy::{child_ownership, root_ownership, RequestedVisibility, SHARES_RETIRED};
 use crate::errors::ApiError;
-use crate::jobs::synthesis_job::SynthesisJobPayload;
+use crate::jobs::synthesis_job::{
+    check_public_workflow, check_traversal_config, SynthesisJobPayload,
+};
 use crate::middleware::{AuthContext, CallerViewer};
 use crate::state::ElnState;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSynthesisRequest {
+    /// At most `episcience_core::synthesis::MAX_QUERY_BYTES` (422 over it).
     pub query: String,
+    /// Any subset of `TraversalConfig`'s fields; an omitted one keeps the
+    /// skill's value, else the default. An unknown field or an invalid value
+    /// is a 422.
     #[serde(default)]
     pub traversal_config: Option<serde_json::Value>,
     #[serde(default)]
     pub parent_synthesis_id: Option<Uuid>,
+    /// At most 10. The synthesis runs after the jobs of these have ended, and
+    /// the narratives of the complete ones that are public or in its own group
+    /// are background for its text.
     #[serde(default)]
     pub prereq_synthesis_ids: Vec<Uuid>,
     /// `group` (default; `private` is an alias) or `public`. `shared` is
@@ -66,7 +78,8 @@ pub struct CreateSynthesisRequest {
     /// job will emit a `REFINES target_kind="workflow"` provo edge and include
     /// the id in `synthesis.complete` / `synthesis.failed` events so the
     /// triggering workflow can correlate the result. Omit for direct REST /
-    /// MCP calls.
+    /// MCP calls. On a `public` synthesis it must name a workflow the caller
+    /// can read (422), because publishing writes an edge to it.
     #[serde(default)]
     pub workflow_run_id: Option<Uuid>,
     /// Autonomy level that produced this synthesis: "co_pilot" | "autopilot" | "autonomous".
@@ -86,9 +99,10 @@ const DEFAULT_SKILL_NAME: &str = "baseline";
 
 /// Internal helper shared by `create_synthesis` and `refine_synthesis`.
 /// Generates an id, inserts the synthesis row + job row on the caller's
-/// `write_as` transaction, and returns the new id. All caller-side
-/// validation (e.g. parent readability) runs earlier in the same
-/// transaction; the caller commits.
+/// `write_as` transaction, and returns the new id. Refuses (422) an invalid
+/// `traversal_config` and, for a public synthesis, a workflow the caller
+/// cannot link to; the rest of the caller-side validation (the query's length,
+/// parent readability) is the caller's, which also commits.
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_synthesis(
     tx: &mut sqlx::PgConnection,
@@ -102,6 +116,13 @@ async fn enqueue_synthesis(
     workflow_run_id: Option<Uuid>,
     autonomy_level: Option<&str>,
 ) -> Result<Uuid, ApiError> {
+    check_traversal_config(traversal_config.as_ref()).map_err(ApiError::Validation)?;
+    if let (Some(workflow), Visibility::Public) = (workflow_run_id, owner.visibility) {
+        check_public_workflow(&mut *tx, workflow)
+            .await
+            .map_err(|e| ApiError::Internal(format!("read the workflow: {e}")))?
+            .map_err(ApiError::Validation)?;
+    }
     let id = Uuid::now_v7();
     let payload = SynthesisJobPayload {
         synthesis_id: id,
@@ -148,6 +169,7 @@ async fn create_synthesis(
     if req.query.trim().is_empty() {
         return Err(ApiError::Validation("query cannot be empty".into()));
     }
+    crate::auth::tenancy::check_prerequisite_count(&req.prereq_synthesis_ids)?;
     let visibility = req.visibility.resolve()?;
     // Every read that decides this write, and the write, on ONE stamped
     // transaction.
@@ -184,6 +206,7 @@ async fn create_synthesis(
     };
 
     let skill_name = req.skill_name.as_deref().unwrap_or(DEFAULT_SKILL_NAME);
+    check_query_len(&req.query, MAX_QUERY_BYTES).map_err(ApiError::Validation)?;
     let id = enqueue_synthesis(
         &mut tx,
         &req.query,
@@ -257,24 +280,29 @@ pub struct ListQuery {
     pub skill_name: Option<String>,
 }
 
-fn default_list_limit() -> i64 {
+pub(crate) fn default_list_limit() -> i64 {
     100
 }
 
+/// The most rows one list call returns (REST and MCP).
+pub(crate) const MAX_LIST_LIMIT: i64 = 500;
+
 /// `GET /syntheses` — list the syntheses the caller can read: public ones and
 /// those owned by any of the caller's groups. Soft-deleted rows are excluded;
-/// stale rows unless `?include_stale=true`.
+/// stale rows unless `?include_stale=true`. Summaries: `GET /syntheses/{id}`
+/// has the narrative and the snapshot. `limit` is clamped to
+/// 1..=[`MAX_LIST_LIMIT`], a negative `offset` to 0.
 async fn list_syntheses(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
     Query(q): Query<ListQuery>,
-) -> Result<Json<Vec<Synthesis>>, ApiError> {
+) -> Result<Json<Vec<SynthesisSummary>>, ApiError> {
     let mut conn = state.db.read_as(&viewer).await?;
     let s = SynthesisRepository::list_readable_by(
         &mut *conn,
         &viewer,
-        q.limit,
-        q.offset,
+        q.limit.clamp(1, MAX_LIST_LIMIT),
+        q.offset.max(0),
         q.include_stale,
         q.skill_name.as_deref(),
     )
@@ -351,7 +379,22 @@ async fn refine_synthesis(
     }
 
     let owner = child_ownership(&mut tx, &viewer, &parent, req.owner_group_id, visibility).await?;
-    let query = req.query.as_deref().unwrap_or(&parent.query);
+    let query = match req.query.as_deref() {
+        Some(sent) => {
+            check_query_len(sent, MAX_QUERY_BYTES).map_err(ApiError::Validation)?;
+            sent
+        }
+        // Not the caller's text: it may be as long as the pipeline runs.
+        None => {
+            check_query_len(&parent.query, MAX_STORED_QUERY_BYTES).map_err(|e| {
+                ApiError::Validation(format!(
+                    "the query inherited from synthesis {parent_id} is too long ({e}); \
+                     send a shorter `query`"
+                ))
+            })?;
+            &parent.query
+        }
+    };
 
     let new_id = enqueue_synthesis(
         &mut tx,
@@ -381,10 +424,9 @@ async fn refine_synthesis(
 /// `DELETE /syntheses/{id}` — soft-delete a synthesis.
 ///
 /// Needs `admin` or `writer` in the owner group (403 for a reader; 404 when
-/// the caller cannot read it). Sets `status = 'deleted'`. Note: the
-/// `syntheses_check` constraint enforces `(status='complete') = (narrative
-/// IS NOT NULL)`, so soft-deleting a row that already completed fails at the
-/// DB level (accepted for v1).
+/// the caller cannot read it, or it is already deleted). Sets `status =
+/// 'deleted'`, also on a completed synthesis (since migration 5048): the row
+/// keeps its text, and no list, search or read by id returns it any more.
 async fn soft_delete_synthesis(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -468,6 +510,11 @@ pub struct VisibilityPatch {
 /// database refuses (403) unless every input is public (member claims, the
 /// parent, every prerequisite). It also releases the synthesis' deferred
 /// outbox rows.
+///
+/// The UPDATE locks the synthesis and then its job row; a worker's run locks
+/// them the other way round (`StageSession::begin_claimed`), so the two can
+/// deadlock. The whole transaction is then run again, up to
+/// [`VISIBILITY_TRIES`] times.
 async fn update_visibility(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -475,20 +522,39 @@ async fn update_visibility(
     Json(req): Json<VisibilityPatch>,
 ) -> Result<StatusCode, ApiError> {
     let visibility = req.visibility.resolve()?;
-    // The readability check, the widening interlock (transaction-local) and
-    // the UPDATE in one stamped transaction.
-    let mut tx = state.db.write_as(&viewer).await?;
-    require_readable(&mut tx, &viewer, id).await?;
-    match SynthesisRepository::set_visibility_as(&mut tx, id, visibility, &viewer).await {
-        Ok(()) => {
-            tx.commit().await?;
-            Ok(StatusCode::NO_CONTENT)
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        // The readability check, the widening interlock (transaction-local)
+        // and the UPDATE in one stamped transaction.
+        let mut tx = state.db.write_as(&viewer).await?;
+        require_readable(&mut tx, &viewer, id).await?;
+        match SynthesisRepository::set_visibility_as(&mut tx, id, visibility, &viewer).await {
+            Ok(()) => {
+                tx.commit().await?;
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            Err(DbError::NotFound { .. }) => {
+                return Err(ApiError::Forbidden(
+                    "changing visibility needs write access to the owner group".into(),
+                ))
+            }
+            Err(e) if tries < VISIBILITY_TRIES && is_deadlock(&e) => {
+                tracing::info!(synthesis_id = %id, tries, "visibility change lost a deadlock; trying again");
+                tx.rollback().await?;
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(DbError::NotFound { .. }) => Err(ApiError::Forbidden(
-            "changing visibility needs write access to the owner group".into(),
-        )),
-        Err(e) => Err(e.into()),
     }
+}
+
+/// How often [`update_visibility`] runs its transaction when each run loses a
+/// deadlock.
+const VISIBILITY_TRIES: u32 = 3;
+
+/// `40P01`: the database ended this transaction to break a deadlock.
+fn is_deadlock(e: &DbError) -> bool {
+    matches!(e, DbError::Sqlx(sqlx::Error::Database(d)) if d.code().as_deref() == Some("40P01"))
 }
 
 pub fn router(state: ElnState) -> Router {

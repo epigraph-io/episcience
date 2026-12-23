@@ -209,6 +209,18 @@ pub async fn child_ownership(
     Ok(Ownership::new(parent_group, Visibility::Group))
 }
 
+/// Refuse a request that names more prerequisites than a synthesis may have.
+pub fn check_prerequisite_count(prerequisites: &[Uuid]) -> Result<(), ApiError> {
+    let max = episcience_db::SynthesisRepository::MAX_PREREQUISITES;
+    if prerequisites.len() > max {
+        return Err(ApiError::Validation(format!(
+            "prereq_synthesis_ids names {} syntheses; the limit is {max}",
+            prerequisites.len()
+        )));
+    }
+    Ok(())
+}
+
 /// Fail closed at birth: a synthesis asked to be `public` whose prerequisites
 /// are not all public is stored `group` (the database's insert guard does the
 /// same from 5035 on; this covers the deploy window before it). The caller
