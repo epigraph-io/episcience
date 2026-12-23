@@ -2494,7 +2494,7 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
-    let oversize = "q".repeat(episcience_core::synthesis::MAX_QUERY_BYTES + 1);
+    let oversize = "q".repeat(episcience_core::synthesis::MAX_STORED_QUERY_BYTES + 1);
     let admin = support::principal(a, "t-admin").await;
     let team = support::team_group(a, &admin, &[(h1.agent, "reader")]).await;
     let read_only = workflow(a, team, "group").await;
@@ -2639,6 +2639,48 @@ async fn a_refinement_runs_with_other_settings_and_the_rejection_reason() {
     let told = |p: &String| p.contains("rejected") && p.contains(&OUTSIDE_CITATION.to_string());
     assert!(!told(&composes[0]), "{}", composes[0]);
     assert!(told(&composes[1]) && told(&composes[2]), "{}", composes[1]);
+}
+
+/// A config queued before submission checked it runs with every field that can
+/// be used, not with the defaults. Kills: one bad or unknown field replacing
+/// the whole config.
+#[tokio::test]
+async fn a_queued_config_with_one_unusable_field_keeps_the_others() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let config = |hops: u64| {
+        serde_json::json!({
+            "max_hops": hops, "edge_types": ["Supports"], "follow_via_paper": false,
+            "relevance_prune": 0.5, "max_subgraph_size": 50,
+        })
+    };
+    let mut unknown = config(3);
+    unknown["note"] = serde_json::json!("x");
+    for (queued, runs) in [(config(12), config(10)), (unknown, config(3))] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+        set_payload(a, s, "traversal_config", queued).await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+        assert_eq!(recorded_config(a, s).await, runs);
+    }
+}
+
+/// A job whose stored query is over the submission limit, but not too long to
+/// run, completes. Kills: the submission limit applied to stored queries.
+#[tokio::test]
+async fn a_stored_query_over_the_submission_limit_still_runs() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    // The stub embedder sends recall to its `ILIKE` text search, where the
+    // padding matches anything.
+    let padding = "%".repeat(episcience_core::synthesis::MAX_QUERY_BYTES);
+    let query = serde_json::json!(format!("origami{padding}"));
+    set_payload(a, s, "query", query).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
 }
 
 /// The traversal config the run of synthesis `id` recorded in its snapshot.

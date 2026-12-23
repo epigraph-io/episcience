@@ -26,8 +26,8 @@ pub enum SynthesisError {
     #[error("LLM error: {0}")]
     Llm(String),
     /// The job's own input can never run (a query over
-    /// [`crate::synthesis::MAX_QUERY_BYTES`], a public synthesis naming a
-    /// workflow its principal cannot read): terminal, decided before any model
+    /// [`crate::synthesis::MAX_STORED_QUERY_BYTES`], a public synthesis naming a
+    /// workflow its principal cannot link to): terminal, decided before any model
     /// call. Submission refuses the same input; this covers a job queued
     /// before it did, or whose workflow has gone since.
     #[error("the synthesis cannot run: {0}")]

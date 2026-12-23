@@ -346,6 +346,44 @@ async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
     cleanup_synthesis(&pool, parent).await;
 }
 
+/// Refining a synthesis whose stored query is over the submission limit is not
+/// refused for text the caller did not send; only one too long to run is, and
+/// the message says whose query it is. Kills: the submission limit applied to
+/// the inherited query, and no limit on it.
+#[tokio::test]
+async fn a_refinement_may_inherit_a_query_over_the_submission_limit() {
+    use episcience_core::synthesis::{MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES};
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let me = testdb::principal(&pool, "refiner").await;
+    let (hn, hv) = bearer(&mint_test_jwt(me.agent));
+    let parent = testdb::pending_synthesis(&pool, &me, episcience_core::Visibility::Group).await;
+    for (bytes, status) in [
+        (MAX_QUERY_BYTES + 1, 202),
+        (MAX_STORED_QUERY_BYTES + 1, 422),
+    ] {
+        sqlx::query("UPDATE syntheses SET query = repeat('q', $2) WHERE id = $1")
+            .bind(parent)
+            .bind(i32::try_from(bytes).unwrap())
+            .execute(&pool)
+            .await
+            .expect("a query stored before the limit");
+        let resp = server
+            .post(&format!("/api/v1/eln/syntheses/{parent}/refine"))
+            .add_header(hn.clone(), hv.clone())
+            .json(&serde_json::json!({}))
+            .await;
+        assert_eq!(resp.status_code(), status, "{}", resp.text());
+        if status == 422 {
+            let text = resp.text();
+            assert!(
+                text.contains("the query inherited from synthesis"),
+                "{text}"
+            );
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Test 4: no auth header → 401
 // ──────────────────────────────────────────────────────────────────────────────

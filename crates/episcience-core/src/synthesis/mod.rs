@@ -25,14 +25,19 @@ use uuid::Uuid;
 /// would fail only after they were all paid for.
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 
-/// Refuse a query over [`MAX_QUERY_BYTES`].
+/// The longest query the pipeline runs, in bytes: one stored before
+/// [`MAX_QUERY_BYTES`] was enforced, or inherited from such a synthesis, still
+/// leaves the compose call half its argument for the summaries.
+pub const MAX_STORED_QUERY_BYTES: usize = 64 * 1024;
+
+/// Refuse a query over `limit` bytes.
 ///
 /// # Errors
 /// The message to report, naming both sizes.
-pub fn check_query_len(query: &str) -> Result<(), String> {
-    if query.len() > MAX_QUERY_BYTES {
+pub fn check_query_len(query: &str, limit: usize) -> Result<(), String> {
+    if query.len() > limit {
         return Err(format!(
-            "query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+            "query is {} bytes; the limit is {limit}",
             query.len()
         ));
     }

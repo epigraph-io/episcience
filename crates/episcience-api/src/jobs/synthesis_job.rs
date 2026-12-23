@@ -49,12 +49,12 @@ use chrono::Utc;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_interfaces::{LlmError, LlmProvider};
 use epigraph_jobs::{JobError, JobResult, JobResultMetadata};
-use episcience_core::synthesis::check_query_len;
 use episcience_core::synthesis::errors::SynthesisError;
 use episcience_core::synthesis::refinement::{RefinedSkill, RefinementTemperature};
 use episcience_core::synthesis::skill::SynthesisSkill;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};
 use episcience_core::synthesis::verifier::VerificationOutcome;
+use episcience_core::synthesis::{check_query_len, MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES};
 use episcience_db::repos::synthesis::RowLiveness;
 use episcience_db::synthesis::{pipeline, publish};
 use episcience_db::{SynthesisPipeline, SynthesisRepository};
@@ -597,7 +597,15 @@ pub fn check_submission(
     query: &str,
     traversal_config: Option<&serde_json::Value>,
 ) -> Result<(), String> {
-    check_query_len(query)?;
+    check_query_len(query, MAX_QUERY_BYTES)?;
+    check_traversal_config(traversal_config)
+}
+
+/// The `traversal_config` half of [`check_submission`].
+///
+/// # Errors
+/// The message to report to the caller.
+pub fn check_traversal_config(traversal_config: Option<&serde_json::Value>) -> Result<(), String> {
     if let Some(json) = traversal_config {
         TraversalConfig::default().with_overrides(json)?;
     }
@@ -678,7 +686,8 @@ async fn check_runnable(
     conn: &mut sqlx::PgConnection,
     payload: &SynthesisJobPayload,
 ) -> Result<(), StageError> {
-    check_query_len(&payload.query).map_err(SynthesisError::InvalidRequest)?;
+    check_query_len(&payload.query, MAX_STORED_QUERY_BYTES)
+        .map_err(SynthesisError::InvalidRequest)?;
     let Some(workflow) = payload.workflow_run_id else {
         return Ok(());
     };
@@ -810,8 +819,9 @@ pub use episcience_db::synthesis::novelty::select_novelty_backend;
 ///    opinions return `Some(_)`; baseline returns `None`).
 /// 3. `TraversalConfig::default()` — the schema default.
 ///
-/// Submission refuses a malformed config ([`check_submission`]). One already
-/// queued is ignored as a whole, with a warning, rather than failing the job.
+/// Submission refuses a malformed config ([`check_submission`]). Of one stored
+/// before it did, what can be used is
+/// ([`TraversalConfig::with_stored_overrides`]), with a warning.
 pub fn resolve_traversal_config(
     payload_cfg: Option<&serde_json::Value>,
     skill: &dyn episcience_core::synthesis::skill::SynthesisSkill,
@@ -823,8 +833,8 @@ pub fn resolve_traversal_config(
     match base.clone().with_overrides(json) {
         Ok(cfg) => cfg,
         Err(e) => {
-            tracing::warn!(error = %e, "ignoring a queued job's traversal_config");
-            base
+            tracing::warn!(error = %e, "using only part of a queued job's traversal_config");
+            base.with_stored_overrides(json)
         }
     }
 }

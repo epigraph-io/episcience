@@ -97,6 +97,30 @@ impl TraversalConfig {
             max_subgraph_size: o.max_subgraph_size.unwrap_or(self.max_subgraph_size),
         })
     }
+
+    /// [`Self::with_overrides`] for a config stored before submission checked
+    /// it: as much of `json` as can be used. A number out of range becomes the
+    /// nearest one in range; a field this config does not have, or a value of
+    /// the wrong type, is left out.
+    #[must_use]
+    pub fn with_stored_overrides(self, json: &serde_json::Value) -> Self {
+        let mut cfg = self;
+        for (name, value) in json.as_object().into_iter().flatten() {
+            let in_range = match name.as_str() {
+                "max_hops" => value.as_u64().map(|n| n.min(Self::MAX_HOPS.into()).into()),
+                "max_subgraph_size" => value
+                    .as_u64()
+                    .map(|n| n.clamp(1, Self::MAX_SUBGRAPH_SIZE as u64).into()),
+                "relevance_prune" => value.as_f64().map(|r| r.clamp(0.0, 1.0).into()),
+                _ => None,
+            };
+            let one = serde_json::json!({ name: in_range.unwrap_or_else(|| value.clone()) });
+            if let Ok(next) = cfg.clone().with_overrides(&one) {
+                cfg = next;
+            }
+        }
+        cfg
+    }
 }
 
 impl Default for TraversalConfig {
@@ -273,6 +297,35 @@ mod tests {
                 .expect_err(&bad.to_string());
             assert!(e.contains(named), "{bad}: {e}");
         }
+    }
+
+    /// A stored config keeps every field that can be used. Kills: dropping the
+    /// whole config for one bad field, and taking a bad value as it is.
+    #[test]
+    fn a_stored_config_loses_only_what_cannot_be_used() {
+        let base = TraversalConfig {
+            relevance_prune: 0.55,
+            ..TraversalConfig::default()
+        };
+        let got = base.with_stored_overrides(&serde_json::json!({
+            "max_hops": 12,
+            "edge_types": ["Refutes"],
+            "follow_via_paper": false,
+            "relevance_prune": "high",
+            "max_subgraph_size": 0,
+            "note": "x",
+        }));
+        assert_eq!(got.max_hops, TraversalConfig::MAX_HOPS);
+        assert_eq!(got.edge_types, TraversalConfig::default().edge_types);
+        assert!(!got.follow_via_paper);
+        assert_eq!(got.relevance_prune, 0.55);
+        assert_eq!(got.max_subgraph_size, 1);
+        let got = got.with_stored_overrides(&serde_json::json!({
+            "relevance_prune": -1,
+            "max_subgraph_size": 10_001,
+        }));
+        assert_eq!(got.relevance_prune, 0.0);
+        assert_eq!(got.max_subgraph_size, TraversalConfig::MAX_SUBGRAPH_SIZE);
     }
 
     /// Submission accepts what the shipped skills themselves use.
