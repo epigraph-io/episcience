@@ -1,6 +1,8 @@
 //! Stored files through the real REST router: a damaged file is repaired by
 //! uploading the same bytes again, a download is read from disk as it is sent,
-//! and its `Content-Disposition` carries any file name.
+//! and its `Content-Disposition` carries any file name. And, on two
+//! connections, a sample's status changes only from the status the transition
+//! was checked against.
 //!
 //! Run with `DATABASE_URL` pointing at a migrated throwaway `*_test` database
 //! (`scripts/e1-test-db.sh <batch> -- cargo test --test stored_files_test`).
@@ -15,6 +17,8 @@ use axum_test::TestServer;
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
 use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
+use episcience_core::SampleStatus;
+use episcience_db::SampleRepository;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -202,4 +206,54 @@ async fn a_download_encodes_its_file_name() {
         "attachment; filename=\"a_; filename=_b____.txt\"; \
          filename*=UTF-8''a%22%3B%20filename%3D%22b%5C%C3%A9%0D%0A.txt"
     );
+}
+
+/// One change to a final status is held open while a second one, checked
+/// against the old status, starts: after the first commits the second is
+/// refused with 409 and the final status stays. Kills: an update that does not
+/// compare the status it was checked against.
+#[tokio::test]
+async fn a_status_change_checked_against_an_old_status_is_refused() {
+    let r = rig().await;
+    let sample: Uuid = sqlx::query_scalar(
+        "INSERT INTO samples (name, sample_type, prepared_by, content_hash, owner_group_id, visibility) \
+         VALUES ('s', 'chemical', $1, decode(repeat('01', 32), 'hex'), $2, 'group') RETURNING id",
+    )
+    .bind(r.who.agent)
+    .bind(r.who.personal_group)
+    .fetch_one(&r.pool)
+    .await
+    .unwrap();
+    let db = testdb::app_db_for(&r.pool).await;
+    let viewer = testdb::viewer_of(&r.pool, r.who.agent).await;
+    let mut first = db.write_as(&viewer).await.unwrap();
+    SampleRepository::update_status_as(
+        &mut first,
+        sample,
+        SampleStatus::Prepared,
+        SampleStatus::Disposed,
+        &viewer,
+    )
+    .await
+    .expect("the first change");
+
+    let second = async {
+        r.server
+            .patch(&format!("/api/v1/eln/samples/{sample}/status"))
+            .add_header(AUTHORIZATION, r.bearer().parse().unwrap())
+            .json(&json!({"status": "in_use"}))
+            .await
+    };
+    tokio::pin!(second);
+    let early = tokio::time::timeout(std::time::Duration::from_secs(2), &mut second).await;
+    assert!(early.is_err(), "the second change did not wait");
+    first.commit().await.unwrap();
+    let resp = second.await;
+    let status: String = sqlx::query_scalar("SELECT status FROM samples WHERE id = $1")
+        .bind(sample)
+        .fetch_one(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "disposed", "the final status stays");
+    assert_eq!(resp.status_code(), StatusCode::CONFLICT, "{}", resp.text());
 }
