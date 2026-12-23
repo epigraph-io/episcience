@@ -102,6 +102,12 @@ reason every object an EpiScience migration creates or references is
   running job back to the queue with its attempt returned, for a usage limit or
   a model outage. No existing row changes. Undo (operator request only; the
   step before `5045-undo.sql`): `docs/runbooks/5046-undo.sql`.
+- `5048_deleted_synthesis_keeps_text.sql` — `syntheses_check` and
+  `syntheses_check1` accept a `deleted` row that kept its narrative and
+  completion time, so a completed synthesis can be soft-deleted; every other
+  status keeps the 5032 rule. No row changes. Undo (operator request only;
+  refuses while a deleted synthesis carries its text; a step before
+  `5046-undo.sql`): `docs/runbooks/5048-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.

@@ -2393,3 +2393,111 @@ async fn the_samples_list_clamps_a_negative_limit() {
         .await;
     assert_eq!(resp.status_code(), axum::http::StatusCode::OK);
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 179c0c80: DELETE of a COMPLETED synthesis
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Deleting a completed synthesis answers 204 and takes it out of the list,
+/// the search and the by-id reads, while a completed neighbour with the same
+/// text stays in all of them. A second DELETE answers 404. Kills: the 5032
+/// checks (500), a search that ranks deleted rows, and a by-id read that still
+/// returns the text.
+#[tokio::test]
+async fn deleting_a_completed_synthesis_removes_it_from_lists_and_search() {
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let owner = testdb::principal(&pool, "owner").await;
+    let query = format!("a completed synthesis to delete {}", Uuid::now_v7());
+    let vector = MockProvider::new(EmbeddingConfig::openai(1536))
+        .generate(&query)
+        .await
+        .expect("mock embed");
+    let (gone, kept) = (Uuid::now_v7(), Uuid::now_v7());
+    for id in [gone, kept] {
+        SynthesisRepository::create_pending(
+            &pool,
+            id,
+            &query,
+            owner.agent,
+            None,
+            &[],
+            "anthropic",
+            "claude-sonnet-4-6",
+            episcience_core::Ownership::new(owner.personal_group, Visibility::Group),
+        )
+        .await
+        .expect("seed synthesis");
+        sqlx::query(
+            "UPDATE syntheses SET status = 'complete', narrative = 'its text', completed_at = now()
+              WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("complete it");
+        episcience_db::SynthesisEmbeddingsRepository::upsert(
+            &pool,
+            id,
+            &vector,
+            "mock",
+            "narrative_head",
+        )
+        .await
+        .expect("its vector");
+    }
+    let token = mint_test_jwt(owner.agent);
+    // Which of `gone` and `kept` the list and the search return, in that order
+    // (the suite's database holds other tests' public rows too).
+    let seen = || async {
+        let mut out = Vec::new();
+        let (hn, hv) = bearer(&token);
+        let listed: TestResponse = server.get("/api/v1/eln/syntheses").add_header(hn, hv).await;
+        let (hn, hv) = bearer(&token);
+        let found: TestResponse = server
+            .post("/api/v1/eln/syntheses/search")
+            .add_header(hn, hv)
+            .json(&serde_json::json!({ "query": query, "limit": 50, "include_stale": true }))
+            .await;
+        for (resp, key) in [(listed, "id"), (found, "synthesis_id")] {
+            assert_eq!(resp.status_code(), axum::http::StatusCode::OK, "{key}");
+            let body: Vec<serde_json::Value> = resp.json();
+            let mut ids: Vec<Uuid> = body
+                .iter()
+                .map(|v| v[key].as_str().unwrap().parse().unwrap())
+                .filter(|id| [gone, kept].contains(id))
+                .collect();
+            ids.sort();
+            out.push(ids);
+        }
+        out
+    };
+    assert_eq!(seen().await, vec![vec![gone, kept]; 2], "both before");
+
+    let delete = || async {
+        let (hn, hv) = bearer(&token);
+        let r: TestResponse = server
+            .delete(&format!("/api/v1/eln/syntheses/{gone}"))
+            .add_header(hn, hv)
+            .await;
+        r.status_code()
+    };
+    assert_eq!(delete().await, axum::http::StatusCode::NO_CONTENT);
+    assert_eq!(
+        seen().await,
+        vec![vec![kept]; 2],
+        "only its neighbour after"
+    );
+    for path in ["", "/clusters", "/snapshot", "/staleness"] {
+        let (hn, hv) = bearer(&token);
+        let r: TestResponse = server
+            .get(&format!("/api/v1/eln/syntheses/{gone}{path}"))
+            .add_header(hn, hv)
+            .await;
+        assert_eq!(r.status_code(), axum::http::StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(delete().await, axum::http::StatusCode::NOT_FOUND, "again");
+
+    cleanup_synthesis(&pool, gone).await;
+    cleanup_synthesis(&pool, kept).await;
+}

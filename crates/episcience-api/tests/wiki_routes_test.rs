@@ -275,7 +275,33 @@ async fn latest_complete_wins_over_newer_failed() {
     assert!(d["history"][0]["completed_at"].is_null());
     assert_eq!(d["history"][1]["status"], "complete");
 
-    cleanup(&pool, &[v1, v2]).await;
+    // A newer complete generation, deleted again: the page serves v1 as
+    // before, and its history does not list the deleted one.
+    let v3 = generation(
+        &pool,
+        &g,
+        &key,
+        theme,
+        "Topic",
+        Outcome::Complete("v3 body"),
+    )
+    .await;
+    sqlx::query("UPDATE syntheses SET status = 'deleted' WHERE id = $1")
+        .bind(v3)
+        .execute(&pool)
+        .await
+        .expect("delete v3");
+    let d: serde_json::Value = get_as(
+        &server,
+        g.agent,
+        &format!("/api/v1/eln/wiki/{}/{key}", g.personal_group),
+    )
+    .await
+    .json();
+    assert_eq!(d["narrative"], "v1 body");
+    assert_eq!(ids_of(&d["history"]), vec![v2.to_string(), v1.to_string()]);
+
+    cleanup(&pool, &[v1, v2, v3]).await;
 }
 
 #[tokio::test]

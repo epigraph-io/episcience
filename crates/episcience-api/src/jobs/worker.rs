@@ -760,7 +760,8 @@ impl Worker {
     }
 
     /// A `staleness_check` item: compare the recorded belief intervals with
-    /// the engine's current ones as the principal, mark stale on drift, and
+    /// the engine's current ones as the principal, mark stale on drift or when
+    /// a cited claim is no longer current (superseded or retracted), and
     /// advance `staleness_checked_at` (exactly one row). An engine failure
     /// other than "claim not found" skips the item WITHOUT advancing it.
     /// Returns whether the synthesis was marked stale.
@@ -785,17 +786,26 @@ impl Worker {
         .map_err(|e| e.to_string())?;
 
         let mut tx = session.begin().await.map_err(|e| e.to_string())?;
-        if recheck.is_stale() {
+        let retired = staleness::retired_cited_claims(&mut tx, &viewer, synthesis_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        // One event per finding. The row keeps its FIRST reason, so a retired
+        // claim is the one it reports when a belief moved as well.
+        let findings = [
+            ("claim_superseded", &retired),
+            ("belief_drift", &recheck.drifted),
+        ];
+        for (reason, claims) in findings.into_iter().filter(|(_, c)| !c.is_empty()) {
             SynthesisStalenessRepository::record_event(
                 &mut *tx,
                 synthesis_id,
-                "belief_drift",
-                &recheck.drifted,
+                reason,
+                claims,
                 Some(&serde_json::json!({ "source": "worker recheck" })),
             )
             .await
             .map_err(|e| e.to_string())?;
-            SynthesisRepository::mark_stale(&mut *tx, synthesis_id, "belief_drift")
+            SynthesisRepository::mark_stale(&mut *tx, synthesis_id, reason)
                 .await
                 .map_err(|e| e.to_string())?;
         }
@@ -811,7 +821,7 @@ impl Worker {
             ));
         }
         tx.commit().await?;
-        Ok(recheck.is_stale())
+        Ok(recheck.is_stale() || !retired.is_empty())
     }
 
     /// Run until `stop` turns true: drain due jobs (sleeping `idle` between

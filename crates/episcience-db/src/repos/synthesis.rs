@@ -201,15 +201,17 @@ impl SynthesisRepository {
     }
 
     /// The synthesis if `viewer` can read it (public, or owned by one of the
-    /// viewer's groups; the kernel's `Viewer::splice`). An invisible
-    /// synthesis is reported exactly like a missing one.
+    /// viewer's groups; the kernel's `Viewer::splice`). An invisible or
+    /// soft-deleted synthesis is reported exactly like a missing one: a
+    /// deleted row keeps its text (5048), which no read may return.
     pub async fn get_readable<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
         viewer: &Viewer,
     ) -> Result<Synthesis, DbError> {
         let sql = viewer.splice(
-            "SELECT s.* FROM syntheses s WHERE s.id = $1 /* {VISIBILITY:s} */",
+            "SELECT s.* FROM syntheses s
+              WHERE s.id = $1 AND s.status <> 'deleted' /* {VISIBILITY:s} */",
             2,
         );
         let mut q = sqlx::query(&sql).bind(id);
@@ -233,7 +235,8 @@ impl SynthesisRepository {
         viewer: &Viewer,
     ) -> Result<bool, DbError> {
         let sql = viewer.splice(
-            "SELECT EXISTS (SELECT 1 FROM syntheses s WHERE s.id = $1 /* {VISIBILITY:s} */)",
+            "SELECT EXISTS (SELECT 1 FROM syntheses s
+                             WHERE s.id = $1 AND s.status <> 'deleted' /* {VISIBILITY:s} */)",
             2,
         );
         let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
@@ -576,7 +579,7 @@ impl SynthesisRepository {
         reason: &str,
     ) -> Result<(), DbError> {
         // NOTE: the table has CHECK ((status='complete') = (completed_at IS
-        // NOT NULL)), so a `failed` row keeps `completed_at` NULL.
+        // NOT NULL)) for every row not `deleted`, so a `failed` row keeps `completed_at` NULL.
         sqlx::query(
             "UPDATE syntheses
              SET status = 'failed',

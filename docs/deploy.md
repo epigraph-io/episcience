@@ -113,7 +113,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
-| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
+| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). Without `EPISCIENCE_EMBED_MODE=openai` and a key the mock embedder runs: it logs a warning, and its vectors are stored under the model name `mock`, whatever `EPISCIENCE_EMBEDDING_MODEL` says. |
 
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.
@@ -474,6 +474,36 @@ Rollback, on an explicit decision only, in this order:
    recorded, and while any external blob exists).
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
+
+## Deleting a completed synthesis (5048)
+
+```sh
+episcience-migrate run      # 5048: a deleted synthesis may keep its text (two CHECKs on syntheses)
+episcience-migrate verify   # must exit 0
+```
+
+No row changes. It takes a short lock on `syntheses` and reads the table once to check the new rules (5 s lock
+timeout: if `run` fails, nothing was applied; run it again). Until it is applied,
+`DELETE /api/v1/eln/syntheses/{id}` fails for a completed synthesis; the previous binaries run unchanged on the
+migrated database, but let a reader of a deleted synthesis still open it by id. Rollback, on an explicit decision
+only: `docs/runbooks/5048-undo.sql`, the step before `5046-undo.sql`. It refuses while a deleted synthesis still
+carries its text: decide about those rows first.
+
+## Recomputing the search vectors
+
+Search compares a query with the vector stored for each synthesis, and two vectors compare only when the same
+model embedded the same kind of text. After a deploy that changes what is embedded (the vector now covers the
+start of the narrative past its title, up to 1,000 bytes), or after a change of embedder, recompute the stored
+ones. Nothing does this automatically. Run it as the migration owner, once the new worker and servers are running,
+with the worker's embedder variables set:
+
+```sh
+episcience-migrate recompute-embeddings           # counts, by stored model name; writes nothing
+episcience-migrate recompute-embeddings --apply   # one embedder call per complete synthesis
+```
+
+It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
+a real model's name before this version may be a mock one (both had the same name), so recompute them all.
 
 ## The queue defer (5046)
 
