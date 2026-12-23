@@ -438,11 +438,11 @@ fn address_end(read: &[Read], from: usize) -> usize {
 
 /// Whether a renderer that links an address by itself could take more than the
 /// address that ends at `end`: it runs on to ASCII white space or a tag, less
-/// the punctuation at its end.
+/// the punctuation at its end (`]` is not among it).
 fn runs_on(text: &str, read: &[Read], end: usize) -> bool {
     let after = read[end.min(read.len())..]
         .iter()
-        .position(|r| !".,;:!?'\")]*_~".contains(r.0) || text[r.1..].starts_with('\\'));
+        .position(|r| !".,;:!?'\")*_~".contains(r.0) || text[r.1..].starts_with('\\'));
     let Some(next) = after.map(|n| end + n) else {
         return false;
     };
@@ -545,7 +545,7 @@ mod tests {
         for text in [
             format!("Data at {address}, here ({address})."),
             format!("`{address} ` and **{address}** and \"{address}\"."),
-            format!("[{address}], *{address}*: {address}<br>\n{address}"),
+            format!("[{address} ], *{address}*: {address}<br>\n{address}"),
         ] {
             assert_eq!(strip(&text, &["x", source]), text);
         }
@@ -602,6 +602,9 @@ mod tests {
             ("\"*@x.test/*", " \"*@x.test/*"),
             ("|@x.test/", " |@x.test/"),
             ("]`@x.test/`", " ]`@x.test/`"),
+            ("]", " ]"),
+            (")]", " )]"),
+            ("!]]", " !]]"),
             ("&lt;@x.test/", " &lt;@x.test/"),
             ("<@x.test/", " <@x.test/"),
             ("\u{a0}@x.test/", " \u{a0}@x.test/"),
@@ -693,9 +696,7 @@ mod tests {
             let d = d.replace(['\t', '\n', '\r'], "");
             let d = d.trim_matches(|c: char| c <= ' ');
             let d = d.strip_prefix("mailto:").unwrap_or(d);
-            // GitHub's parser does not trim a bracket the address stands in, nor
-            // the punctuation before it. It stays on the sourced host.
-            let known = OK.contains(&d.trim_end_matches(|c| ".,;:!?'\")]*_~".contains(c)));
+            let known = OK.contains(&d);
             assert!(
                 known || !is_remote(d) && !d.contains('@'),
                 "{d:?} in {out:?}"
