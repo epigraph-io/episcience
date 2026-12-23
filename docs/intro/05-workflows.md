@@ -553,7 +553,16 @@ Generate an Ed25519 keypair for the reviewer agent, register it with EpiGraph as
 
 A countersignature signs a kernel claim, and a synthesis narrative is not one: it lives on the `syntheses` row (Workflow C, step 4). So once its code-review synthesis is `complete`, the nightly task files a claim that holds what is to be reviewed, through the kernel's `submit_claim`:
 
-- `content`: the PR URL, the head commit sha, the synthesis id, and the narrative verbatim;
+- `content`: the text below. The gate compares the first two lines exactly, so each holds its label, one space, the value and nothing else, as `gh pr view --json url,headRefOid` prints them;
+
+  ```text
+  PR: https://github.com/OWNER/REPO/pull/12
+  Head: <the PR's 40-character head commit sha>
+  Synthesis: <synthesis id>
+
+  <the narrative, verbatim>
+  ```
+
 - `labels`: `["code-review-request"]`;
 - a `visibility` that lets the reviewer countersign: `public`, or a team the reviewer agent can write to.
 
@@ -574,7 +583,7 @@ Find code-review requests and countersign any that pass your check.
 1. Call mcp__epigraph__query_claims_by_label with labels ["code-review-request"].
 2. For each claim: call mcp__epigraph__list_countersignatures with its claim_id.
    - If a countersignature has signature_meaning="approved" AND signer_id = my own agent id, skip: I already reviewed it.
-3. For each claim left: read the synthesis it names with mcp__epigraph__get_synthesis, check that the narrative in the claim is the synthesis's narrative and that the sha is the PR's current head, and re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
+3. For each claim left: read the synthesis it names with mcp__epigraph__get_synthesis, check that the narrative in the claim is the synthesis's narrative and that the claim's "PR:" and "Head:" lines name the PR and its current head commit, and re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
 4. On accept, call mcp__epigraph__countersign with the claim_id, signature_meaning="approved", and an Ed25519 signature over the canonical message claim_id|signer_id|approved|content, where content is the claim's text.
 5. On reject, log the reject reason — do NOT post a countersignature with a reject meaning (signature_meaning is approval-shaped, not vote-shaped).
 """
@@ -587,26 +596,45 @@ Note the bot uses `prompt` only, not `synthesis_skill` — it does not produce s
 The nightly task's final step — currently calling `gh pr ready` — gets an explicit pre-check:
 
 ```bash
-# In the nightly task's implementation section (schedules.toml).
+# In the nightly task's implementation section (schedules.toml), on the PR's branch.
 # REVIEW_CLAIM: the claim filed in step 2. REVIEWER: the reviewer agent's id.
+# EPIGRAPH_URL and EPISCIENCE_URL: the two APIs. TOKEN: an EpiGraph access token.
 set -euo pipefail
 : "${REVIEW_CLAIM:?}" "${REVIEWER:?}"
-VERIFIED=$(curl -sSf -H "Authorization: Bearer $TOKEN" \
-  "$EPISCIENCE_URL/api/v1/eln/claims/$REVIEW_CLAIM/countersignatures/verify")
+get() { curl -sSf -H "Authorization: Bearer $TOKEN" "$1"; }
+refuse() { echo "Refusing to ready PR: $1"; exit 1; }
+
+# The claim is read before and after its signatures are checked.
+BEFORE=$(get "$EPIGRAPH_URL/api/v1/claims/$REVIEW_CLAIM" | jq -c '[.content, .updated_at]')
+VERIFIED=$(get "$EPISCIENCE_URL/api/v1/eln/claims/$REVIEW_CLAIM/countersignatures/verify")
+AFTER=$(get "$EPIGRAPH_URL/api/v1/claims/$REVIEW_CLAIM" | jq -c '[.content, .updated_at]')
+[ "$BEFORE" = "$AFTER" ] || refuse "$REVIEW_CLAIM changed during the check."
+
 APPROVED=$(jq --arg reviewer "$REVIEWER" '[.[] | select(
     .signer_id == $reviewer
     and .signature_meaning == "approved"
     and .content_hash_valid == true
     and .signature_valid == true)] | length' <<<"$VERIFIED")
-if [ "$APPROVED" -ge 1 ]; then
-  gh pr ready
-else
-  echo "Refusing to ready PR: $REVIEWER has no valid approval on $REVIEW_CLAIM."
-  exit 1
-fi
+[ "$APPROVED" -ge 1 ] || refuse "$REVIEWER has no valid approval on $REVIEW_CLAIM."
+
+# The approved text must name this PR and its current head commit.
+PR=$(gh pr view --json url,headRefOid)
+PR_URL=$(jq -r '.url // empty' <<<"$PR")
+PR_HEAD=$(jq -r '.headRefOid // empty' <<<"$PR")
+: "${PR_URL:?}" "${PR_HEAD:?}"
+NAMED=$(jq --arg url "$PR_URL" --arg head "$PR_HEAD" \
+  '.[0] | split("\n") | .[0] == "PR: " + $url and .[1] == "Head: " + $head' <<<"$AFTER")
+[ "$NAMED" = true ] || refuse "$REVIEW_CLAIM does not name $PR_URL at $PR_HEAD."
+gh pr ready "$PR_URL"
 ```
 
-The filter names the reviewer because any agent that can write the claim can countersign it, its author included. It reads the `/verify` route because the plain list only repeats what was stored: `/verify` re-checks each signature against the claim's current content (`content_hash_valid`) and the signer's registered key (`signature_valid`). A failed request or an answer the filter cannot read also stops the script before `gh pr ready`.
+The filter names the reviewer because any agent that can write the claim can countersign it, its author included. It reads the `/verify` route because the plain list only repeats what was stored: `/verify` re-checks each signature against the claim's current content (`content_hash_valid`) and the signer's registered key (`signature_valid`).
+
+The approval counts for one PR at one commit: the first two lines of the claim must equal the PR's URL and head commit as whole lines, so a claim for `/pull/12` does not open `/pull/123`, and a claim for an earlier commit opens nothing.
+
+`/verify` does not return the text it checked, so the script reads the claim on both sides of it and requires the same `content` and `updated_at`. EpiGraph sets `updated_at` on every update of a claim row, so equal values mean the text `/verify` checked is the text the script compared, even if a change was undone in between. A harmless update, such as a new label, also stops the script; run it again.
+
+A failed request or an answer the script cannot read also stops it before `gh pr ready`. One gap remains: a push between `gh pr view` and `gh pr ready` still readies the PR with a commit nobody reviewed. The gate decides when a PR becomes ready, not what is merged; to cover later pushes, have branch protection dismiss approvals on new commits, or run the check again before the merge.
 
 (The bot runs every 5 minutes; the nightly task should be configured to wait one bot cycle — i.e. allow at least 5 minutes between filing the review claim and the final `gh pr ready` step. The simplest pattern: stage the PR with `gh pr create --draft` early in the task, sleep until the gate passes, then `gh pr ready`.)
 
@@ -614,7 +642,7 @@ The filter names the reviewer because any agent that can write the claim can cou
 
 - The nightly task fires, runs, produces a code_review synthesis. The synthesis goes `complete` only after `CodeReviewSkill::verify` accepts (default citation rubric + PR-citation proximity ≤120 chars). The task then files the review claim.
 - The review bot, on its 5-minute tick, finds the claim, re-runs the same rubric on the narrative locally (independent verification — the synthesis-side accept could in principle be tampered with; the bot re-derives it), and on accept calls `countersign(claim_id, signature_meaning="approved", ...)`.
-- The nightly task's final step polls the claim's `/countersignatures/verify` route and refuses `gh pr ready` until the reviewer's `approved` row appears with both checks true.
+- The nightly task's final step polls the claim and its `/countersignatures/verify` route, and refuses `gh pr ready` until the reviewer's `approved` row appears with both checks true on a claim that names this PR and its current head commit. After a new commit the old claim no longer matches: the task files a new one.
 
 What this buys: the merge gate sits on a *cryptographically attested* peer review, not on the same agent's self-assessment. The signer agent's identity is part of the countersignature row (`signer_id`) and the signature is verifiable against the public key in the `agents` table; an auditor can replay the gate after the fact.
 

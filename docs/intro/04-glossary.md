@@ -22,7 +22,7 @@ The PR-body-shaped [synthesis skill](#skill-synthesis) registered as `crate::syn
 
 ## countersign-as-merge-gate
 
-The operator recipe in which a downstream merge step (e.g. `gh pr ready`) refuses to proceed until a review claim that quotes the synthesis narrative carries a [countersignature](#countersignature) with `signature_meaning = "approved"` from one named reviewer agent. The check reads `GET /api/v1/eln/claims/{claim_id}/countersignatures/verify` and requires that reviewer's `signer_id`, `content_hash_valid` and `signature_valid`. Approval-shaped only — there is no rejected `signature_meaning`; a failed gate is simply the absence of an approved row. The full recipe (review-bot agent, scheduling, gate command) lives in [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
+The operator recipe in which a downstream merge step (e.g. `gh pr ready`) refuses to proceed until a review claim that quotes the synthesis narrative carries a [countersignature](#countersignature) with `signature_meaning = "approved"` from one named reviewer agent. The check reads `GET /api/v1/eln/claims/{claim_id}/countersignatures/verify` and requires that reviewer's `signer_id`, `content_hash_valid` and `signature_valid`; the claim's first two lines must also name the PR and its current head commit, so an approval of another PR or an earlier commit does not count. Approval-shaped only — there is no rejected `signature_meaning`; a failed gate is simply the absence of an approved row. The full recipe (review-bot agent, scheduling, gate command) lives in [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
 
 ## countersignature
 
