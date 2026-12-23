@@ -8,6 +8,7 @@
 //! [`SynthesisSkill`]: crate::synthesis::skill::SynthesisSkill
 //! [`verify`]: crate::synthesis::skill::SynthesisSkill::verify
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
@@ -64,6 +65,9 @@ pub struct VerificationContext<'a> {
     pub query: &'a str,
     pub narrative: &'a str,
     pub cluster_member_ids: &'a [Uuid],
+    /// The texts the narrative was written from; a commit or a lot number
+    /// that one of them has is no shortened claim id.
+    pub sources: &'a [&'a str],
 }
 
 /// The default verifier rubric: no id in the narrative may name a claim
@@ -80,7 +84,7 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
         .collect();
 
     // 1. No id outside the cluster, and none shortened.
-    if let Some(reason) = citation_violation(ctx.narrative, ctx.cluster_member_ids) {
+    if let Some(reason) = citation_violation(ctx.narrative, ctx.cluster_member_ids, ctx.sources) {
         return VerificationOutcome::Reject {
             rubric: "default_citation".into(),
             reason,
@@ -112,29 +116,41 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 /// The first id in `text` that is not a full id of one of `members`, `None`
 /// when there is none. In order:
 ///
-/// 1. a full id outside `members`: dashed, wherever it stands, or 32 hex
-///    digits in brackets;
+/// 1. a full id outside `members`: its groups joined by a dash or more,
+///    wherever it stands, or 32 hex digits in brackets;
 /// 2. a shortened id: 8 or more hex digits standing alone, or 6 or more in
-///    brackets, that begin a member's id; or a bracketed token that is the
-///    start of some other id (its first 8 digits, letters among them, or more).
+///    brackets, that begin a member's id; or a token in brackets or after the
+///    word `claim` that is the start of some other id (its first 8 digits,
+///    letters among them, or more).
 ///
 /// Ids are compared as a reader sees them ([`as_shown`]): in any case, with
-/// any dash, with emphasis or white space between their groups.
+/// any dash, with emphasis, white space or `.`, `/`, `~`, `_`, `\u{b7}` between
+/// their groups too.
+///
+/// A token that one of `sources` has is that source's own, and no violation,
+/// unless it is cited, in brackets with no other words, as a full dashed id or
+/// the start of a member's.
 ///
 /// Left alone, being as likely something else: a bare hex token that begins no
-/// member id (a commit, a checksum), bracketed numbers, dates and formulas, and
+/// member id (a commit, a checksum), groups joined by no dash at all, a token
+/// among other words in brackets, bracketed numbers, dates and formulas, and
 /// anything inside a web address. `text` is to be a narrative that
 /// [`strip_unsourced_links`] has cleaned, so every address in it is a source's.
 ///
 /// [`strip_unsourced_links`]: crate::synthesis::links::strip_unsourced_links
-pub fn citation_violation(text: &str, members: &[Uuid]) -> Option<VerificationReason> {
-    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
-    let [full, run, bracket, short] = RE.get_or_init(|| {
+pub fn citation_violation(
+    text: &str,
+    members: &[Uuid],
+    sources: &[&str],
+) -> Option<VerificationReason> {
+    static RE: OnceLock<[Regex; 5]> = OnceLock::new();
+    let [full, run, bracket, short, claim] = RE.get_or_init(|| {
         [
-            r"([0-9a-f]{8})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{4})[\s_-]{1,4}([0-9a-f]{12})",
+            r"([0-9a-f]{8})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{12})",
             r"[0-9a-z_]+(?:-[0-9a-z_]+)*",
             r"\[([^\[\]]+)\]",
             r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}(?:-[0-9a-f]{0,12})?$",
+            r"\bclaims?(?:\s+ids?)?[\s:#*`_]+([0-9a-f]{8}(?:-[0-9a-f]+)*)(?:[^0-9a-z]|$)",
         ]
         .map(|re| Regex::new(re).expect("static regex"))
     });
@@ -144,10 +160,31 @@ pub fn citation_violation(text: &str, members: &[Uuid]) -> Option<VerificationRe
     let hallucinated = |id: Uuid| {
         (!known.contains(&id)).then_some(VerificationReason::HallucinatedCitation { claim_id: id })
     };
-    let plain = text.replace(['*', '`', '~'], "");
+    // Read only once a token needs it.
+    let source_tokens = OnceCell::new();
+    let sourced = |t: &str| {
+        source_tokens
+            .get_or_init(|| {
+                let mut tokens = HashSet::new();
+                for source in sources {
+                    let shown = as_shown(source);
+                    let found = run.find_iter(&shown);
+                    tokens.extend(found.map(|m| m.as_str().trim_matches('_').to_string()));
+                }
+                tokens
+            })
+            .contains(t)
+    };
+    // A line break (`<br>`) inside an id does not hide it either.
+    let plain = text.replace(['*', '`', '\u{b}'], "").replace("~~", "");
     if let Some(reason) = full.captures_iter(&plain).find_map(|c| {
-        let id = [&c[1], &c[2], &c[3], &c[4], &c[5]].concat();
-        hallucinated(Uuid::parse_str(&id).ok()?)
+        let whole = &c[0];
+        let id = Uuid::parse_str(&[&c[1], &c[2], &c[3], &c[4], &c[5]].concat()).ok()?;
+        // In brackets, the loop below still finds one that a source has.
+        if !whole.contains('-') || sourced(&id.to_string()) {
+            return None;
+        }
+        hallucinated(id)
     }) {
         return Some(reason);
     }
@@ -167,64 +204,97 @@ pub fn citation_violation(text: &str, members: &[Uuid]) -> Option<VerificationRe
         .find_iter(&text)
         .map(|m| m.as_str())
         .filter(|t| t.len() >= 8 && is_hex(t))
-        .find_map(shortened)
+        .find_map(|t| shortened(t).filter(|_| !sourced(t)))
     {
         return Some(reason);
     }
 
-    for group in bracket.captures_iter(&text) {
-        let tokens: Vec<&str> = group[1]
-            .split(|c: char| c.is_whitespace() || ",;&/:|\u{2026}".contains(c))
+    // The start of an id that is no member's.
+    let unknown = |t: &str| {
+        let head = t.get(..8).unwrap_or_default();
+        let mixed = head.bytes().any(|b| b.is_ascii_digit())
+            && head.bytes().any(|b| b.is_ascii_alphabetic());
+        (mixed && short.is_match(t) && !sourced(t)).then(|| {
+            VerificationReason::AbbreviatedCitation {
+                token: t.to_string(),
+                claim_id: None,
+            }
+        })
+    };
+    let parts = bracket
+        .captures_iter(&text)
+        .flat_map(|group| group.get(1).expect("group 1").as_str().split([',', ';']));
+    for part in parts {
+        let tokens: Vec<&str> = part
+            .split(|c: char| c.is_whitespace() || "&/:|\u{2026}".contains(c))
             .map(|t| t.trim_matches(|c: char| !c.is_ascii_alphanumeric()))
-            .filter(|t| !["", "and", "claim", "claims", "id", "ids"].contains(t))
+            .filter(|t| !NOT_PROSE.contains(t))
             .collect();
-        // Words around a token make the bracket prose, not a citation.
+        // Other words around a token make it prose, not a citation.
         if !tokens.iter().all(|t| is_hex(t)) {
             continue;
         }
         for t in tokens {
-            if let Ok(id) = Uuid::parse_str(t) {
-                if let Some(reason) = hallucinated(id) {
-                    return Some(reason);
-                }
-                continue;
-            }
-            if t.len() < 6 {
-                continue;
-            }
-            if let Some(reason) = shortened(t) {
-                return Some(reason);
-            }
-            let mixed = |t: &str| {
-                t.bytes().any(|b| b.is_ascii_digit()) && t.bytes().any(|b| b.is_ascii_alphabetic())
+            let reason = match Uuid::parse_str(t) {
+                Ok(id) => hallucinated(id).filter(|_| t.contains('-') || !sourced(t)),
+                Err(_) if t.len() < 6 => None,
+                Err(_) => shortened(t).or_else(|| unknown(t)),
             };
-            if short.is_match(t) && mixed(&t[..8]) {
-                return Some(VerificationReason::AbbreviatedCitation {
-                    token: t.to_string(),
-                    claim_id: None,
-                });
+            if reason.is_some() {
+                return reason;
             }
         }
     }
-    None
+    claim
+        .captures_iter(&text)
+        .find_map(|c| unknown(c.get(1).expect("group 1").as_str()))
 }
 
+/// Words that stand before a citation inside its brackets.
+const NOT_PROSE: [&str; 11] = [
+    "",
+    "and",
+    "claim",
+    "claims",
+    "id",
+    "ids",
+    "ref",
+    "refs",
+    "reference",
+    "see",
+    "cf",
+];
+
 /// `text` with one spelling per id: character references and backslash escapes
-/// resolved, every dash a hyphen, full-width characters as ASCII, no character
+/// resolved, formatting tags gone (a `<br>` as `\u{b}`), every dash a hyphen, full-width characters as ASCII, no character
 /// that shows nothing, lowercase.
 fn as_shown(text: &str) -> String {
-    static REFERENCE: OnceLock<Regex> = OnceLock::new();
-    let reference = REFERENCE.get_or_init(|| {
-        Regex::new(r"&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|(hyphen|dash|shy|zwn?j));")
-            .expect("static regex")
+    static MARKUP: OnceLock<Regex> = OnceLock::new();
+    let markup = MARKUP.get_or_init(|| {
+        Regex::new(
+            r"&(?:#[xX]([0-9a-fA-F]{1,6})|#([0-9]{1,7})|([a-zA-Z]{2,8}));|</?su[bp]>|(<br ?/?>)",
+        )
+        .expect("static regex")
     });
-    reference
+    markup
         .replace_all(text, |c: &regex::Captures<'_>| {
             let code = match (c.get(1), c.get(2)) {
                 (Some(hex), _) => u32::from_str_radix(hex.as_str(), 16).ok(),
                 (_, Some(decimal)) => decimal.as_str().parse().ok(),
-                _ if c[3].ends_with('j') || &c[3] == "shy" => Some(0xad),
-                _ => Some(0x2d),
+                _ => {
+                    return match c.get(3).map(|name| name.as_str()) {
+                        Some("hyphen" | "dash" | "ndash" | "mdash" | "minus") => "-",
+                        Some("nbsp") => " ",
+                        Some("middot" | "sdot") => "\u{b7}",
+                        Some("hellip") => "\u{2026}",
+                        Some("amp") => "&",
+                        Some("shy" | "zwj" | "zwnj") => "",
+                        Some(_) => "\u{fffd}",
+                        None if c.get(4).is_some() => "\u{b}",
+                        None => "",
+                    }
+                    .to_string()
+                }
             };
             code.and_then(char::from_u32)
                 .unwrap_or('\u{fffd}')
@@ -260,6 +330,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a, b],
+            sources: &[],
         };
         match default_citation_rubric(&ctx) {
             VerificationOutcome::Accept { rubric, evidence } => {
@@ -280,6 +351,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a, b],
+            sources: &[],
         };
         match default_citation_rubric(&ctx) {
             VerificationOutcome::Reject {
@@ -304,6 +376,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a],
+            sources: &[],
         };
         match default_citation_rubric(&ctx) {
             VerificationOutcome::Reject {
@@ -324,12 +397,18 @@ mod tests {
     /// The rubric's verdict on a narrative that cites `MEMBER` canonically
     /// and then carries `extra`: `None` for Accept.
     fn verdict(extra: &str) -> Option<VerificationReason> {
+        verdict_with(extra, &[])
+    }
+
+    /// [`verdict`] on a narrative written from `sources`.
+    fn verdict_with(extra: &str, sources: &[&str]) -> Option<VerificationReason> {
         let narrative = format!("Seen [{MEMBER}]. {extra}");
         let ctx = VerificationContext {
             synthesis_id: Uuid::nil(),
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[MEMBER.parse().unwrap()],
+            sources,
         };
         match default_citation_rubric(&ctx) {
             VerificationOutcome::Accept { .. } => None,
@@ -363,7 +442,21 @@ mod tests {
             OUTSIDE.replace('-', "\u{2043}"),
             OUTSIDE.replace('-', "-\u{fe0f}\u{200e}"),
             OUTSIDE.replace('-', "-\n"),
-            OUTSIDE.replace('-', " "),
+            OUTSIDE.replacen('-', " ", 3),
+            OUTSIDE.replace('-', "&ndash;"),
+            OUTSIDE.replace('-', "&mdash;"),
+            OUTSIDE.replace('-', "&minus;"),
+            OUTSIDE.replace('-', "-&nbsp;"),
+            OUTSIDE.replace("9e", "9e<sub></sub>"),
+            OUTSIDE.replace("9e", "9<sup>e</sup>"),
+            OUTSIDE.replace("9e", "9e<br>"),
+            OUTSIDE.replace("-9", "<br />-9"),
+            OUTSIDE.replacen('-', ".", 3),
+            OUTSIDE.replacen('-', "/", 3),
+            OUTSIDE.replacen('-', "~", 3),
+            OUTSIDE.replacen('-', " \u{b7} ", 3),
+            OUTSIDE.replacen('-', "&middot;", 3),
+            OUTSIDE.replacen('-', "        ", 3),
             OUTSIDE.replace("7425", "**7425**"),
         ] {
             assert_eq!(
@@ -393,6 +486,16 @@ mod tests {
             ("[#7c9e6679]", "7c9e6679", None),
             ("[7c9e6679...]", "7c9e6679", None),
             ("[7c9e6679\u{2026}]", "7c9e6679", None),
+            ("[7c9e6679&hellip;]", "7c9e6679", None),
+            ("[7c9e6679<br>]", "7c9e6679", None),
+            ("[ref 7c9e6679]", "7c9e6679", None),
+            ("[7c9e6679, see x]", "7c9e6679", None),
+            (
+                "claim 7c9e6679-7425-40de agrees",
+                "7c9e6679-7425-40de",
+                None,
+            ),
+            ("Claim ID: `7c9e6679`.", "7c9e6679", None),
             (
                 "[claim ids 7c9e6679-7425-40de-944b]",
                 "7c9e6679-7425-40de-944b",
@@ -422,6 +525,10 @@ mod tests {
             "[2024] [1] [2024-01-05] [20240105] [decade]".into(),
             "sha256 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
             "[added 7c9e6679 later]".into(),
+            "[cell 4e102f7a], claims 20240105, claim 1a2b3c4d5e and reclaim 7c9e6679".into(),
+            "20240105 1200 1300 1400 123456789012".into(),
+            "sample 12ab34cd_0001_0002_0003_000000000001".into(),
+            OUTSIDE.replace('-', "."),
             "md5 d41d8cd98f00b204e9800998ecf8427e".into(),
             format!("dataset https://zenodo.example/r/{OUTSIDE}, and"),
             format!(
@@ -435,6 +542,40 @@ mod tests {
         }
     }
 
+    /// What a source has is no violation, except as a citation: a full id or
+    /// the start of a member's in brackets.
+    #[test]
+    fn accepts_a_token_that_a_source_has() {
+        let md5 = "d41d8cd98f00b204e9800998ecf8427e";
+        let source = format!(
+            "Lot 1A2B3C4D, _e3b0c442_ and 3d5e7f90-0001 of 20240105/1a2b3c4e, {md5}, \
+             claim {OUTSIDE}, 0190a3c4."
+        );
+        for extra in [
+            "[1a2b3c4d]".into(),
+            "[e3b0c442], claim e3b0c442".into(),
+            "[3d5e7f90-0001]".into(),
+            "[20240105/1a2b3c4e]".into(),
+            format!("[{md5}]"),
+            format!("As claim {OUTSIDE} shows"),
+            "commit 0190a3c4".into(),
+        ] {
+            assert_eq!(verdict_with(&extra, &["x", &source]), None, "{extra}");
+            assert!(verdict_with(&extra, &["x"]).is_some(), "{extra}");
+        }
+        for extra in [
+            format!("[{OUTSIDE}]"),
+            format!("[see {OUTSIDE}, x]"),
+            format!("[{MEMBER}; {}]", OUTSIDE.replace('-', "&ndash;")),
+            "[0190a3c4]".into(),
+            "[1a2b3c4]".into(),
+            "[1a2b3c4d-0001]".into(),
+        ] {
+            let found = verdict_with(&extra, &[&source]).is_some();
+            assert_eq!(found, extra != "[1a2b3c4]", "{extra}");
+        }
+    }
+
     /// Another form does not count as the citation each member needs.
     #[test]
     fn a_member_cited_only_in_a_group_is_uncited() {
@@ -444,6 +585,7 @@ mod tests {
             query: "q",
             narrative: &format!("Seen [{a}, {b}]."),
             cluster_member_ids: &[a, b],
+            sources: &[],
         };
         assert!(matches!(
             default_citation_rubric(&ctx),
@@ -462,10 +604,12 @@ mod tests {
             "[7c9e66790 ".repeat(20_000),
             "7c9e6679-7425-".repeat(15_000),
             "[".repeat(200_000),
+            "7c9e6679 ".repeat(20_000),
+            "claim ".repeat(30_000),
         ]
         .concat();
         let begun = std::time::Instant::now();
-        assert_eq!(citation_violation(&text, &members), None);
+        assert_eq!(citation_violation(&text, &members, &[&text]), None);
         assert!(begun.elapsed().as_secs() < 3, "{:?}", begun.elapsed());
     }
 }

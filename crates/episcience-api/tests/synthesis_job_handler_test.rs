@@ -2658,7 +2658,7 @@ impl epigraph_interfaces::LlmProvider for LiveStage5Llm {
                 .map(|m| format!("[{m}]"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let summary = format!("Summary citing {citations}");
+            let summary = format!("Summary of lot 1a2b3c4d citing {citations}");
             return Ok(serde_json::json!({
                 "title": title,
                 "summary": summary,
@@ -2667,8 +2667,9 @@ impl epigraph_interfaces::LlmProvider for LiveStage5Llm {
 
         // Stage 5 compose — one placeholder per cluster. Stage 5 splices
         // each stored summary (citing its member ids, per Stage 4 above) in
-        // at its placeholder, so the verifier accepts.
-        let mut narrative = String::from("# Synthesis\n\n");
+        // at its placeholder, so the verifier accepts. The lot number in
+        // brackets looks like a shortened id, but the summaries have it.
+        let mut narrative = String::from("# Synthesis of [1a2b3c4d]\n\n");
         for n in 1..=rows.len() {
             narrative.push_str(&format!("{{{{CLUSTER_{n}}}}}\n"));
         }

@@ -919,6 +919,7 @@ impl SynthesisJobHandler {
                 &payload.query,
                 &narrative,
                 &cluster_member_ids,
+                &pipeline::compose_sources(&payload.query, &clusters),
             )
             .await?;
         let outcome_json = serde_json::to_value(&outcome).map_err(|e| {

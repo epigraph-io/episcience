@@ -902,6 +902,7 @@ where
             default_citation_rubric, VerificationContext, VerificationOutcome,
         };
         let sourced = sourced_addresses(contents.iter().map(|(_, t)| t.clone()).collect()).await?;
+        let texts: Vec<&str> = contents.iter().map(|(_, t)| t.as_str()).collect();
         let field = |json: &serde_json::Value, name: &str| {
             answer_text(json, name).map(|text| strip_unsourced_links(text, &sourced))
         };
@@ -933,6 +934,7 @@ where
                     query: "",
                     narrative: &summary,
                     cluster_member_ids: &c.member_claim_ids,
+                    sources: &texts,
                 };
                 match default_citation_rubric(&ctx) {
                     VerificationOutcome::Accept { .. } => Ok(()),
@@ -1020,7 +1022,7 @@ where
         let answer = self
             .call_llm_with_schema_retry(&prompt, Some(&schema), 1, |json| {
                 let draft = finish(json)?;
-                let Some(reason) = verifier::citation_violation(&draft, &members) else {
+                let Some(reason) = verifier::citation_violation(&draft, &members, &sources) else {
                     return Ok(());
                 };
                 *miscited.lock().unwrap_or_else(|e| e.into_inner()) = Some(draft);
@@ -1044,8 +1046,8 @@ where
 }
 
 /// The texts a composed narrative is written from: the query and the clusters'
-/// summaries.
-fn compose_sources<'a>(query: &'a str, clusters: &'a [Cluster]) -> Vec<&'a str> {
+/// summaries. Stages 5 and 6 both check it against these.
+pub fn compose_sources<'a>(query: &'a str, clusters: &'a [Cluster]) -> Vec<&'a str> {
     std::iter::once(query)
         .chain(clusters.iter().map(|c| c.summary.as_str()))
         .collect()
@@ -1124,19 +1126,22 @@ impl<L, P> SynthesisPipeline<L, P> {
     ///
     /// The default skill verifier (`default_citation_rubric`) enforces:
     /// every cluster member is cited, no citation refers outside the
-    /// cluster. Skill-specific overrides can add stricter checks.
+    /// cluster. Skill-specific overrides can add stricter checks. `sources`
+    /// are the texts of [`compose_sources`].
     pub async fn stage6_verify(
         &self,
         synthesis_id: Uuid,
         query: &str,
         narrative: &str,
         cluster_member_ids: &[Uuid],
+        sources: &[&str],
     ) -> Result<episcience_core::synthesis::verifier::VerificationOutcome, SynthesisError> {
         let ctx = episcience_core::synthesis::verifier::VerificationContext {
             synthesis_id,
             query,
             narrative,
             cluster_member_ids,
+            sources,
         };
         Ok(self.skill.verify(&ctx).await)
     }
@@ -1468,7 +1473,7 @@ mod tests {
         let b = Uuid::new_v4();
         let narrative = format!("Only mentions [{a}], not the other.");
         let outcome = pipeline
-            .stage6_verify(Uuid::new_v4(), "test query", &narrative, &[a, b])
+            .stage6_verify(Uuid::new_v4(), "test query", &narrative, &[a, b], &[])
             .await
             .expect("verify should not error");
         match outcome {
@@ -2322,7 +2327,7 @@ mod tests {
         let mut p = scripted_pipeline(vec![composed(reply), composed(reply)], 20);
 
         let raw = p
-            .stage6_verify(Uuid::new_v4(), "q", reply, &members)
+            .stage6_verify(Uuid::new_v4(), "q", reply, &members, &[])
             .await
             .expect("verify does not error");
         assert!(
@@ -2341,7 +2346,7 @@ mod tests {
             .await
             .expect("every placeholder appears exactly once");
         let outcome = p
-            .stage6_verify(Uuid::new_v4(), "q", &narrative, &members)
+            .stage6_verify(Uuid::new_v4(), "q", &narrative, &members, &[])
             .await
             .expect("verify does not error");
         match outcome {
@@ -2612,7 +2617,9 @@ mod tests {
                 .await
                 .expect("the draft is returned");
             assert_eq!(p.llm_client.calls(), budget.min(2));
-            let outcome = p.stage6_verify(Uuid::new_v4(), "q", &narrative, &[a]).await;
+            let outcome = p
+                .stage6_verify(Uuid::new_v4(), "q", &narrative, &[a], &[])
+                .await;
             assert!(
                 matches!(
                     outcome,
@@ -2651,6 +2658,37 @@ mod tests {
             let mut p = scripted_pipeline(vec![composed(reply)], 20);
             let narrative = p.stage5_compose(Uuid::new_v4(), "q", &[c]).await;
             assert_eq!(narrative.expect("composes"), want);
+        }
+    }
+
+    /// A token that a claim or a summary has costs no retry.
+    #[tokio::test]
+    async fn stages_4_to_6_accept_a_token_that_a_source_has() {
+        let member = Uuid::new_v4();
+        let planned = cluster_of(vec![member]);
+        let contents = vec![(member, "Lot 1a2b3c4d was used.".to_string())];
+        let summary = format!("Lot [1a2b3c4d] [{member}].");
+        let reply = composed("Of [1a2b3c4d]: {{CLUSTER_1}}");
+        let mut p = scripted_pipeline(vec![narration("T", summary.clone()), reply], 20);
+        let c = p
+            .narrate_cluster(&planned, &contents)
+            .await
+            .expect("narrates");
+        let clusters = [c];
+        let narrative = p
+            .stage5_compose(Uuid::new_v4(), "q", &clusters)
+            .await
+            .expect("composes");
+        assert_eq!(narrative, format!("Of [1a2b3c4d] : {summary}"));
+        assert_eq!(p.llm_call_count, 2);
+        let sources = compose_sources("q", &clusters);
+        for (sources, accepted) in [(&sources[..], true), (&[], false)] {
+            let outcome = p
+                .stage6_verify(Uuid::new_v4(), "q", &narrative, &[member], sources)
+                .await
+                .expect("verifies");
+            let is_accept = matches!(outcome, verifier::VerificationOutcome::Accept { .. });
+            assert_eq!(is_accept, accepted, "{outcome:?}");
         }
     }
 
