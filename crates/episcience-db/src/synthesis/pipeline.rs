@@ -2668,9 +2668,12 @@ mod tests {
     async fn stages_4_to_6_accept_a_token_that_a_source_has() {
         let member = Uuid::new_v4();
         let planned = cluster_of(vec![member]);
-        let contents = vec![(member, "Lot 1a2b3c4d was used.".to_string())];
-        let summary = format!("Lot [1a2b3c4d] [{member}].");
-        let reply = composed("Of [1a2b3c4d]: {{CLUSTER_1}}");
+        let contents = vec![(
+            member,
+            "Lot 1a2b3c4d5e6f and SN-2b3c4d5e were used.".to_string(),
+        )];
+        let summary = format!("Lot [1a2b3c4d], [2b3c4d5e] [{member}].");
+        let reply = composed("Of [2b3c4d5e], [1a2b3c4d]: {{CLUSTER_1}}");
         let mut p = scripted_pipeline(vec![narration("T", summary.clone()), reply], 20);
         let c = p
             .narrate_cluster(&planned, &contents)
@@ -2681,7 +2684,7 @@ mod tests {
             .stage5_compose(Uuid::new_v4(), "q", &clusters)
             .await
             .expect("composes");
-        assert_eq!(narrative, format!("Of [1a2b3c4d] : {summary}"));
+        assert_eq!(narrative, format!("Of [2b3c4d5e], [1a2b3c4d] : {summary}"));
         assert_eq!(p.llm_call_count, 2);
         let sources = compose_sources("q", &clusters);
         for (sources, accepted) in [(&sources[..], true), (&[], false)] {

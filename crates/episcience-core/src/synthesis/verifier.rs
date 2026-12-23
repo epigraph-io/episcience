@@ -116,8 +116,9 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 /// The first id in `text` that is not a full id of one of `members`, `None`
 /// when there is none. In order:
 ///
-/// 1. a full id outside `members`: its groups joined by a dash or more,
-///    wherever it stands, or 32 hex digits in brackets;
+/// 1. a full id outside `members`: its groups with a dash in three of the four
+///    gaps or more and no further hex digit at either end, wherever it stands,
+///    or 32 hex digits in brackets;
 /// 2. a shortened id: 8 or more hex digits standing alone, or 6 or more in
 ///    brackets, that begin a member's id; or a token in brackets or after the
 ///    word `claim` that is the start of some other id (its first 8 digits,
@@ -127,12 +128,14 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 /// any dash, with emphasis, white space or `.`, `/`, `~`, `_`, `\u{b7}` between
 /// their groups too.
 ///
-/// A token that one of `sources` has is that source's own, and no violation,
-/// unless it is cited: a full dashed id anywhere in brackets, or the start of a
-/// member's in brackets with no other words.
+/// A token that one of `sources` has, whole, as its start or as one of its
+/// parts between dashes, is that source's own, and no violation. The start or a
+/// part of a full id does not count, nor does a token that is cited: a full
+/// dashed id anywhere in brackets, or the start of a member's in brackets with
+/// no other words.
 ///
 /// Left alone, being as likely something else: a bare hex token that begins no
-/// member id (a commit, a checksum), groups joined by no dash at all, a token
+/// member id (a commit, a checksum), groups joined by fewer dashes, a token
 /// among other words in brackets, bracketed numbers, dates and formulas, and
 /// anything inside a web address. `text` is to be a narrative that
 /// [`strip_unsourced_links`] has cleaned, so every address in it is a source's.
@@ -146,7 +149,7 @@ pub fn citation_violation(
     static RE: OnceLock<[Regex; 5]> = OnceLock::new();
     let [full, run, bracket, short, claim] = RE.get_or_init(|| {
         [
-            r"([0-9a-f]{8})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{4})[\s_./~\u{b7}-]+([0-9a-f]{12})",
+            r"([0-9a-f]{8})([\s_./~\u{b7}-]+)([0-9a-f]{4})([\s_./~\u{b7}-]+)([0-9a-f]{4})([\s_./~\u{b7}-]+)([0-9a-f]{4})([\s_./~\u{b7}-]+)([0-9a-f]{12})",
             r"[0-9a-z_]+(?:-[0-9a-z_]+)*",
             r"\[([^\[\]]+)\]",
             r"^[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}(?:-[0-9a-f]{0,12})?$",
@@ -163,27 +166,43 @@ pub fn citation_violation(
     // Read only once a token needs it.
     let source_tokens = OnceCell::new();
     let sourced = |t: &str| {
-        source_tokens
-            .get_or_init(|| {
-                let mut tokens = HashSet::new();
-                for source in sources {
-                    let shown = as_shown(source);
-                    let found = run.find_iter(&shown);
-                    tokens.extend(found.map(|m| m.as_str().trim_matches('_').to_string()));
+        let (whole, starts) = source_tokens.get_or_init(|| {
+            let (mut whole, mut starts) = (HashSet::new(), vec![]);
+            for source in sources {
+                let shown = as_shown(source);
+                for token in run.find_iter(&shown) {
+                    let token = token.as_str().trim_matches('_');
+                    whole.insert(token.to_string());
+                    // Part of a claim id is no name of its own.
+                    if !full.is_match(token) && Uuid::parse_str(token).is_err() {
+                        whole.extend(token.split('-').map(str::to_string));
+                        starts.push(token.to_string());
+                    }
                 }
-                tokens
-            })
-            .contains(t)
+            }
+            starts.sort();
+            (whole, starts)
+        });
+        let next = starts.get(starts.partition_point(|s| s.as_str() < t));
+        whole.contains(t) || next.is_some_and(|s| s.starts_with(t))
     };
     // A line break (`<br>`) inside an id does not hide it either.
     let plain = text.replace(['*', '`', '\u{b}'], "").replace("~~", "");
     let brackets: Vec<_> = bracket.find_iter(&plain).map(|m| m.range()).collect();
     if let Some(reason) = full.captures_iter(&plain).find_map(|c| {
         let whole = c.get(0).expect("group 0");
-        let id = Uuid::parse_str(&[&c[1], &c[2], &c[3], &c[4], &c[5]].concat()).ok()?;
+        let id = Uuid::parse_str(&[&c[1], &c[3], &c[5], &c[7], &c[9]].concat()).ok()?;
+        let dashes = [2, 4, 6, 8].iter().filter(|g| c[**g].contains('-')).count();
+        let hex = |c: char| c.is_ascii_hexdigit();
+        if dashes < 3
+            || plain[..whole.start()].ends_with(hex)
+            || plain[whole.end()..].starts_with(hex)
+        {
+            return None;
+        }
         let at = brackets.partition_point(|b| b.end <= whole.start());
         let cited = brackets.get(at).is_some_and(|b| b.start < whole.start());
-        if !whole.as_str().contains('-') || !cited && sourced(&id.to_string()) {
+        if !cited && sourced(&id.to_string()) {
             return None;
         }
         hallucinated(id)
@@ -432,6 +451,7 @@ mod tests {
             format!("[see {OUTSIDE}]"),
             format!("[{}]", OUTSIDE.replace('-', "")),
             format!("claim_{OUTSIDE}_x"),
+            format!("claim{OUTSIDE}."),
             format!("[7c9e6679]({OUTSIDE})"),
             OUTSIDE.replace('-', "\\-"),
             OUTSIDE.replace('-', "&#45;"),
@@ -444,7 +464,7 @@ mod tests {
             OUTSIDE.replace('-', "\u{2043}"),
             OUTSIDE.replace('-', "-\u{fe0f}\u{200e}"),
             OUTSIDE.replace('-', "-\n"),
-            OUTSIDE.replacen('-', " ", 3),
+            OUTSIDE.replacen('-', " ", 1),
             OUTSIDE.replace('-', "&ndash;"),
             OUTSIDE.replace('-', "&mdash;"),
             OUTSIDE.replace('-', "&minus;"),
@@ -453,12 +473,12 @@ mod tests {
             OUTSIDE.replace("9e", "9<sup>e</sup>"),
             OUTSIDE.replace("9e", "9e<br>"),
             OUTSIDE.replace("-9", "<br />-9"),
-            OUTSIDE.replacen('-', ".", 3),
-            OUTSIDE.replacen('-', "/", 3),
-            OUTSIDE.replacen('-', "~", 3),
-            OUTSIDE.replacen('-', " \u{b7} ", 3),
-            OUTSIDE.replacen('-', "&middot;", 3),
-            OUTSIDE.replacen('-', "        ", 3),
+            OUTSIDE.replacen('-', ".", 1),
+            OUTSIDE.replacen('-', "/", 1),
+            OUTSIDE.replacen('-', "~", 1),
+            OUTSIDE.replacen('-', " \u{b7} ", 1),
+            OUTSIDE.replacen('-', "&middot;", 1),
+            OUTSIDE.replacen('-', "        ", 1),
             OUTSIDE.replace("7425", "**7425**"),
         ] {
             assert_eq!(
@@ -529,6 +549,10 @@ mod tests {
             "[added 7c9e6679 later]".into(),
             "[cell 4e102f7a], claims 20240105, claim 1a2b3c4d5e and reclaim 7c9e6679".into(),
             "20240105 1200 1300 1400 123456789012".into(),
+            "10000000 2000-3000 4000 500000000000".into(),
+            "0.12345678 1234 5678 - 1234 123456789012".into(),
+            "10000000-2000 3000-4000 500000000000".into(),
+            format!("1{OUTSIDE} and {OUTSIDE}0"),
             "sample 12ab34cd_0001_0002_0003_000000000001".into(),
             OUTSIDE.replace('-', "."),
             "md5 d41d8cd98f00b204e9800998ecf8427e".into(),
@@ -551,7 +575,7 @@ mod tests {
         let md5 = "d41d8cd98f00b204e9800998ecf8427e";
         let source = format!(
             "Lot 1A2B3C4D, _e3b0c442_ and 3d5e7f90-0001 of 20240105/1a2b3c4e, {md5}, \
-             claim {OUTSIDE}, 0190a3c4."
+             claim {OUTSIDE}, 0190a3c4, commit 5a6b7c8d9e0f, SN-2b3c4d5e, x-{OUTSIDE}."
         );
         for extra in [
             "[1a2b3c4d]".into(),
@@ -561,6 +585,8 @@ mod tests {
             format!("[{md5}]"),
             format!("As claim {OUTSIDE} shows"),
             "commit 0190a3c4".into(),
+            "[5a6b7c8d], [commit 5a6b7c8d9e], claim 5a6b7c8d".into(),
+            "[2b3c4d5e]".into(),
         ] {
             assert_eq!(verdict_with(&extra, &["x", &source]), None, "{extra}");
             assert!(verdict_with(&extra, &["x"]).is_some(), "{extra}");
@@ -569,12 +595,16 @@ mod tests {
             format!("[{OUTSIDE}]"),
             format!("[see {OUTSIDE}, x]"),
             format!("[{}]", OUTSIDE.replace("7425", "**7425**")),
-            format!("[{}]", OUTSIDE.replacen('-', ".", 2)),
+            format!("[{}]", OUTSIDE.replacen('-', ".", 1)),
             format!("[as {OUTSIDE} says]"),
             format!("[{MEMBER}; {}]", OUTSIDE.replace('-', "&ndash;")),
             "[0190a3c4]".into(),
             "[1a2b3c4]".into(),
             "[1a2b3c4d-0001]".into(),
+            "[7c9e6679]".into(),
+            "claim 7c9e6679-7425 agrees".into(),
+            "[6b7c8d9e]".into(),
+            "[d41d8cd9]".into(),
         ] {
             let found = verdict_with(&extra, &[&source]).is_some();
             assert_eq!(found, extra != "[1a2b3c4]", "{extra}");
