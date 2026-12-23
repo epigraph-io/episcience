@@ -3435,3 +3435,101 @@ async fn a_rejected_synthesis_spawns_its_refinement_on_the_worker_login() {
     );
     assert_eq!(status(a, child).await.0, "rejected");
 }
+
+/// Public syntheses the queue ended and nobody has announced yet, oldest first.
+async fn unannounced(db: &TestDb, n: usize) -> Vec<Uuid> {
+    let a = &db.admin;
+    let mut quiet = worker(db, Arc::new(DownLlm)).await;
+    quiet.handler.publish_events = false;
+    let mut ended = vec![];
+    for _ in 0..n {
+        let p = support::principal(a, "p").await;
+        let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+        revoke(a, p.personal_group, p.agent).await;
+        assert!(matches!(
+            quiet.run_once().await.unwrap(),
+            JobOutcome::Failed { job, .. } if job == s
+        ));
+        ended.push(s);
+    }
+    assert_eq!(marked(a).await, ended);
+    ended
+}
+
+/// The jobs whose failure is still to be announced, oldest first.
+async fn marked(a: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM synthesis_jobs WHERE failure_unannounced ORDER BY completed_at, id",
+    )
+    .fetch_all(a)
+    .await
+    .unwrap()
+}
+
+/// An event that cannot be written for a passing reason is kept for later: with
+/// `events` locked past the lock timeout every mark stays, the pass stops at the
+/// first one instead of waiting for each, and once the lock is gone each event
+/// is published exactly once. On the worker's own pools. Kills: the error
+/// swallowed and the mark cleared, or the pass going on after it.
+#[tokio::test]
+async fn a_failure_is_announced_later_when_events_is_locked() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 3).await;
+    let w = deployed_worker(&db, Arc::new(DownLlm)).await;
+
+    let mut lock = a.begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let ran = tokio::time::timeout(WAIT, w.run_once())
+        .await
+        .expect("the pass ends");
+    assert_eq!(ran.unwrap(), JobOutcome::Idle);
+    let waited = started.elapsed();
+    // One lock timeout is 10 s; two are 20.
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(18)).contains(&waited),
+        "one wait, not one for each mark: {waited:?}"
+    );
+    assert_eq!(marked(a).await, ended, "every mark is still set");
+    lock.rollback().await.unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        for s in &ended {
+            assert_eq!(failures(a, *s).await.len(), 1, "published once");
+        }
+    }
+    assert_eq!(marked(a).await, Vec::<Uuid>::new());
+}
+
+/// An event the database refuses is not tried again, and does not hold back the
+/// ones behind it. Kills: a rollback on every error, which would hand out the
+/// same mark first for ever.
+#[tokio::test]
+async fn a_refused_failure_event_does_not_hold_back_the_next() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 2).await;
+    for ddl in [
+        "CREATE FUNCTION public.test_refuse_event() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN RAISE EXCEPTION 'refused by the test'; END $f$"
+            .to_string(),
+        format!(
+            "CREATE TRIGGER test_refuse_event BEFORE INSERT ON events FOR EACH ROW \
+             WHEN (NEW.payload ->> 'synthesis_id' = '{}') \
+             EXECUTE FUNCTION public.test_refuse_event()",
+            ended[0]
+        ),
+    ] {
+        sqlx::query(&ddl).execute(a).await.expect("the refusal");
+    }
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, ended[0]).await.len(), 0, "refused");
+    assert_eq!(failures(a, ended[1]).await.len(), 1, "the next one");
+    assert_eq!(marked(a).await, Vec::<Uuid>::new());
+}

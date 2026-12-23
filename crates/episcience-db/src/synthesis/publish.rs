@@ -214,6 +214,16 @@ pub async fn is_publishable<'e, E>(executor: E, id: Uuid) -> Result<bool, Synthe
 where
     E: sqlx::PgExecutor<'e>,
 {
+    publishable(executor, id)
+        .await
+        .map_err(|e| SynthesisError::Db(e.to_string()))
+}
+
+/// [`is_publishable`] with the database's own error.
+async fn publishable<'e, E>(executor: E, id: Uuid) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let ok: Option<bool> = sqlx::query_scalar(
         "SELECT s.visibility = 'public'
             AND s.status <> 'deleted'
@@ -222,8 +232,7 @@ where
     )
     .bind(id)
     .fetch_optional(executor)
-    .await
-    .map_err(|e| SynthesisError::Db(e.to_string()))?;
+    .await?;
     Ok(ok.unwrap_or(false))
 }
 
@@ -436,9 +445,52 @@ pub async fn stage6_write_edges_conn(
 /// Publish a `synthesis.*` event in process, on `conn`, only when the
 /// synthesis is public AND publishable (asked on the same connection): the
 /// kernel `events` table is readable without a group check and the payload
-/// carries the query text. Best effort, like the HTTP path it replaces
-/// (`publish_or_log_conn` runs under a SAVEPOINT and logs a failure).
-/// Returns whether an event was written.
+/// carries the query text. Returns whether an event was written; `false`
+/// means the synthesis is not public.
+///
+/// Both statements run under a SAVEPOINT, so after an error the caller's
+/// transaction is usable and holds no part of the event: the caller decides
+/// whether to go on or to roll back.
+///
+/// # Errors
+/// The database error of either statement, or of the savepoint.
+pub async fn try_publish_synthesis_event_conn(
+    conn: &mut sqlx::PgConnection,
+    synthesis_id: Uuid,
+    event_type: &str,
+    actor: Option<Uuid>,
+    payload: &serde_json::Value,
+) -> Result<bool, epigraph_db::DbError> {
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    let published = async {
+        if !publishable(&mut *sp, synthesis_id).await? {
+            return Ok(false);
+        }
+        epigraph_db::EventRepository::insert_on(&mut *sp, event_type, actor, payload).await?;
+        Ok(true)
+    }
+    .await;
+    match published {
+        Ok(written) => {
+            sp.commit().await?;
+            if !written {
+                tracing::debug!(event_type, %synthesis_id, "event withheld: synthesis is not public");
+            }
+            Ok(written)
+        }
+        Err(e) => {
+            // If this fails too, the caller's next statement says so.
+            if let Err(rb) = sp.rollback().await {
+                tracing::warn!(event_type, %synthesis_id, error = %rb, "the event's savepoint was not rolled back");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// [`try_publish_synthesis_event_conn`], best effort: a failure is logged and
+/// the event is not written, whatever the cause. For an event published with
+/// the write it reports, which must not fail because of it.
 pub async fn publish_synthesis_event_conn(
     conn: &mut sqlx::PgConnection,
     synthesis_id: Uuid,
@@ -446,20 +498,13 @@ pub async fn publish_synthesis_event_conn(
     actor: Option<Uuid>,
     payload: &serde_json::Value,
 ) -> bool {
-    match is_publishable(&mut *conn, synthesis_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::debug!(event_type, %synthesis_id, "event withheld: synthesis is not public");
-            return false;
-        }
+    match try_publish_synthesis_event_conn(conn, synthesis_id, event_type, actor, payload).await {
+        Ok(written) => written,
         Err(e) => {
-            tracing::warn!(event_type, %synthesis_id, error = %e, "event withheld: publishability check failed");
-            return false;
+            tracing::warn!(event_type, %synthesis_id, error = %e, "event not published");
+            false
         }
     }
-    epigraph_db::EventRepository::publish_or_log_conn(&mut *conn, event_type, actor, payload)
-        .await
-        .is_some()
 }
 
 /// Stage 6e — Mark the synthesis complete, on the caller's connection:
