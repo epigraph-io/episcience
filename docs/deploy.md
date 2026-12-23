@@ -215,6 +215,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate run
 env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
+# When `run` applied 5050, run `episcience-maint tick` between the two (see "The parent locks (5050)").
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -476,8 +477,9 @@ It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
 ## The parent locks (5050)
 
 Before `run`, as the migration owner in a session that sees every row, count the derived rows whose pair is not
-their parent's, over all nine derived tables. `sees_every_row` must be true, or the counts mean nothing. After 5050,
-`verify` refuses while there are any, and refuses a session that does not see every row:
+their parent's. `sees_every_row` must be true, or the counts mean nothing. After 5050,
+`verify` refuses while there are any, and refuses a session that does not see every row. This works on a database
+at 5036 or later:
 
 ```sql
 BEGIN READ ONLY;
@@ -490,12 +492,21 @@ SELECT child, parent_visibility, visibility, count(*) FROM (
   SELECT 'synthesis_claim_membership', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_claim_membership x JOIN syntheses p ON p.id = x.synthesis_id UNION ALL
   SELECT 'synthesis_jobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM synthesis_jobs x JOIN syntheses p ON p.id = x.id UNION ALL
   SELECT 'sample_claims', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM sample_claims x JOIN samples p ON p.id = x.sample_id UNION ALL
-  SELECT 'blobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blobs x JOIN samples p ON p.id = x.sample_id UNION ALL
-  SELECT 'blob_claims', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blob_claims x JOIN blobs p ON p.id = x.blob_id
+  SELECT 'blobs', p.owner_group_id, p.visibility, x.owner_group_id, x.visibility FROM blobs x JOIN samples p ON p.id = x.sample_id
 ) AS d (child, parent_owner, parent_visibility, owner, visibility)
  WHERE (owner, visibility) IS DISTINCT FROM (parent_owner, parent_visibility) GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 COMMIT;
 ```
+
+The ninth derived table, `blob_claims`, exists from 5045 on. On a database at 5045 or later, count it too (below 5045
+there is nothing to count, and the table arrives empty):
+
+```sql
+SELECT p.visibility AS parent_visibility, x.visibility, count(*) FROM blob_claims x JOIN blobs p ON p.id = x.blob_id
+ WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 1, 2;
+```
+
+The order is run, tick, verify: the tick narrows rows that `verify` would otherwise refuse.
 
 ```sh
 episcience-migrate run      # 5050: the insert guards lock the parent; the sweep and verify check derived rows
@@ -503,8 +514,9 @@ episcience-maint tick       # narrows the derived rows left public under a group
 episcience-migrate verify   # must exit 0
 ```
 
-No row changes in the migration and the previous binaries run unchanged on it; their own `episcience-migrate
-verify` refuses the version. After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version. Restart the worker promptly after `run`: with the previous worker binary, two rechecks of one synthesis
+at the same time can end in "deadlock detected" (one rolls back and its item stays due). After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
 nine derived tables. The tick narrows only: a group row under a public parent, or a row in another group than its
 group parent, stays and `verify` names it; decide each one, then set the row's pair to its parent's in a privileged
 session. Rollback, on an explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5046-undo.sql`;

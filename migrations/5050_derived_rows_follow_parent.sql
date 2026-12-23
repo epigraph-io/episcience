@@ -1,8 +1,8 @@
 SELECT public.episcience_assert_kernel_contract(1);
 SET LOCAL lock_timeout = '5s';
 
--- 5050_derived_rows_follow_parent.sql -- a row written while its parent changes
--- pair ends with the parent's new pair.
+-- 5050_derived_rows_follow_parent.sql -- a derived row written while its parent
+-- changes pair ends with the parent's new pair.
 --
 -- WHAT:
 --   1. the insert guards that copy a parent's pair read the parent FOR SHARE:
@@ -20,6 +20,11 @@ SET LOCAL lock_timeout = '5s';
 -- the propagation (5035) carries a later change to the children it can see.
 -- FOR SHARE orders the two: an insert and a change of its parent wait for each
 -- other, as 5045 does for a blob's links.
+--
+-- A refinement is a ROOT, not a derived row: its insert copies the pair its
+-- parent synthesis has then, and the propagation has no arm for it. One inserted
+-- before the parent is narrowed stays public until the next maintenance sweep
+-- (or its next status change) narrows it.
 --
 -- EFFECT: no row changes here; the next maintenance tick narrows any derived row
 -- left public under a group parent. An open insert of a child now makes an

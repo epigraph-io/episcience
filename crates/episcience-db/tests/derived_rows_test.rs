@@ -192,7 +192,8 @@ fn narrow(c: &Child, parent: Uuid) -> String {
 /// The insert is held open, its parent is narrowed, the insert commits: the
 /// narrowing waited and then carried the new pair to the row. Kills: a guard
 /// that reads the parent without the lock (the narrowing commits without seeing
-/// the row, which stays public).
+/// the row, which stays public). A refinement is left out: it is a root, which
+/// the maintenance sweep narrows, not its parent's change.
 #[tokio::test]
 async fn a_row_whose_insert_is_open_while_its_parent_narrows_ends_group() {
     let w = world().await;
