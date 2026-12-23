@@ -472,6 +472,11 @@ pub struct VisibilityPatch {
 /// database refuses (403) unless every input is public (member claims, the
 /// parent, every prerequisite). It also releases the synthesis' deferred
 /// outbox rows.
+///
+/// The UPDATE locks the synthesis and then its job row; a worker's run locks
+/// them the other way round (`StageSession::begin_claimed`), so the two can
+/// deadlock. The whole transaction is then run again, up to
+/// [`VISIBILITY_TRIES`] times.
 async fn update_visibility(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -479,20 +484,39 @@ async fn update_visibility(
     Json(req): Json<VisibilityPatch>,
 ) -> Result<StatusCode, ApiError> {
     let visibility = req.visibility.resolve()?;
-    // The readability check, the widening interlock (transaction-local) and
-    // the UPDATE in one stamped transaction.
-    let mut tx = state.db.write_as(&viewer).await?;
-    require_readable(&mut tx, &viewer, id).await?;
-    match SynthesisRepository::set_visibility_as(&mut tx, id, visibility, &viewer).await {
-        Ok(()) => {
-            tx.commit().await?;
-            Ok(StatusCode::NO_CONTENT)
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        // The readability check, the widening interlock (transaction-local)
+        // and the UPDATE in one stamped transaction.
+        let mut tx = state.db.write_as(&viewer).await?;
+        require_readable(&mut tx, &viewer, id).await?;
+        match SynthesisRepository::set_visibility_as(&mut tx, id, visibility, &viewer).await {
+            Ok(()) => {
+                tx.commit().await?;
+                return Ok(StatusCode::NO_CONTENT);
+            }
+            Err(DbError::NotFound { .. }) => {
+                return Err(ApiError::Forbidden(
+                    "changing visibility needs write access to the owner group".into(),
+                ))
+            }
+            Err(e) if tries < VISIBILITY_TRIES && is_deadlock(&e) => {
+                tracing::info!(synthesis_id = %id, tries, "visibility change lost a deadlock; trying again");
+                tx.rollback().await?;
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(DbError::NotFound { .. }) => Err(ApiError::Forbidden(
-            "changing visibility needs write access to the owner group".into(),
-        )),
-        Err(e) => Err(e.into()),
     }
+}
+
+/// How often [`update_visibility`] runs its transaction when each run loses a
+/// deadlock.
+const VISIBILITY_TRIES: u32 = 3;
+
+/// `40P01`: the database ended this transaction to break a deadlock.
+fn is_deadlock(e: &DbError) -> bool {
+    matches!(e, DbError::Sqlx(sqlx::Error::Database(d)) if d.code().as_deref() == Some("40P01"))
 }
 
 pub fn router(state: ElnState) -> Router {
