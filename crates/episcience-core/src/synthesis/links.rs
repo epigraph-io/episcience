@@ -5,6 +5,10 @@
 //! source text has, so a generated narrative cannot carry one the model made
 //! up.
 //!
+//! This is a second layer. A page that shows a narrative still needs its own
+//! sanitiser: the tests and probes of this module cover some Markdown, formula
+//! and attribute renderers, not every one.
+//!
 //! No renderer is fixed for a narrative (API and MCP clients bring their own),
 //! and Markdown parsers differ on where a table, a code span or a definition
 //! starts. So the text is not parsed, and what holds is a property of the

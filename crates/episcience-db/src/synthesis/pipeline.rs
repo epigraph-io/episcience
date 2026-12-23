@@ -1196,8 +1196,7 @@ impl<L, P> SynthesisPipeline<L, P> {
 }
 
 /// The most prerequisite text one compose prompt carries, in bytes, shared
-/// evenly between the prerequisites. The `claude -p` provider passes the prompt
-/// as one argument, which the system limits to 128 KiB.
+/// evenly between the prerequisites.
 const MAX_PREREQUISITE_BYTES: usize = 24 * 1024;
 
 /// The most of a prerequisite's query the background section shows, in bytes:
