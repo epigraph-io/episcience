@@ -20,6 +20,8 @@ use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
 use epigraph_interfaces::{LlmError, LlmProvider};
+use episcience_api::clients::call_model::report_not_served;
+use episcience_api::clients::claude_cli::ClaudeCliProvider;
 use episcience_api::jobs::worker::{JobOutcome, Refusal, Worker, REASON_EXPIRED, REASON_OPERATED};
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
 use episcience_api::jobs::{OwnerSession, SessionError, StageSession};
@@ -256,6 +258,7 @@ impl LlmProvider for UnavailableLlm {
             return self.inner.complete_json(prompt).await;
         }
         *self.calls.lock().unwrap() += 1;
+        report_not_served();
         Err(if self.limit {
             LlmError::RateLimited {
                 retry_after_secs: 60,
@@ -2413,6 +2416,7 @@ impl LlmProvider for ScriptedLlm {
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
         let step = self.script.lock().unwrap().pop_front().unwrap_or('S');
         if step == 'O' {
+            report_not_served();
             return Err(LlmError::NotAvailable("test: overloaded".into()));
         }
         *self.paid.lock().unwrap() += 1;
@@ -2515,6 +2519,92 @@ async fn a_cut_off_attempt_is_retried_until_the_call_ceiling() {
         let failures = announced.iter().filter(|e| *e == "synthesis.failed");
         assert_eq!(failures.count(), usize::from(!completes), "{script}");
         assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle, "{script}");
+    }
+}
+
+/// A `claude -p` run that was served and then met an outage counts, although
+/// its job waits the outage out like any other: the ceiling stops such a job
+/// after 40 runs. One that was served nothing does not count. The stand-in
+/// binary prints the figures the real one reports in each case. Kills: a call
+/// taken back for its error alone, and one never taken back.
+#[tokio::test]
+async fn a_served_call_that_ends_in_an_outage_counts_toward_the_ceiling() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let served = serde_json::json!({
+        "total_cost_usd": 0.0088,
+        "usage": {"input_tokens": 900, "output_tokens": 700},
+        "modelUsage": {"claude-sonnet-5-6": {"outputTokens": 700}},
+    });
+    let refused = serde_json::json!({
+        "total_cost_usd": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "modelUsage": {},
+    });
+    for (figures, counts) in [(served, true), (refused, false)] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display().to_string();
+        let mut envelope = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": 529, "terminal_reason": "api_error",
+            "result": "API Error: 529 stand-in",
+        });
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .extend(figures.as_object().unwrap().clone());
+        std::fs::write(dir.path().join("envelope"), envelope.to_string()).unwrap();
+        // Copied into place by a child process, so that no test forking
+        // meanwhile holds the script open for writing.
+        std::fs::write(
+            dir.path().join("src"),
+            format!("#!/bin/sh\necho run >> '{d}/runs'\ncat '{d}/envelope'\nexit 1\n"),
+        )
+        .unwrap();
+        let installed = std::process::Command::new("install")
+            .args(["-m", "0700", &format!("{d}/src"), &format!("{d}/claude")])
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        let llm = ClaudeCliProvider::from_lookup(|name| {
+            (name == "EPISCIENCE_CLAUDE_BIN").then(|| format!("{d}/claude"))
+        });
+        let mut w = worker(&db, Arc::new(llm)).await;
+        w.model_pause_first = Duration::ZERO;
+        let mut end = None;
+        for _ in 0..45 {
+            match w.run_once().await.unwrap() {
+                JobOutcome::Deferred { .. } => {
+                    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+                        .bind(s)
+                        .execute(a)
+                        .await
+                        .unwrap();
+                }
+                other => {
+                    end = Some(other);
+                    break;
+                }
+            }
+        }
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        let runs = i32::try_from(runs.lines().count()).unwrap();
+        let recorded = calls_recorded(a, s).await;
+        if counts {
+            assert_eq!(recorded, runs, "every served run is on the row");
+            assert!((30..=40).contains(&runs), "stopped by the ceiling: {runs}");
+            match end {
+                Some(JobOutcome::Failed { reason, .. }) => {
+                    assert!(reason.contains("LLM call budget exceeded"), "{reason}");
+                }
+                other => panic!("expected a final failure, got {other:?}"),
+            }
+        } else {
+            assert_eq!((runs, recorded), (45, 0), "{end:?}");
+            assert_eq!(job(a, s).await.0, "queued", "still waiting");
+        }
     }
 }
 

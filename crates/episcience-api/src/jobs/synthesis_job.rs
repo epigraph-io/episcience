@@ -157,7 +157,7 @@ impl CallMeter {
         }
     }
 
-    /// Take back the charge of a call the provider turned away. Best effort:
+    /// Take back the charge of a call the provider served nothing for. Best effort:
     /// a charge that stays only brings the ceiling closer.
     async fn refund(&self) {
         let refunded = async {
@@ -219,13 +219,13 @@ impl ArcLlm {
                 });
             }
         }
-        let (out, model) = call_model::capture(call).await;
-        if let (Some(meter), Err(LlmError::RateLimited { .. } | LlmError::NotAvailable(_))) =
-            (&self.meter, &out)
-        {
+        let (out, said) = call_model::capture(call).await;
+        // The error alone does not show that nothing was served: one call may
+        // cover several API requests.
+        if let (Some(meter), true, Err(_)) = (&self.meter, said.not_served, &out) {
             meter.refund().await;
         }
-        if let Some(model) = model {
+        if let Some(model) = said.model {
             *self
                 .attempt_model
                 .lock()
