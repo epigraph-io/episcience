@@ -1171,13 +1171,17 @@ mod tests {
         ] {
             assert_eq!(strip(text, &[]), text);
         }
-        // A space goes in, which TeX skips before `=`; no text is lost.
+        // A space goes in; no text is lost. TeX skips it in a formula, but not in
+        // `\text`, and in `\ce` it can change how a bond or an arrow is drawn.
         for (text, want) in [
             (r"$x_{max=5}$, {ab=3}", r"$x_{max =5}$, {ab =3}"),
             (
                 r"$x_{\max=3}$, $_{x\geq0,y=1}$",
                 r"$x_{\max =3}$, $_{x\geq0,y =1}$",
             ),
+            (r"$\ce{CH2=CH2}$", r"$\ce{CH2 =CH2}$"),
+            (r"$\ce{A<=>B}$", r"$\ce{A< =>B}$"),
+            (r"$\text{pH=7}$", r"$\text{pH =7}$"),
             (r"$\color{red}{x}$", r"$\ color{red}{x}$"),
             (r"\\srv\a.b", r"\\srv\a.b"),
         ] {
