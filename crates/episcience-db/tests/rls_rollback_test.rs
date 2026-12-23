@@ -1007,7 +1007,9 @@ async fn the_5048_undo_refuses_deleted_text_and_run_reapplies_it() {
     assert!(e.contains("5048 is not recorded"), "{e:?}");
 
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5048 and later re-apply");
+    ledger::run(&mut conn)
+        .await
+        .expect("5048 and later re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
     assert_eq!(ledger_versions(&db).await, fresh);
     assert_eq!(set("deleted").await, "");
