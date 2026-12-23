@@ -13,6 +13,10 @@ pub struct FullTextParams {
     pub q: String,
     #[serde(default = "default_limit")]
     pub limit: i64,
+    /// Also return claims that are no longer current (superseded, retracted
+    /// or a duplicate); each hit's `retired` says which they are.
+    #[serde(default)]
+    pub include_retired: bool,
 }
 
 fn default_limit() -> i64 {
@@ -24,6 +28,7 @@ pub struct SearchResult {
     pub claim_id: Uuid,
     pub content: String,
     pub rank: f32,
+    pub retired: bool,
 }
 
 async fn fulltext_search(
@@ -37,9 +42,14 @@ async fn fulltext_search(
 
     // Read AS the caller: exactly the claims the kernel would show it.
     let mut conn = state.db.read_as(&viewer).await?;
-    let results =
-        NotebookRepository::fulltext_search(&mut *conn, &viewer, &params.q, params.limit.min(100))
-            .await?;
+    let results = NotebookRepository::fulltext_search(
+        &mut conn,
+        &viewer,
+        &params.q,
+        params.include_retired,
+        params.limit.min(100),
+    )
+    .await?;
 
     Ok(Json(
         results
@@ -48,6 +58,7 @@ async fn fulltext_search(
                 claim_id: r.claim_id,
                 content: r.content,
                 rank: r.rank,
+                retired: r.retired,
             })
             .collect(),
     ))

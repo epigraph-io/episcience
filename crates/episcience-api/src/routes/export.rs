@@ -29,7 +29,13 @@ struct ClaimEntry {
     labels: Vec<String>,
     created_at: chrono::DateTime<Utc>,
     agent_name: String,
+    /// No longer current: superseded, retracted or a duplicate.
+    retired: bool,
 }
+
+/// The line printed under a retired entry's header. A notebook keeps such an
+/// entry, but a reader must not take it for the current record.
+const RETIRED_MARK: &str = "RETIRED: superseded, retracted or a duplicate; not the current record";
 
 /// The width of a text line: A4 less the two margins.
 const TEXT_WIDTH: f32 = 170.0;
@@ -106,6 +112,14 @@ fn render_entry(
         *y -= Mm(5.0);
     }
 
+    if entry.retired {
+        for rl in &wrap(RETIRED_MARK, Font::Bold, 9.0, TEXT_WIDTH) {
+            new_page_if_needed(doc, layer, y, page_bottom, margin_top);
+            layer.use_text(rl, 9.0, margin_left, *y, fonts.get(Font::Bold));
+            *y -= Mm(4.0);
+        }
+    }
+
     // Claim ID + truth value + labels (mono)
     let labels_str = if entry.labels.is_empty() {
         String::from("none")
@@ -175,6 +189,7 @@ async fn export_notebook_pdf(
     let sql = viewer.splice(
         r#"
         SELECT c.id, c.content, c.agent_id, c.truth_value, c.labels, c.created_at,
+               NOT c.is_current AS retired,
                COALESCE(a.display_name, c.agent_id::text) AS agent_name
         FROM claims c
         LEFT JOIN agents a ON a.id = c.agent_id
@@ -219,6 +234,7 @@ async fn export_notebook_pdf(
                 labels,
                 created_at: row.get("created_at"),
                 agent_name: row.get("agent_name"),
+                retired: row.get("retired"),
             }
         })
         .collect();
@@ -230,6 +246,9 @@ async fn export_notebook_pdf(
         hash_input.push_str(&entry.content);
         hash_input.push_str(&entry.truth_value.to_string());
         hash_input.push_str(&entry.created_at.to_rfc3339());
+        if entry.retired {
+            hash_input.push_str(RETIRED_MARK);
+        }
     }
     let content_hash = ContentHasher::hash(hash_input.as_bytes());
     let hash_hex = hex::encode(content_hash);
@@ -343,6 +362,7 @@ mod tests {
             labels: vec!["β-sheet".into()],
             created_at: Utc::now(),
             agent_name: "Zoë Łuk".into(),
+            retired: false,
         };
         let mut y = Mm(277.0);
         render_entry(
@@ -363,6 +383,49 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want:?} not in {text:?}");
         }
+    }
+
+    fn entry(content: &str) -> ClaimEntry {
+        ClaimEntry {
+            id: Uuid::nil(),
+            content: content.into(),
+            truth_value: 0.5,
+            labels: vec![],
+            created_at: Utc::now(),
+            agent_name: "A".into(),
+            retired: false,
+        }
+    }
+
+    fn render(e: &ClaimEntry) -> Vec<u8> {
+        let (doc, page, layer) = PdfDocument::new("t", Mm(210.0), Mm(297.0), "Layer 1");
+        let fonts = Fonts::embed(&doc).unwrap();
+        let mut layer = doc.get_page(page).get_layer(layer);
+        let mut y = Mm(277.0);
+        render_entry(
+            &mut layer,
+            &doc,
+            e,
+            &fonts,
+            Mm(20.0),
+            &mut y,
+            Mm(30.0),
+            Mm(277.0),
+        );
+        doc.save_to_bytes().unwrap()
+    }
+
+    /// A retired claim says so on the page, above its text; a current one does
+    /// not. Kills: the mark dropped, printed on every entry, or put last.
+    #[test]
+    fn a_retired_entry_is_marked() {
+        use crate::pdf_text::tests::extract;
+        let mut e = entry("the old reading");
+        assert!(!extract(&render(&e)).join(" ").contains("RETIRED"));
+        e.retired = true;
+        let text = extract(&render(&e)).join(" ");
+        let mark = text.find(RETIRED_MARK).expect("the mark is printed");
+        assert!(mark < text.find("the old reading").expect("the text is kept"));
     }
 
     #[test]

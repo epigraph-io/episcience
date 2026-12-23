@@ -16,7 +16,7 @@ mod testdb;
 
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use axum::http::StatusCode;
-use axum_test::TestServer;
+use axum_test::{TestResponse, TestServer};
 use chrono::{DateTime, Utc};
 use epigraph_core::TenancyDecl;
 use epigraph_crypto::ContentHasher;
@@ -234,6 +234,105 @@ async fn fulltext_search_returns_what_the_kernel_would_show_the_caller() {
     let h2_hits = search_ids(&server, c.h2.agent, &c.word).await;
     assert_eq!(h2_hits, public);
     assert!(!h2_hits.contains(&c.h1_group.id));
+}
+
+async fn search(server: &TestServer, agent: Uuid, params: &[(&str, &str)]) -> TestResponse {
+    let (n, v) = bearer(&mint_test_jwt(agent));
+    let mut req = server.get("/api/v1/eln/search/fulltext").add_header(n, v);
+    for (k, val) in params {
+        req = req.add_query_param(k, val);
+    }
+    req.await
+}
+
+/// A claim that is no longer current is left out of a search unless the caller
+/// asks for it, and is then marked; its replacement is neither. Kills: the
+/// `is_current` condition dropped, the flag inverted, and the opt-in ignored.
+#[tokio::test]
+async fn fulltext_search_leaves_out_retired_claims_unless_asked() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    // As a supersede leaves the pair: the newer claim points at the older one,
+    // which stops being current.
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(c.h1_public.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE claims SET supersedes = $1 WHERE id = $2")
+        .bind(c.h1_public.id)
+        .bind(c.h1_group.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+
+    let marks = |resp: TestResponse| {
+        assert_eq!(resp.status_code(), StatusCode::OK);
+        let mut out: Vec<(Uuid, bool)> = resp
+            .json::<Vec<serde_json::Value>>()
+            .iter()
+            .map(|h| {
+                (
+                    h["claim_id"].as_str().unwrap().parse().unwrap(),
+                    h["retired"].as_bool().expect("retired is a boolean"),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let mut current = vec![(c.h1_group.id, false), (c.h2_public.id, false)];
+    current.sort();
+    assert_eq!(
+        marks(search(&server, c.h1.agent, &[("q", &c.word)]).await),
+        current
+    );
+    let mut all = current;
+    all.push((c.h1_public.id, true));
+    all.sort();
+    assert_eq!(
+        marks(
+            search(
+                &server,
+                c.h1.agent,
+                &[("q", &c.word), ("include_retired", "true")]
+            )
+            .await
+        ),
+        all
+    );
+}
+
+/// The export keeps a retired claim, and its hash covers the mark: retiring
+/// one changes the hash of the export, and nothing else about it does. Kills:
+/// the export dropping retired claims, and the route never reading the flag.
+#[tokio::test]
+async fn notebook_export_keeps_and_marks_a_retired_claim() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    sqlx::query("UPDATE claims SET is_current = false WHERE id = $1")
+        .bind(c.h1_public.id)
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    let mut entries = [&c.h1_public, &c.h2_public];
+    entries.sort_by_key(|e| e.created_at);
+    let mut input = String::new();
+    for e in entries {
+        input.push_str(&e.id.to_string());
+        input.push_str(&e.content);
+        input.push_str(&e.truth_value.to_string());
+        input.push_str(&e.created_at.to_rfc3339());
+        if e.id == c.h1_public.id {
+            input.push_str("RETIRED: superseded, retracted or a duplicate; not the current record");
+        }
+    }
+    assert_eq!(
+        export_hash_for(&server, c.h2.agent, &c.label).await,
+        hex::encode(ContentHasher::hash(input.as_bytes()))
+    );
 }
 
 /// `n` public claims copied from claim `like` (author, owner), each with its
