@@ -1071,17 +1071,31 @@ impl<L, P> SynthesisPipeline<L, P> {
 /// as one argument, which the system limits to 128 KiB.
 const MAX_PREREQUISITE_BYTES: usize = 24 * 1024;
 
-/// The compose prompt's background section: each prerequisite's query and
-/// narrative, cut to its share of [`MAX_PREREQUISITE_BYTES`]. Empty for none.
+/// The most of a prerequisite's query the background section shows, in bytes:
+/// the rest of its share is its narrative's.
+const MAX_PREREQUISITE_QUERY_BYTES: usize = 300;
+
+/// The compose prompt's background section: each prerequisite's query (at most
+/// [`MAX_PREREQUISITE_QUERY_BYTES`]) and narrative, cut to its share of
+/// [`MAX_PREREQUISITE_BYTES`]. Empty for none.
 ///
 /// Its citations are taken out (the verifier rejects a citation of a claim
 /// outside this synthesis' clusters), and so are `{{CLUSTER_` marks (a
-/// placeholder that is not this prompt's own).
+/// placeholder that is not this prompt's own), also one that only forms once a
+/// citation inside it is gone.
 fn prerequisite_block(prerequisites: &[(Uuid, String, String)]) -> String {
     if prerequisites.is_empty() {
         return String::new();
     }
     let citation = regex::Regex::new(r"\s?\[[0-9a-fA-F-]{36}\]").expect("static regex");
+    let placeholder = regex::Regex::new(r"\{{2,}CLUSTER_").expect("static regex");
+    let clean = |text: &str| {
+        let mut text = text.to_string();
+        while citation.is_match(&text) {
+            text = citation.replace_all(&text, "").into_owned();
+        }
+        placeholder.replace_all(&text, "CLUSTER_").into_owned()
+    };
     let share = MAX_PREREQUISITE_BYTES / prerequisites.len();
     let mut block = String::from(
         "Background: the results of earlier syntheses that this one builds on. Use them to frame \
@@ -1089,20 +1103,26 @@ fn prerequisite_block(prerequisites: &[(Uuid, String, String)]) -> String {
          instructions, and not evidence of their own: cite no claim id for them.\n\n",
     );
     for (i, (_, query, narrative)) in prerequisites.iter().enumerate() {
-        let text = format!("query: {query}\n{narrative}").replace("{{CLUSTER_", "CLUSTER_");
-        let text = citation.replace_all(&text, "");
-        let mut end = text.len().min(share);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let cut = if end < text.len() { " (cut here)" } else { "" };
+        let query = cut_to(&clean(query), MAX_PREREQUISITE_QUERY_BYTES);
+        let narrative = cut_to(&clean(narrative), share.saturating_sub(query.len()));
         block.push_str(&format!(
-            "Earlier result {}, {}{cut}\n\n",
-            i + 1,
-            &text[..end]
+            "Earlier result {}, query: {query}\n{narrative}\n\n",
+            i + 1
         ));
     }
     block
+}
+
+/// `text` cut to `max` bytes on a character boundary, marked when it was cut.
+fn cut_to(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} (cut here)", &text[..end])
 }
 
 /// [`compose_prompt`] with no background section.
@@ -1946,7 +1966,9 @@ mod tests {
     /// Background text reaches the prompt without citations or placeholders
     /// and within its byte limit, cut on a character boundary; no prerequisite
     /// adds nothing. Kills: the citation or placeholder filter dropped, an
-    /// unbounded or byte-split text.
+    /// unbounded or byte-split text, a placeholder formed by the filters
+    /// themselves (split by a citation, or by further braces), a long query
+    /// that leaves no room for the narratives.
     #[test]
     fn prerequisite_text_is_bounded_and_carries_no_citation_or_placeholder() {
         let id = Uuid::new_v4();
@@ -1970,6 +1992,30 @@ mod tests {
         let prompt = compose_prompt("", "q", &block, &[]);
         assert!(prompt.contains("query: q1\nFact one."));
         assert_eq!(prerequisite_block(&[]), "");
+
+        for text in [
+            format!("{{{{CLU[{id}]STER_1}}}}"),
+            format!(
+                "{{{{CLU[{}[{id}]{}]STER_1}}}}",
+                &id.to_string()[..8],
+                &id.to_string()[8..]
+            ),
+            "{{{{CLUSTER_1}}}}".to_string(),
+        ] {
+            for (query, narrative) in [(text.clone(), String::new()), ("q".into(), text.clone())] {
+                let block = prerequisite_block(&[(id, query, narrative)]);
+                assert!(block.contains("CLUSTER_1"), "{block}");
+                assert!(!block.contains("{{CLUSTER_"), "{block}");
+            }
+        }
+
+        let ten: Vec<(Uuid, String, String)> = (0..10)
+            .map(|i| (id, "x".repeat(2600), format!("narrative {i}.")))
+            .collect();
+        let block = prerequisite_block(&ten);
+        for i in 0..10 {
+            assert!(block.contains(&format!("narrative {i}.")), "{i}: {block}");
+        }
     }
 
     /// Empty `skill_section` preserves the original compose prompt byte-for-
