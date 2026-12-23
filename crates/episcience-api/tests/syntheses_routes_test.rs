@@ -228,11 +228,12 @@ async fn post_syntheses_empty_query_returns_422() {
 /// Input the pipeline cannot use is refused at submission (422) with nothing
 /// written, on create and on refine: a query over the limit, an unknown
 /// `traversal_config` field, an out-of-range value, and (public only) a
-/// `workflow_run_id` that names no workflow the caller can read: absent, or
-/// another group's, with the same message. The boundary query, a partial
-/// config, and a group synthesis naming that workflow are accepted. Kills:
-/// any check missing from either route, one that writes first, and a workflow
-/// check that ignores the visibility or tells the two unreadable cases apart.
+/// `workflow_run_id` that names no workflow the caller can read (absent, or
+/// another group's, with the same message) or one of a group it only reads.
+/// The boundary query, a partial config, and a group synthesis naming that
+/// workflow are accepted. Kills: any check missing from either route, one that
+/// writes first, and a workflow check that ignores the visibility, tests read
+/// access only, or tells the two unreadable cases apart.
 #[tokio::test]
 async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
     let pool = connect().await;
@@ -241,17 +242,20 @@ async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
     let other = testdb::principal(&pool, "other").await;
     let (hn, hv) = bearer(&mint_test_jwt(me.agent));
     let limit = episcience_core::synthesis::MAX_QUERY_BYTES;
-    let theirs = Uuid::now_v7();
-    sqlx::query(
-        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
-         VALUES ($1, $2, 'a goal', 'group', $3)",
-    )
-    .bind(theirs)
-    .bind(format!("wf-{theirs}"))
-    .bind(other.personal_group)
-    .execute(&pool)
-    .await
-    .expect("another group's workflow");
+    let team = testdb::team_group(&pool, &other, &[(me.agent, "reader")]).await;
+    let (theirs, read_only) = (Uuid::now_v7(), Uuid::now_v7());
+    for (id, owner) in [(theirs, other.personal_group), (read_only, team)] {
+        sqlx::query(
+            "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
+             VALUES ($1, $2, 'a goal', 'group', $3)",
+        )
+        .bind(id)
+        .bind(format!("wf-{id}"))
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .expect("another group's workflow");
+    }
     let absent = Uuid::now_v7();
     let mine = || async {
         sqlx::query_scalar::<_, Uuid>("SELECT id FROM syntheses WHERE agent_id = $1 ORDER BY id")
@@ -305,6 +309,11 @@ async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
             "/api/v1/eln/syntheses",
             serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": theirs}),
             "names no workflow",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": read_only}),
+            "may not write to",
         ),
         (
             refine.as_str(),

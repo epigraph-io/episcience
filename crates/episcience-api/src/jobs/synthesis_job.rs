@@ -559,11 +559,13 @@ pub fn check_submission(
     Ok(())
 }
 
-/// Refuse a `workflow_run_id` that names no workflow the session behind
-/// `conn` can read (missing and unreadable get the same message). Only for a
-/// PUBLIC synthesis: publishing writes its `REFINES` edge to the workflow as
-/// that principal, and the kernel refuses an edge to a workflow the writer
-/// cannot read. Any other synthesis defers its edges, so it can complete.
+/// Refuse a `workflow_run_id` the session behind `conn` cannot link to: one it
+/// cannot read (missing and unreadable get the same message), or a group's
+/// that it cannot write. Only for a PUBLIC synthesis: publishing writes its
+/// `REFINES` edge to the workflow as that principal, the kernel gives an edge
+/// to a group's workflow to that group, and row security refuses the edge to
+/// a session that may not write there. Any other synthesis defers its edges,
+/// so it can complete.
 ///
 /// # Errors
 /// The outer error is the read's; the inner one the message to report.
@@ -571,17 +573,23 @@ pub async fn check_public_workflow(
     conn: &mut sqlx::PgConnection,
     workflow_run_id: Uuid,
 ) -> Result<Result<(), String>, sqlx::Error> {
-    let readable: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1)")
-            .bind(workflow_run_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    Ok(if readable {
-        Ok(())
-    } else {
-        Err(format!(
+    let linkable: Option<bool> = sqlx::query_scalar(
+        "SELECT coalesce(visibility = 'public'
+                         OR owner_group_id = ANY (public.epigraph_writable_groups()), false)
+           FROM workflows WHERE id = $1",
+    )
+    .bind(workflow_run_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match linkable {
+        Some(true) => Ok(()),
+        Some(false) => Err(format!(
+            "workflow_run_id {workflow_run_id} names a workflow of a group the caller may not \
+             write to, so a public synthesis cannot link to it"
+        )),
+        None => Err(format!(
             "workflow_run_id {workflow_run_id} names no workflow the caller can read"
-        ))
+        )),
     })
 }
 

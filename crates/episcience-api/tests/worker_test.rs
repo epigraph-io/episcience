@@ -2465,16 +2465,17 @@ async fn set_payload(a: &PgPool, id: Uuid, field: &str, value: serde_json::Value
     assert_eq!(n, 1);
 }
 
-/// A public workflow row.
-async fn workflow(a: &PgPool, owner: Uuid) -> Uuid {
+/// A workflow row owned `(owner, visibility)`.
+async fn workflow(a: &PgPool, owner: Uuid, visibility: &str) -> Uuid {
     let id = Uuid::now_v7();
     sqlx::query(
         "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
-         VALUES ($1, $2, 'a goal', 'public', $3)",
+         VALUES ($1, $2, 'a goal', $4, $3)",
     )
     .bind(id)
     .bind(format!("wf-{id}"))
     .bind(owner)
+    .bind(visibility)
     .execute(a)
     .await
     .expect("seed a workflow");
@@ -2483,15 +2484,20 @@ async fn workflow(a: &PgPool, owner: Uuid) -> Uuid {
 
 /// A queued job that can never run to the end costs NO model call and is not
 /// retried: a query over the limit (whatever the row's visibility), and a
-/// public synthesis whose workflow does not exist (its edge to it would be
-/// refused only at publishing, after every call). Kills: either check missing
-/// from the worker, one placed after stage 4, and one that is retried.
+/// public synthesis whose workflow does not exist, or is a group's that its
+/// principal can read but not write (its edge to either would be refused only
+/// at publishing, after every call). Kills: any check missing from the worker,
+/// a workflow check that tests read access only, one placed after stage 4, and
+/// one that is retried.
 #[tokio::test]
 async fn a_job_that_can_never_run_fails_before_any_model_call() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
     let oversize = "q".repeat(episcience_core::synthesis::MAX_QUERY_BYTES + 1);
+    let admin = support::principal(a, "t-admin").await;
+    let team = support::team_group(a, &admin, &[(h1.agent, "reader")]).await;
+    let read_only = workflow(a, team, "group").await;
     for (visibility, field, value, says) in [
         (
             Visibility::Group,
@@ -2504,6 +2510,12 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
             "workflow_run_id",
             serde_json::json!(Uuid::now_v7()),
             "names no workflow",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(read_only),
+            "may not write to",
         ),
     ] {
         let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
@@ -2524,17 +2536,25 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
 }
 
 /// The workflow check refuses only what publishing would: a public synthesis
-/// naming a real workflow publishes its edge to it, and a group synthesis
-/// (whose edges are deferred) completes whatever it names. Kills: a check that
-/// ignores the visibility, or that refuses every workflow id.
+/// naming a public workflow, or one of a group its principal writes to,
+/// publishes its edge to it, and a group synthesis (whose edges are deferred)
+/// completes whatever it names. Kills: a check that ignores the visibility, or
+/// that refuses every workflow id or every group's.
 #[tokio::test]
 async fn a_synthesis_whose_workflow_does_not_block_it_completes() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
-    let real = workflow(a, h1.personal_group).await;
+    let admin = support::principal(a, "t-admin").await;
+    let team = support::team_group(a, &admin, &[(h1.agent, "writer")]).await;
+    let other = support::principal(a, "other").await;
     for (visibility, named, edges) in [
-        (Visibility::Public, real, 1_i64),
+        (
+            Visibility::Public,
+            workflow(a, other.personal_group, "public").await,
+            1_i64,
+        ),
+        (Visibility::Public, workflow(a, team, "group").await, 1),
         (Visibility::Group, Uuid::now_v7(), 0),
     ] {
         let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
