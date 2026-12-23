@@ -2713,6 +2713,98 @@ async fn a_synthesis_is_composed_with_its_prerequisites_text() {
     assert!(!prompts[0].contains("the team only text"));
 }
 
+/// A synthesis of `owner`'s with this `status` and `narrative`, and no job.
+async fn prior(
+    a: &PgPool,
+    owner: &Principal,
+    status: &str,
+    query: &str,
+    narrative: Option<&str>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, \
+             clustering_method, llm_provider, llm_model, content_hash, visibility, \
+             owner_group_id, narrative, completed_at) \
+         VALUES ($1, $2, $3, $4::text, '{}'::jsonb, 'signed_louvain', 'p', 'm', \
+                 decode(repeat('00', 32), 'hex'), 'public', $5, $6, \
+                 CASE WHEN $4::text = 'complete' THEN now() END)",
+    )
+    .bind(id)
+    .bind(query)
+    .bind(owner.agent)
+    .bind(status)
+    .bind(owner.personal_group)
+    .bind(narrative)
+    .execute(a)
+    .await
+    .expect("an earlier synthesis");
+    id
+}
+
+/// A PUBLIC synthesis says it is composed of those prerequisites whose text its
+/// narrative was composed with, and of no other: one that failed and one that
+/// was rejected get no `COMPOSED_OF` edge, in the outbox or in the kernel. The
+/// row still names all three (the publishability checks read them there).
+/// Kills: the edges planned from every prerequisite of the row.
+#[tokio::test]
+async fn only_prerequisites_whose_text_was_used_get_a_composed_of_edge() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let failed = prior(a, &h1, "failed", "q-failed", None).await;
+    let rejected = prior(a, &h1, "rejected", "q-rejected", None).await;
+    let used = prior(a, &h1, "complete", "q-used", Some("used text")).await;
+    let pre = vec![failed, rejected, used];
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = $2 WHERE id = $1")
+        .bind(s)
+        .bind(&pre)
+        .execute(a)
+        .await
+        .expect("prerequisites");
+    let composed = Arc::new(Mutex::new(vec![]));
+    let w = worker(
+        &db,
+        Arc::new(ComposeCapture {
+            inner: valid_llm(&db, s),
+            composed: composed.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let prompt = composed.lock().unwrap().join("\n");
+    assert!(prompt.contains("used text"), "{prompt}");
+    assert!(
+        !prompt.contains("q-rejected") && !prompt.contains("q-failed"),
+        "{prompt}"
+    );
+    let planned: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM synthesis_provo_edges \
+          WHERE synthesis_id = $1 AND predicate = 'COMPOSED_OF'",
+    )
+    .bind(s)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(planned, vec![used]);
+    let in_kernel: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM edges WHERE source_id = $1 AND target_id = ANY ($2)",
+    )
+    .bind(s)
+    .bind(&pre)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(in_kernel, vec![used]);
+    let on_row: Vec<Uuid> =
+        sqlx::query_scalar("SELECT unnest(prereq_synthesis_ids) FROM syntheses WHERE id = $1")
+            .bind(s)
+            .fetch_all(a)
+            .await
+            .unwrap();
+    assert_eq!(on_row, pre);
+}
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database
 /// forced the principal at insert for app sessions; here a privileged

@@ -600,16 +600,16 @@ impl SynthesisRepository {
         Ok(())
     }
 
-    /// The `(query, narrative)` of synthesis `id`'s prerequisites that are
+    /// The `(id, query, narrative)` of synthesis `id`'s prerequisites that are
     /// complete, in the order the row names them, for the compose stage. The
     /// audience rule is the seed filter's: a public synthesis gets public
     /// prerequisites only, a group synthesis also those of its own owner group.
     pub async fn prerequisite_narratives<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
-    ) -> Result<Vec<(String, String)>, DbError> {
+    ) -> Result<Vec<(Uuid, String, String)>, DbError> {
         Ok(sqlx::query_as(
-            "SELECT p.query, p.narrative
+            "SELECT p.id, p.query, p.narrative
                FROM syntheses s
               CROSS JOIN LATERAL unnest(s.prereq_synthesis_ids) WITH ORDINALITY AS x(id, ord)
                JOIN syntheses p ON p.id = x.id

@@ -2330,9 +2330,10 @@ async fn synthesis_events_are_published_for_public_syntheses_only() {
 /// E1d review R10: stage 6 plans its prerequisite (`COMPOSED_OF`) edges from
 /// the synthesis ROW, the source every publishability check reads, not from
 /// the job payload: a prerequisite named only in the payload gets no edge,
-/// the row's gets one. Kills: planning from `payload.prereq_synthesis_ids`
+/// the row's gets one, provided its text was given to the composer: one with
+/// no result gets none. Kills: planning from `payload.prereq_synthesis_ids`
 /// (a payload that disagrees with the row would publish an edge to an input
-/// the checks never saw).
+/// the checks never saw), planning every prerequisite of the row.
 #[tokio::test]
 async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     let pool = connect().await;
@@ -2340,8 +2341,19 @@ async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     insert_synthesis_row(&pool, synthesis_id, "origami").await;
     let on_row = Uuid::now_v7();
     insert_synthesis_row(&pool, on_row, "row prerequisite").await;
-    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = ARRAY[$2]::uuid[] WHERE id = $1")
+    sqlx::query(
+        "UPDATE syntheses SET status = 'complete', narrative = 'n', completed_at = now() \
+          WHERE id = $1",
+    )
+    .bind(on_row)
+    .execute(&pool)
+    .await
+    .expect("the prerequisite's result");
+    let without_result = Uuid::now_v7();
+    insert_synthesis_row(&pool, without_result, "no result").await;
+    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = ARRAY[$2, $3]::uuid[] WHERE id = $1")
         .bind(synthesis_id)
+        .bind(without_result)
         .bind(on_row)
         .execute(&pool)
         .await
@@ -2382,6 +2394,7 @@ async fn stage6_plans_prerequisite_edges_from_the_row_not_the_payload() {
     assert_eq!(targets, vec![on_row]);
     cleanup(&pool, synthesis_id).await;
     cleanup(&pool, on_row).await;
+    cleanup(&pool, without_result).await;
 }
 
 // `UncitedNarrationLlm` answers every Stage 4 narrate prompt with a summary

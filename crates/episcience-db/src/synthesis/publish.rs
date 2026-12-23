@@ -6,8 +6,9 @@
 //!
 //! 1. **Plans** PROV-O provenance edges (`stage6_plan_edges_conn`) — one
 //!    `WAS_DERIVED_FROM` per cited claim, one `REFINES` for the parent
-//!    synthesis (if any), one `COMPOSED_OF` per prerequisite synthesis, and
-//!    one `ATTRIBUTED_TO` for the owning agent. Rows go into
+//!    synthesis (if any), one `COMPOSED_OF` per prerequisite synthesis whose
+//!    text the narrative was composed with, and one `ATTRIBUTED_TO` for the
+//!    owning agent. Rows go into
 //!    `synthesis_provo_edges` with `written_at IS NULL`.
 //!
 //! 2. **Embeds** the narrative head ([`narrative_head`]) — first paragraph or
@@ -71,8 +72,8 @@ pub const MAX_EMBEDDING_BATCH: usize = 500;
 ///   (`target_kind = "claim"`)
 /// - optional `REFINES` to `parent_synthesis_id`
 ///   (`target_kind = "synthesis"`)
-/// - one `COMPOSED_OF` per element of `prereq_synthesis_ids`
-///   (`target_kind = "synthesis"`)
+/// - one `COMPOSED_OF` per element of `used_prereq_ids`, the prerequisites
+///   whose text the narrative was composed with (`target_kind = "synthesis"`)
 /// - one `ATTRIBUTED_TO` to `owner_agent_id`
 ///   (`target_kind = "agent"`)
 /// - optional `REFINES` to `workflow_run_id`
@@ -87,11 +88,11 @@ pub async fn stage6_plan_edges_conn(
     synthesis_id: Uuid,
     cited_claim_ids: &[Uuid],
     parent_synthesis_id: Option<Uuid>,
-    prereq_synthesis_ids: &[Uuid],
+    used_prereq_ids: &[Uuid],
     owner_agent_id: Uuid,
     workflow_run_id: Option<Uuid>,
 ) -> Result<(), SynthesisError> {
-    let mut edges = Vec::with_capacity(cited_claim_ids.len() + prereq_synthesis_ids.len() + 3);
+    let mut edges = Vec::with_capacity(cited_claim_ids.len() + used_prereq_ids.len() + 3);
     for &claim_id in cited_claim_ids {
         edges.push(ProvenanceEdge {
             predicate: "WAS_DERIVED_FROM".into(),
@@ -106,7 +107,7 @@ pub async fn stage6_plan_edges_conn(
             target_id: parent,
         });
     }
-    for &prereq in prereq_synthesis_ids {
+    for &prereq in used_prereq_ids {
         edges.push(ProvenanceEdge {
             predicate: "COMPOSED_OF".into(),
             target_kind: "synthesis".into(),

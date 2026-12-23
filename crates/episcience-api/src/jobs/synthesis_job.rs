@@ -953,28 +953,29 @@ impl SynthesisJobHandler {
         }
 
         // 10. Stage 7 — Publish.
-        // 10a. Plan provo edges. The parent and prerequisites come from the
-        //      ROW, the same source every publishability check reads, never
-        //      the payload.
+        // 10a. Plan provo edges. The parent comes from the ROW, the same
+        //      source every publishability check reads, never the payload, and
+        //      so do the prerequisites: those of the row's whose text stage 5
+        //      was given. The checks still read all of them.
         let cited: Vec<Uuid> = clusters
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
+        let used_prereqs: Vec<Uuid> = prerequisites.iter().map(|(id, _, _)| *id).collect();
         {
             let mut tx = begin_live(session, synthesis_id).await?;
-            let (row_parent, row_prereqs) = sqlx::query_as::<_, (Option<Uuid>, Option<Vec<Uuid>>)>(
-                "SELECT parent_synthesis_id, prereq_synthesis_ids FROM syntheses WHERE id = $1",
-            )
-            .bind(synthesis_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let row_parent: Option<Uuid> =
+                sqlx::query_scalar("SELECT parent_synthesis_id FROM syntheses WHERE id = $1")
+                    .bind(synthesis_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             publish::stage6_plan_edges_conn(
                 &mut tx,
                 synthesis_id,
                 &cited,
                 row_parent,
-                row_prereqs.as_deref().unwrap_or(&[]),
+                &used_prereqs,
                 acting,
                 workflow_run_id,
             )
