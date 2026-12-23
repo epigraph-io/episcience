@@ -24,6 +24,8 @@ thiserror.workspace = true
 async-trait.workspace = true
 sqlx.workspace = true
 regex.workspace = true
+# Finds the links of a narrative (`synthesis::links`).
+pulldown-cmark = { version = "0.12", default-features = false }
 hex = "0.4"
 
 [dev-dependencies]
