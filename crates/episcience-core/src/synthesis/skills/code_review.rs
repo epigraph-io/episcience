@@ -133,6 +133,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a],
+            sources: &[],
         };
         match s.verify(&ctx).await {
             VerificationOutcome::Accept { .. } => {}
@@ -154,6 +155,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a],
+            sources: &[],
         };
         match s.verify(&ctx).await {
             VerificationOutcome::Reject {
@@ -187,6 +189,7 @@ mod tests {
                         query: "q",
                         narrative,
                         cluster_member_ids: &[a],
+                        sources: &[],
                     };
                     let got = s.verify(&ctx).await;
                     assert_eq!(
@@ -220,6 +223,7 @@ mod tests {
             query: "q",
             narrative: &narrative,
             cluster_member_ids: &[a, b],
+            sources: &[],
         };
         match s.verify(&ctx).await {
             VerificationOutcome::Reject {

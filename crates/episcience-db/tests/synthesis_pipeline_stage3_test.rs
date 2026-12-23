@@ -119,7 +119,7 @@ async fn stage3(
     snapshot: &SubgraphSnapshot,
     edges: &[(Uuid, Uuid, EdgeType)],
 ) -> Result<Vec<Cluster>, SynthesisError> {
-    let clusters = pipeline::stage3_plan(synthesis_id, snapshot, edges);
+    let clusters = pipeline::stage3_plan(synthesis_id, snapshot, edges, &Default::default());
     let mut tx = pool
         .begin()
         .await

@@ -656,3 +656,45 @@ fn t_h1_every_binary_refuses_a_retired_service_variable() {
         assert!(!out.output.contains(CONNECT_LINE), "{}", out.output);
     }
 }
+
+/// The worker refuses to start, before it reaches the database, when
+/// `EPISCIENCE_CLAUDE_WORKDIR` names no safe directory: one message with the
+/// variable and what is wrong. A good directory, and an empty value, pass.
+#[test]
+fn the_worker_refuses_an_unsafe_claude_workdir() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = tempfile::tempdir().expect("base");
+    let mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(base.path(), mode).expect("chmod");
+    };
+    let file = base.path().join("file");
+    std::fs::write(&file, "").expect("file");
+    let absent = base.path().join("absent");
+    let start = |dir: &OsStr| {
+        let dsn = episcience_api::config::WORKER_DATABASE_URL_VAR;
+        let envs = [
+            (dsn, OsStr::new(DEAD_DB)),
+            ("EPISCIENCE_CLAUDE_WORKDIR", dir),
+        ];
+        run_with(WORKER_BIN, &[], false, &envs)
+    };
+    for (dir, open, want) in [
+        (base.path(), 0o777, "is writable by its group or by others"),
+        (absent.as_path(), 0o700, "cannot open"),
+        (file.as_path(), 0o700, "is not a directory"),
+    ] {
+        mode(open);
+        let out = start(dir.as_os_str());
+        assert_eq!(out.success, Some(false), "{want}:\n{}", out.output);
+        let named = out.output.matches("EPISCIENCE_CLAUDE_WORKDIR").count();
+        assert_eq!(named, 1, "{}", out.output);
+        assert!(out.output.contains(want), "{want}:\n{}", out.output);
+        assert!(!out.output.contains(CONNECT_LINE), "{}", out.output);
+    }
+    mode(0o700);
+    for dir in [base.path().as_os_str(), OsStr::new("")] {
+        let out = start(dir);
+        assert!(out.output.contains(CONNECT_LINE), "{}", out.output);
+    }
+}

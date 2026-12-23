@@ -2,6 +2,7 @@
 
 pub mod clustering;
 pub mod errors;
+pub mod links;
 #[cfg(feature = "test-utils")]
 pub mod mock_llm;
 pub mod novelty;
@@ -19,15 +20,14 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// The longest query a synthesis may carry, in bytes. The compose call sends
-/// the query with every cluster summary as one process argument, which Linux
-/// caps at 128 KiB; the narration calls do not carry it, so an oversize query
-/// would fail only after they were all paid for.
+/// The longest query a synthesis may carry, in bytes. Only the
+/// compose call carries it, with every cluster summary, so one too long for the
+/// model would fail after all the narration calls were paid for.
 pub const MAX_QUERY_BYTES: usize = 16 * 1024;
 
 /// The longest query the pipeline runs, in bytes: one stored before
 /// [`MAX_QUERY_BYTES`] was enforced, or inherited from such a synthesis, still
-/// leaves the compose call half its argument for the summaries.
+/// leaves room in the compose call for the summaries.
 pub const MAX_STORED_QUERY_BYTES: usize = 64 * 1024;
 
 /// Refuse a query over `limit` bytes.

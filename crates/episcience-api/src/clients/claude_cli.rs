@@ -2,7 +2,7 @@
 //!
 //! Mirrors the epiclaw-host convention (`src/host/oauth.rs`,
 //! `bridge-dev/orchestrate.py`): shell out to the Claude Code CLI with
-//! `claude -p <prompt> --output-format json` rather than calling
+//! `claude -p --output-format json`, the prompt on its stdin, rather than calling
 //! `api.anthropic.com` directly. The CLI authenticates via the ambient
 //! `~/.claude/.credentials.json` and **self-refreshes** the OAuth token on each
 //! invocation (only `claude -p` rotates the token), so no `ANTHROPIC_API_KEY`,
@@ -53,13 +53,17 @@
 //!
 //! The child is isolated in code, not by deploy configuration: no built-in
 //! tools, no user-level settings, no MCP servers, no file reads (see
-//! `ISOLATION_ARGS`), and a private, empty, per-call working directory.
+//! `ISOLATION_ARGS`), no `CLAUDE.md` memory files, and a private, empty,
+//! per-call working directory. The prompt goes to the child's stdin: any local
+//! user can read a process's arguments, and the prompt carries claim text.
 
 use async_trait::async_trait;
 use epigraph_interfaces::{LlmError, LlmProvider};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::clients::workdir::{safe_workdir, WORKDIR_VAR};
 use crate::providers::model_or_default;
 
 /// Default wall-clock cap for a single `claude -p` call. Compose prompts carry
@@ -83,6 +87,9 @@ const CLI_MAX_RETRIES: &str = "3";
 ///   claude.ai connectors included.
 /// - `--settings` with a `Read` deny rule for every path: the child never needs
 ///   a local file, and `--tools ""` alone does not guarantee that it opens none.
+///   It also keeps out the `CLAUDE.md` files of the directories above the
+///   working directory (measured on 2.1.354), which [`NO_MEMORY_FILES`] turns
+///   off by name.
 const ISOLATION_ARGS: &[&str] = &[
     "--setting-sources",
     "project,local",
@@ -90,6 +97,9 @@ const ISOLATION_ARGS: &[&str] = &[
     "--settings",
     r#"{"permissions":{"deny":["Read"]}}"#,
 ];
+
+/// The CLI's switch for loading no `CLAUDE.md` or rules file from any directory.
+const NO_MEMORY_FILES: (&str, &str) = ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1");
 
 /// Stable prefix of the [`LlmError::Refusal`] message for a call a safety
 /// classifier stopped; the rest of the message names the signal that fired.
@@ -108,6 +118,9 @@ pub struct ClaudeCliProvider {
     model: String,
     /// Per-call timeout.
     timeout: Duration,
+    /// Where the per-call working directories are made; `None` is the
+    /// system's temporary directory.
+    workdir: Option<std::path::PathBuf>,
 }
 
 impl ClaudeCliProvider {
@@ -116,6 +129,10 @@ impl ClaudeCliProvider {
     /// - `EPISCIENCE_LLM_MODEL` — `--model` selector (default
     ///   [`DEFAULT_LLM_MODEL`](crate::providers::DEFAULT_LLM_MODEL))
     /// - `EPISCIENCE_CLAUDE_TIMEOUT_SECS` — per-call timeout (default 180)
+    /// - `EPISCIENCE_CLAUDE_WORKDIR` — an existing directory for the per-call
+    ///   working directories (default: the system's temporary directory). Each
+    ///   call checks that it is safe ([`crate::clients::workdir`]), as the
+    ///   worker does at its start
     ///
     /// An empty value counts as unset.
     pub fn from_env() -> Self {
@@ -135,10 +152,12 @@ impl ClaudeCliProvider {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(DEFAULT_TIMEOUT_SECS),
             ),
+            workdir: var(WORKDIR_VAR).filter(|s| !s.is_empty()).map(Into::into),
         }
     }
 
-    /// The `claude` argv for one completion.
+    /// The `claude` argv for one completion. It never holds the prompt, which
+    /// `run` writes to the child's stdin.
     ///
     /// With `schema`, adds `--json-schema <schema>` so the CLI enforces the
     /// answer's shape. Kept pure so the isolation contract is unit-testable.
@@ -148,10 +167,9 @@ impl ClaudeCliProvider {
     /// user the worker runs as. [`ISOLATION_ARGS`] closes that: it is appended
     /// last and unconditionally, so no configuration (the `--model` selector
     /// included) can drop it.
-    fn build_args(prompt: &str, model: &str, schema: Option<&serde_json::Value>) -> Vec<String> {
+    fn build_args(model: &str, schema: Option<&serde_json::Value>) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "-p".into(),
-            prompt.into(),
             "--output-format".into(),
             "json".into(),
             "--tools".into(),
@@ -617,27 +635,51 @@ impl ClaudeCliProvider {
         // (0o775 under a 002 umask): ask for owner-only explicitly.
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-        let workdir = builder.tempdir().map_err(|e| LlmError::RequestFailed {
+        let workdir = match &self.workdir {
+            // Its state can have changed since the worker started.
+            Some(dir) => builder.tempdir_in(
+                safe_workdir(dir).map_err(|message| LlmError::RequestFailed { message })?,
+            ),
+            None => builder.tempdir(),
+        }
+        .map_err(|e| LlmError::RequestFailed {
             message: format!("failed to create a private working directory for claude -p: {e}"),
         })?;
         // Resolved before the child's cwd moves to `workdir` (see `spawn_path`).
         let mut cmd = Command::new(spawn_path(&self.binary));
-        cmd.args(Self::build_args(prompt, &self.model, schema));
+        cmd.args(Self::build_args(&self.model, schema));
         cmd.current_dir(workdir.path());
         cmd.env("CLAUDE_CODE_MAX_RETRIES", CLI_MAX_RETRIES);
-        // Never let the CLI block on an interactive stdin prompt.
-        cmd.stdin(std::process::Stdio::null());
-        // On timeout the `output()` future is dropped: kill the child with it,
+        cmd.env(NO_MEMORY_FILES.0, NO_MEMORY_FILES.1);
+        cmd.stdin(std::process::Stdio::piped());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+        // On timeout the call's future is dropped: kill the child with it,
         // so it neither keeps spending quota nor outlives `workdir`.
         cmd.kill_on_drop(true);
 
-        let output = tokio::time::timeout(self.timeout, cmd.output())
+        let call = async {
+            let mut child = cmd.spawn()?;
+            let mut stdin = child.stdin.take().expect("stdin is piped");
+            // Written while the output is read, so neither pipe can fill up and
+            // stall the other; closed after it, so the CLI sees the end. A
+            // child that exits without reading it all says why in its output.
+            let write = async move {
+                match stdin.write_all(prompt.as_bytes()).await {
+                    Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e),
+                    _ => Ok(()),
+                }
+            };
+            let (written, output) = tokio::join!(write, child.wait_with_output());
+            written.and(output)
+        };
+        let output = tokio::time::timeout(self.timeout, call)
             .await
             .map_err(|_| LlmError::RequestFailed {
                 message: format!("claude -p timed out after {}s", self.timeout.as_secs()),
             })?
             .map_err(|e| LlmError::RequestFailed {
-                message: format!("failed to spawn `{}`: {e}", self.binary),
+                message: format!("failed to run `{}`: {e}", self.binary),
             })?;
 
         if !output.status.success() {
@@ -1720,6 +1762,8 @@ mod tests {
     #[cfg(unix)]
     struct Spawned {
         argv: Vec<String>,
+        stdin: String,
+        memory_files_off: String,
         cwd: std::path::PathBuf,
         cwd_mode: String,
     }
@@ -1738,6 +1782,7 @@ mod tests {
             binary: binary.to_string(),
             model: model.to_string(),
             timeout: Duration::from_secs(30),
+            workdir: None,
         }
     }
 
@@ -1756,6 +1801,8 @@ mod tests {
             &format!(
                 "#!/bin/sh\n\
                  for a in \"$@\"; do printf '%s\\0' \"$a\"; done > '{out}/argv'\n\
+                 cat > '{out}/stdin'\n\
+                 printf %s \"$CLAUDE_CODE_DISABLE_CLAUDE_MDS\" > '{out}/nomem'\n\
                  pwd -P > '{out}/cwd'\n\
                  stat -c %a . > '{out}/mode'\n\
                  printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{{\\\"ok\\\":true}}\"}}'\n"
@@ -1792,8 +1839,11 @@ mod tests {
             .expect("mode recorded")
             .trim()
             .to_string();
+        let read = |name: &str| std::fs::read_to_string(rec.path().join(name)).expect(name);
         Spawned {
             argv,
+            stdin: read("stdin"),
+            memory_files_off: read("nomem"),
             cwd,
             cwd_mode,
         }
@@ -1997,6 +2047,182 @@ mod tests {
         );
     }
 
+    /// The prompt reaches the child on stdin and stands in no argument, which
+    /// any local user could read; the child is told to load no memory file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_prompt_is_on_stdin_and_in_no_argument() {
+        let schema = serde_json::json!({"type": "object"});
+        for schema in [None, Some(&schema)] {
+            let s = spawn_recorded_with(|bin| test_provider(bin, "m"), schema).await;
+            assert_eq!(s.stdin, "Summarize these claims.");
+            assert!(
+                !s.argv.iter().any(|a| a.contains("Summarize")),
+                "argv: {:?}",
+                s.argv
+            );
+            assert_eq!(s.memory_files_off, "1");
+        }
+    }
+
+    /// A prompt larger than a pipe's buffer, to a child that writes as much
+    /// before it reads: neither side may wait for the other.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_large_prompt_and_a_large_output_do_not_deadlock() {
+        let dir = tempfile::tempdir().expect("fake dir");
+        let script = dir.path().join("fake-claude");
+        write_fake_claude(
+            &script,
+            "#!/bin/sh\nhead -c 300000 /dev/zero | tr '\\0' x\necho\nn=$(wc -c)\n\
+             printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"[%d]\"}\\n' $n\n",
+        );
+        let v = test_provider(&script.display().to_string(), "m")
+            .complete_json(&"p".repeat(300_000))
+            .await
+            .expect("an answer");
+        assert_eq!(v, serde_json::json!([300_000]));
+    }
+
+    /// `EPISCIENCE_CLAUDE_WORKDIR` holds the per-call directory. One that is
+    /// gone, or that others can write to since the worker started, fails the
+    /// call before the CLI runs, with no other directory in its place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_working_directory_is_made_in_the_configured_one() {
+        let base = tempfile::tempdir().expect("base");
+        let chmod = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(base.path(), mode).unwrap();
+        };
+        chmod(0o700);
+        let dir = base.path().canonicalize().unwrap().display().to_string();
+        let make = |bin: &str, workdir: &str| {
+            ClaudeCliProvider::from_lookup(|name| match name {
+                "EPISCIENCE_CLAUDE_BIN" => Some(bin.to_string()),
+                "EPISCIENCE_CLAUDE_WORKDIR" => Some(workdir.to_string()),
+                _ => None,
+            })
+        };
+        let s = spawn_recorded_with(|bin| make(bin, &dir), None).await;
+        assert_eq!(s.cwd.parent(), Some(std::path::Path::new(&dir)));
+        assert_eq!(s.cwd_mode, "700");
+        let err = make("true", &format!("{dir}/absent"))
+            .complete_json("q")
+            .await
+            .expect_err("no such directory");
+        assert!(err.to_string().contains(WORKDIR_VAR), "{err}");
+
+        let ran = tempfile::tempdir().expect("marker dir");
+        let (script, marker) = (ran.path().join("fake-claude"), ran.path().join("ran"));
+        write_fake_claude(
+            &script,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\necho '{}'\n",
+                marker.display(),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"[1]"}"#
+            ),
+        );
+        let provider = make(&script.display().to_string(), &dir);
+        chmod(0o777);
+        let err = provider.complete_json("q").await.expect_err("unsafe now");
+        assert!(err.to_string().contains("writable by its group"), "{err}");
+        assert!(!marker.exists(), "the CLI did not run");
+        chmod(0o700);
+        provider.complete_json("q").await.expect("safe again");
+        assert!(marker.exists());
+        assert_eq!(make("true", "").workdir, None, "empty counts as unset");
+    }
+
+    /// The REAL CLI, run exactly as in production but against a local server
+    /// standing in for the API (no model call, no credential): memory files
+    /// planted above the working directory do not reach the request, the
+    /// prompt does. Needs `claude` on `PATH`:
+    /// `cargo test -p episcience-api --lib real_cli -- --ignored`.
+    /// Set `EPISCIENCE_CANARY_DIR` to a directory outside the system's
+    /// temporary one: the CLI (2.1.354) loads no memory file below that, so a
+    /// canary there would prove nothing. Only root or the test's user may be
+    /// able to write to it and to every directory above it.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "needs the real claude CLI on PATH"]
+    async fn real_cli_sends_no_memory_file_planted_above_its_working_directory() {
+        use std::io::{Read, Write};
+        let base = std::env::var("EPISCIENCE_CANARY_DIR").expect("EPISCIENCE_CANARY_DIR");
+        let base = tempfile::tempdir_in(base).expect("canary dir");
+        let root = base.path();
+        std::fs::create_dir_all(root.join("work/.claude/rules")).unwrap();
+        std::fs::create_dir(root.join("home")).unwrap();
+        for dir in [root, &root.join("work")] {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(dir, mode).unwrap();
+        }
+        for file in [
+            "home/CLAUDE.md",
+            "work/CLAUDE.md",
+            "work/CLAUDE.local.md",
+            "work/.claude/CLAUDE.md",
+            "work/.claude/rules/r.md",
+        ] {
+            std::fs::write(root.join(file), "PLANTED-CANARY\n").unwrap();
+        }
+
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut stream = stream.unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let (mut request, mut buf) = (Vec::new(), [0; 65536]);
+                while let Ok(n @ 1..) = stream.read(&mut buf) {
+                    request.extend_from_slice(&buf[..n]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&request));
+                let body =
+                    r#"{"type":"error","error":{"type":"invalid_request_error","message":"stop"}}"#;
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        // `exec` keeps the argv and the working directory `run` sets.
+        let real = std::process::Command::new("sh")
+            .args(["-c", "command -v claude"])
+            .output()
+            .unwrap();
+        let real = String::from_utf8(real.stdout).unwrap();
+        let wrapper = root.join("claude");
+        write_fake_claude(
+            &wrapper,
+            &format!(
+                "#!/bin/sh\nunset ANTHROPIC_AUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN\n\
+                 export HOME='{home}' CLAUDE_CONFIG_DIR='{home}' ANTHROPIC_API_KEY=not-a-key \
+                 ANTHROPIC_BASE_URL='http://{addr}' CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1\n\
+                 exec '{}' \"$@\"\n",
+                real.trim(),
+                home = root.join("home").display(),
+            ),
+        );
+        let mut p = test_provider(&wrapper.display().to_string(), "claude-sonnet-5-6");
+        p.workdir = Some(root.join("work"));
+        p.complete_json("PROMPT-CANARY")
+            .await
+            .expect_err("the stand-in refuses every request");
+        let seen = seen.lock().unwrap();
+        assert!(seen.contains("PROMPT-CANARY"), "the CLI sent no prompt");
+        assert!(!seen.contains("PLANTED-CANARY"), "a planted file was sent");
+    }
+
     /// A relative `EPISCIENCE_CLAUDE_BIN` with a directory part (`bin/claude`)
     /// names a file relative to the service's working directory: that is
     /// where `is_active` looks for it, so the spawn must find the same file,
@@ -2025,6 +2251,7 @@ mod tests {
             binary: relative.clone(),
             model: "m".to_string(),
             timeout: Duration::from_secs(30),
+            workdir: None,
         };
         assert!(
             provider.is_active(),
@@ -2055,6 +2282,7 @@ mod tests {
             binary: script.display().to_string(),
             model: "m".to_string(),
             timeout: Duration::from_secs(1),
+            workdir: None,
         };
         let err = provider
             .complete_json("Summarize these claims.")
@@ -2398,7 +2626,7 @@ mod tests {
         write_fake_claude(
             &script,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in\n  *job-a*) sleep 0.4; cat '{d}/a' ;;\n  *) cat '{d}/b' ;;\nesac\n",
+                "#!/bin/sh\ncase \"$(cat)\" in\n  *job-a*) sleep 0.4; cat '{d}/a' ;;\n  *) cat '{d}/b' ;;\nesac\n",
                 d = dir.display()
             ),
         );

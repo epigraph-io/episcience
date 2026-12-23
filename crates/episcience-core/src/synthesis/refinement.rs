@@ -90,6 +90,11 @@ impl RefinedSkill {
                 "the narrative cited claim {claim_id}, which is in none of the clusters; \
                  add no citation of your own"
             ),
+            // Not the token: it is text the model wrote.
+            VerificationReason::AbbreviatedCitation { claim_id, .. } => {
+                let of = claim_id.map_or_else(String::new, |id| format!(" of claim {id}"));
+                format!("the narrative shortened the id{of}; write an id in full or not at all")
+            }
             VerificationReason::KernelContradiction { claim_id } => {
                 format!("the narrative contradicted the established claim {claim_id}")
             }
@@ -257,11 +262,30 @@ mod tests {
             query: "q",
             narrative: "cites nothing",
             cluster_member_ids: &[id],
+            sources: &[],
         };
         assert!(matches!(
             refined.verify(&ctx).await,
             VerificationOutcome::Accept { .. }
         ));
+
+        for claim_id in [Some(id), None] {
+            let token = "1a2b3c4d".to_string();
+            let reason = VerificationReason::AbbreviatedCitation { token, claim_id };
+            let refined = RefinedSkill::new(Arc::new(Strict), &reason);
+            let composition = refined.section(SynthesisStage::Composition).unwrap();
+            assert!(composition.contains("shortened"), "{composition}");
+            assert_eq!(
+                composition.contains(&id.to_string()),
+                claim_id.is_some(),
+                "{composition}"
+            );
+            assert!(!composition.contains("1a2b3c4d"), "{composition}");
+            assert_eq!(
+                refined.section(SynthesisStage::Narration),
+                Some("own narration")
+            );
+        }
 
         let refined = RefinedSkill::new(
             Arc::new(Strict),

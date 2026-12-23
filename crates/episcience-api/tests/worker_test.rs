@@ -3032,10 +3032,12 @@ async fn a_refinement_runs_with_other_settings_and_the_rejection_reason() {
     }
     assert_eq!(ran, [(1, 50.0), (2, 40.0), (3, 32.0)]);
     let composes = llm.composes.lock().unwrap();
-    assert_eq!(composes.len(), 3);
+    // Two per run: stage 5 asks once more for a draft with a foreign citation.
+    assert_eq!(composes.len(), 6);
     let told = |p: &String| p.contains("rejected") && p.contains(&OUTSIDE_CITATION.to_string());
-    assert!(!told(&composes[0]), "{}", composes[0]);
-    assert!(told(&composes[1]) && told(&composes[2]), "{}", composes[1]);
+    for (n, prompt) in composes.iter().enumerate() {
+        assert_eq!(told(prompt), n >= 2, "{n}: {prompt}");
+    }
 }
 
 /// A config queued before submission checked it runs with every field that can
@@ -3424,6 +3426,8 @@ async fn a_retry_that_keeps_failing_transiently_leaves_the_job_running() {
 struct ComposeCapture {
     inner: Arc<dyn LlmProvider>,
     composed: Arc<Mutex<Vec<String>>>,
+    /// What the composed narrative ends with.
+    adds: &'static str,
 }
 
 #[async_trait]
@@ -3440,6 +3444,10 @@ impl LlmProvider for ComposeCapture {
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
         if prompt.contains("{{CLUSTER_") {
             self.composed.lock().unwrap().push(prompt.to_string());
+            let mut answer = self.inner.complete_json(prompt).await?;
+            let narrative = answer["narrative"].as_str().expect("a narrative");
+            answer["narrative"] = format!("{narrative}{}", self.adds).into();
+            return Ok(answer);
         }
         self.inner.complete_json(prompt).await
     }
@@ -3573,8 +3581,9 @@ async fn a_worker_that_lost_its_claim_drops_the_run() {
 /// A synthesis with prerequisites is composed with the text of those that
 /// completed, and only those its own readers may see: its owner group's one is
 /// in the compose prompt, one of another group is not, and neither is one that
-/// failed. Kills: the prerequisites not handed to the composer, the audience
-/// rule dropped from the read.
+/// failed. A lot number from it is accepted in brackets, by stage 6 too. Kills:
+/// the prerequisites not handed to the composer or to the citation checks, the
+/// audience rule dropped from the read.
 #[tokio::test]
 async fn a_synthesis_is_composed_with_its_prerequisites_text() {
     let db = TestDb::fresh().await;
@@ -3583,7 +3592,10 @@ async fn a_synthesis_is_composed_with_its_prerequisites_text() {
     let team = support::team_group(a, &h1, &[]).await;
     let mut pre = vec![];
     for (group, narrative) in [
-        (h1.personal_group, Some("the crease pattern folds flat")),
+        (
+            h1.personal_group,
+            Some("the crease pattern folds flat, lot 1a2b3c4d"),
+        ),
         (team, Some("the team only text")),
         (h1.personal_group, None),
     ] {
@@ -3642,6 +3654,7 @@ async fn a_synthesis_is_composed_with_its_prerequisites_text() {
         Arc::new(ComposeCapture {
             inner: valid_llm(&db, s),
             composed: composed.clone(),
+            adds: "Lot [1a2b3c4d].",
         }),
     )
     .await;
@@ -3655,6 +3668,7 @@ async fn a_synthesis_is_composed_with_its_prerequisites_text() {
     );
     assert!(prompts[0].contains("an earlier question"));
     assert!(!prompts[0].contains("the team only text"));
+    assert_eq!(status(a, s).await.0, "complete");
 }
 
 /// A synthesis of `owner`'s with this `status` and `narrative`, and no job.
@@ -3713,6 +3727,7 @@ async fn only_prerequisites_whose_text_was_used_get_a_composed_of_edge() {
         Arc::new(ComposeCapture {
             inner: valid_llm(&db, s),
             composed: composed.clone(),
+            adds: "",
         }),
     )
     .await;

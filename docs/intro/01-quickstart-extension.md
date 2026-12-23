@@ -112,7 +112,7 @@ Notes on the env vars above:
   (`EPIGRAPH_CLIENT_ID`, `EPIGRAPH_CLIENT_SECRET`, `EPIGRAPH_SERVICE_TOKEN`, `EPIGRAPH_SERVICE_AGENT_ID`)
   make every binary refuse to start; `EPIGRAPH_API_URL` is no longer read.
 
-The server also accepts `EPISCIENCE_BLOB_DIR` (default `/var/lib/episcience/blobs`), `EPISCIENCE_MAX_UPLOAD_BYTES` (default 100 MB) and `EPISCIENCE_EMBED_MODE=openai` + `OPENAI_API_KEY` (defaults to a mock embedder, for its search route). The worker takes the model settings: `EPISCIENCE_LLM_MODE=claude_cli` with a signed-in `claude` CLI (defaults to a mock LLM; the `anthropic` mode cannot read the default model's answers until the kernel pin includes the client fix, see `docs/deploy.md`) and the same embedder variables. For the verification step below, the mock LLM and mock embedder are fine — no third-party API keys needed on the episcience side.
+The server also accepts `EPISCIENCE_BLOB_DIR` (default `/var/lib/episcience/blobs`), `EPISCIENCE_MAX_UPLOAD_BYTES` (default 100 MB) and `EPISCIENCE_EMBED_MODE=openai` + `OPENAI_API_KEY` (defaults to a mock embedder, for its search route). The worker takes the model settings: `EPISCIENCE_LLM_MODE=claude_cli` with a signed-in `claude` CLI (defaults to a mock LLM; the `anthropic` mode cannot read the default model's answers until the kernel pin includes the client fix, see `docs/deploy.md`), optionally `EPISCIENCE_CLAUDE_WORKDIR`, a private directory for the CLI's calls that no other user can write to, and the same embedder variables. For the verification step below, the mock LLM and mock embedder are fine — no third-party API keys needed on the episcience side.
 
 ## Step 5 — Reach the MCP server through the EpiGraph gateway
 

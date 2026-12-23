@@ -2480,7 +2480,7 @@ const OUTSIDE_CITATION: Uuid = Uuid::from_u128(0x0bad0bad_0bad_4bad_8bad_0bad0ba
 // `RejectedStage6Llm` mirrors LiveStage5Llm's structure: its Stage 4
 // summaries cite every member by full id, so Stage 4 accepts them, and its
 // compose narrative places every cluster placeholder once. It ALSO cites
-// OUTSIDE_CITATION in the free text between the placeholders, which Stage 5 allows, so the
+// OUTSIDE_CITATION in the free text between the placeholders on every try; Stage 5 retries once and hands the draft on, so the
 // Stage 6 verifier rejects (HallucinatedCitation). Stage 4 now refuses an
 // uncited member itself, so a Stage 6 reject has to come from the composer.
 struct RejectedStage6Llm {
@@ -2678,7 +2678,7 @@ impl epigraph_interfaces::LlmProvider for LiveStage5Llm {
                 .map(|m| format!("[{m}]"))
                 .collect::<Vec<_>>()
                 .join(" ");
-            let summary = format!("Summary citing {citations}");
+            let summary = format!("Summary of lot 1a2b3c4d citing {citations}");
             return Ok(serde_json::json!({
                 "title": title,
                 "summary": summary,
@@ -2687,8 +2687,9 @@ impl epigraph_interfaces::LlmProvider for LiveStage5Llm {
 
         // Stage 5 compose — one placeholder per cluster. Stage 5 splices
         // each stored summary (citing its member ids, per Stage 4 above) in
-        // at its placeholder, so the verifier accepts.
-        let mut narrative = String::from("# Synthesis\n\n");
+        // at its placeholder, so the verifier accepts. The lot number in
+        // brackets looks like a shortened id, but the summaries have it.
+        let mut narrative = String::from("# Synthesis of [1a2b3c4d]\n\n");
         for n in 1..=rows.len() {
             narrative.push_str(&format!("{{{{CLUSTER_{n}}}}}\n"));
         }
@@ -3404,6 +3405,75 @@ async fn theme_seed_anchors_to_theme_and_drops_duplicates() {
         .await
         .expect("row");
     assert_eq!(status, "complete");
+}
+
+/// A run with more claims than the cluster cap groups them by their stored
+/// embeddings: two topics whose claims were written alternately (and whose
+/// time-ordered ids therefore alternate) never share a cluster. The claims are
+/// the owner group's own, so they are read as the owner.
+///
+/// Kills: a stage 3 that merges down to the cap without the embeddings, or
+/// that reads them on a session that cannot see the owner group's claims.
+#[tokio::test]
+async fn a_run_above_the_cluster_cap_does_not_mix_topics() {
+    let db = testdb::TestDb::fresh().await;
+    let admin = db.admin.clone();
+    let actor = testdb::principal(&admin, "topics-actor").await;
+    let theme: Uuid = sqlx::query_scalar(
+        "INSERT INTO public.claim_themes (label, description, properties) \
+         VALUES ('Two topics', '', \
+                 jsonb_build_object('cluster_run_id', gen_random_uuid(), 'cluster_id', 9)) \
+         RETURNING id",
+    )
+    .fetch_one(&admin)
+    .await
+    .expect("insert theme");
+    let mut topic_of = std::collections::HashMap::new();
+    for i in 0..24 {
+        // Cosine 0.64 to its own topic, 0 to the other: alike, no restatement.
+        let topic = i % 2;
+        let mut embedding = vec![0f32; DIM];
+        (embedding[1 + topic], embedding[10 + i]) = (0.8, 0.6);
+        let id = embedded_claim(
+            &admin,
+            actor.agent,
+            &format!("topic {topic} fact {i}"),
+            epigraph_core::TenancyDecl::group(actor.personal_group),
+            &embedding,
+            Some(theme),
+        )
+        .await;
+        topic_of.insert(id, topic);
+    }
+    let payload = enqueue_owned(
+        &admin,
+        actor.agent,
+        "group",
+        actor.personal_group,
+        "Two topics",
+        Some(theme),
+    )
+    .await;
+    let sid = payload_synthesis_id(&payload);
+    let handler = theme_handler(admin.clone(), &admin, sid, Some(e(0)));
+    run_owned(&admin, &handler, &payload)
+        .await
+        .expect("the run completes");
+    let clusters: Vec<Vec<Uuid>> = sqlx::query_scalar(
+        "SELECT member_claim_ids FROM synthesis_clusters WHERE synthesis_id = $1",
+    )
+    .bind(sid)
+    .fetch_all(&admin)
+    .await
+    .expect("clusters");
+    let placed: usize = clusters.iter().map(Vec::len).sum();
+    assert!(placed > 12, "above the cap, or nothing merges: {placed}");
+    assert!(clusters.len() <= 12, "{}", clusters.len());
+    for members in &clusters {
+        let topics: std::collections::BTreeSet<usize> =
+            members.iter().map(|id| topic_of[id]).collect();
+        assert_eq!(topics.len(), 1, "mixed topics: {clusters:?}");
+    }
 }
 
 /// `agent_id` of every kernel `recall_events` row the engine's library

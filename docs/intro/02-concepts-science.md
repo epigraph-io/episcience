@@ -367,16 +367,17 @@ A *verifier* is a per-skill rubric that gates acceptance of a generated narrativ
 | Arm | Fields | Meaning |
 | --- | --- | --- |
 | `Accept` | `rubric`, `evidence` | The narrative passed the rubric. `evidence` is free-form structured JSON (e.g. `{"cited_count": 7}`). |
-| `Reject` | `rubric`, `reason`, `evidence` | The narrative failed the rubric. `reason` is one of four reason variants below. |
+| `Reject` | `rubric`, `reason`, `evidence` | The narrative failed the rubric. `reason` is one of the reason variants below. |
 
-`VerificationReason` carries the four reject reasons:
+`VerificationReason` carries the reject reasons:
 
 - `UncitedMember { claim_id }` — a claim in the cluster was not cited anywhere in the narrative.
-- `HallucinatedCitation { claim_id }` — a citation referred to a claim outside the cluster.
+- `HallucinatedCitation { claim_id }` — the narrative named a claim outside the cluster by its full id: in either case, alone, several in one bracket, or outside brackets, with any dash, emphasis or other separator inside it, as long as three of its four dashes are left. With all four, characters that touch it do not matter; with three, a hex digit right before or after it makes it another number. An id inside a web address does not count, nor does one outside brackets that a source text has, and 32 hex digits without dashes count only in brackets (elsewhere they may be a checksum).
+- `AbbreviatedCitation { token, claim_id }` — the narrative shortened a claim id; `claim_id` is the member it shortens, `null` when it is none's. A token that a source text has (a commit, a lot number), whole, as its start or as a part between dashes, is accepted, unless it is a member's shortened id in brackets.
 - `KernelContradiction { claim_id }` — reserved for future use; the default rubric does not check this.
 - `SkillRejection { detail }` — skill-specific veto with free-form detail.
 
-The default rubric (`default_citation_rubric` in `crates/episcience-core/src/synthesis/verifier.rs`) is the strict citation rubric `BaselineSkill::verify` delegates to: every cluster member must appear in at least one `[<claim_id>]` citation, and no citation may refer to a claim outside the cluster. Skills override `verify` to add stricter checks (e.g. mandatory protocol cites for lab-notebook); they cannot weaken the default below the citation rule without explicit opt-in via the refinement temperature (§10).
+The default rubric (`default_citation_rubric` in `crates/episcience-core/src/synthesis/verifier.rs`) is the strict citation rubric `BaselineSkill::verify` delegates to: every cluster member must appear in at least one `[<claim_id>]` citation, and the narrative may name no claim outside the cluster and shorten no claim id. Stage 5 applies the last two rules to its own draft first, and asks the model once more when one is broken. Skills override `verify` to add stricter checks (e.g. mandatory protocol cites for lab-notebook); they cannot weaken the default below the citation rule without explicit opt-in via the refinement temperature (§10).
 
 The status lifecycle gains two new states with this stage:
 

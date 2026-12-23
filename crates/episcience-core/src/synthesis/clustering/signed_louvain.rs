@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use uuid::Uuid;
 
+use crate::synthesis::util::cosine;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -307,22 +309,103 @@ pub fn separate_on_contradicts(
 // 3. Merge until cap
 // ---------------------------------------------------------------------------
 
-/// Iteratively merge the two smallest clusters until `clusters.len() <= max`.
-/// Tie-break by min-Uuid of each cluster.
+/// Iteratively merge the two most similar clusters until
+/// `clusters.len() <= max`. Similarity is the mean cosine between the two
+/// clusters' claims in `embeddings` (a claim with no embedding counts as 0).
+///
+/// - Clusters without any embedding merge among themselves first: nothing says
+///   what they are about, so they are kept out of the topics that are known.
+/// - A merged cluster holds at most twice the mean cluster size at `max`
+///   clusters, so one broad topic does not end up in a single cluster. The two
+///   smallest clusters always fit, so a pair to merge always exists.
+/// - Two clusters joined by a CONTRADICTS edge merge only when no other pair
+///   can: [`separate_on_contradicts`] may have just split them.
+/// - Ties go to the smaller clusters, then to the smaller min-Uuid; without
+///   embeddings this merges the two smallest clusters each time.
 pub fn merge_until_cap(
     mut clusters: Vec<Vec<Uuid>>,
-    _signed_edges: &[(Uuid, Uuid, f64)],
+    signed_edges: &[(Uuid, Uuid, f64)],
+    embeddings: &HashMap<Uuid, Vec<f32>>,
     max: usize,
 ) -> Vec<Vec<Uuid>> {
-    while clusters.len() > max {
-        // Find the two smallest clusters. Tie-break by min-Uuid ascending.
-        // Sort by (size, min_uuid).
-        clusters.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a[0].cmp(&b[0])));
+    if clusters.len() > max && max > 0 {
+        let claims: usize = clusters.iter().map(Vec::len).sum();
+        let size_cap = 2 * claims.div_ceil(max);
 
-        // Merge the two smallest (index 0 and 1).
-        let second = clusters.remove(1);
-        clusters[0].extend(second);
-        clusters[0].sort();
+        // Indexed by cluster: the SUM of cosines between two clusters' claims,
+        // and whether a CONTRADICTS edge joins them. A merge adds rows up.
+        let n = clusters.len();
+        let home: HashMap<Uuid, usize> = clusters
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| c.iter().map(move |&id| (id, i)))
+            .collect();
+        let mut sum = vec![vec![0.0f64; n]; n];
+        for i in 0..n {
+            for j in i + 1..n {
+                let mut s = 0.0;
+                for a in &clusters[i] {
+                    for b in &clusters[j] {
+                        if let (Some(a), Some(b)) = (embeddings.get(a), embeddings.get(b)) {
+                            s += cosine(a, b);
+                        }
+                    }
+                }
+                sum[i][j] = s;
+                sum[j][i] = s;
+            }
+        }
+        let mut contradicts = vec![vec![false; n]; n];
+        for (a, b, w) in signed_edges {
+            if let (true, Some(&i), Some(&j)) = (*w < 0.0, home.get(a), home.get(b)) {
+                contradicts[i][j] = true;
+                contradicts[j][i] = true;
+            }
+        }
+
+        let mut unknown: Vec<bool> = clusters
+            .iter()
+            .map(|c| !c.iter().any(|id| embeddings.contains_key(id)))
+            .collect();
+
+        let mut live: Vec<usize> = (0..n).collect();
+        while live.len() > max {
+            // In (size, min-Uuid) order the first of equal pairs is the
+            // smallest, so only a strictly better pair replaces it.
+            live.sort_by_key(|&i| (clusters[i].len(), clusters[i][0]));
+            let mut best: Option<((bool, bool, f64), usize, usize)> = None;
+            for (x, &i) in live.iter().enumerate() {
+                for &j in &live[x + 1..] {
+                    let (a, b) = (clusters[i].len(), clusters[j].len());
+                    if a + b > size_cap {
+                        break; // `live` is sorted by size
+                    }
+                    let key = (
+                        !contradicts[i][j],
+                        unknown[i] && unknown[j],
+                        sum[i][j] / (a * b) as f64,
+                    );
+                    if best.map_or(true, |(top, ..)| key > top) {
+                        best = Some((key, i, j));
+                    }
+                }
+            }
+            let (_, i, j) = best.expect("the two smallest clusters fit the size cap");
+            let merged = std::mem::take(&mut clusters[j]);
+            clusters[i].extend(merged);
+            clusters[i].sort();
+            unknown[i] &= unknown[j];
+            live.retain(|&k| k != j);
+            for &k in &live {
+                let s = sum[i][k] + sum[j][k];
+                sum[i][k] = s;
+                sum[k][i] = s;
+                let c = contradicts[i][k] || contradicts[j][k];
+                contradicts[i][k] = c;
+                contradicts[k][i] = c;
+            }
+        }
+        clusters.retain(|c| !c.is_empty());
     }
 
     clusters.sort_by_key(|c| c[0]);

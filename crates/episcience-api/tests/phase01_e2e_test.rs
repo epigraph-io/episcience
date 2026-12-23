@@ -862,7 +862,7 @@ fn test_signed_clustering_real_workload() {
     // Cross-group CONTRADICTS edge
     edges.push((id(1), id(5), -0.5));
 
-    let clusters = cluster_signed(&claims, &edges, 12);
+    let clusters = cluster_signed(&claims, &edges, &std::collections::HashMap::new(), 12);
 
     // Expect 2 clusters
     assert_eq!(
