@@ -2,6 +2,7 @@
 
 pub mod clustering;
 pub mod errors;
+pub mod links;
 #[cfg(feature = "test-utils")]
 pub mod mock_llm;
 pub mod novelty;
