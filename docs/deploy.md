@@ -136,8 +136,13 @@ or to a value that is not UTF-8), and
 on a privileged or switched session: a role switch at connect time (`options=-c role=…`, a per-role default),
 or a login from which a superuser, a BYPASSRLS role or the kernel maintenance role is reachable by
 membership. `episcience-maint` applies the same check. Its sessions carry `application_name=episcience-worker`. It stops between jobs on
-SIGTERM, so the unit's `TimeoutStopSec` must cover one synthesis; a job killed mid-stage stays `running`
-(the queue never picks a running job up again) until an operator puts it back.
+SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed mid-stage stays `running`
+until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
+A job cut off on its third and last attempt ends `failed` with its synthesis.
+
+**Turns and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the caller whose
+last turn is longest ago. The job of a synthesis with prerequisites waits until theirs have ended; one still
+waiting 24 hours after it was created ends `failed: expired`.
 
 ### `episcience-maint` (names only)
 
@@ -472,6 +477,23 @@ Rollback, on an explicit decision only, in this order:
    recorded, and while any external blob exists).
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
+
+## The queue leases (5047)
+
+```sh
+# stop episcience-worker first
+episcience-migrate run      # 5047: claim leases and tokens; the queue definers take them
+episcience-migrate verify   # must exit 0
+# install and start the 5047+ worker
+```
+
+The worker and the migration go together: the queue calls changed, so an earlier worker claims nothing once 5047
+is applied, and a 5047+ worker claims nothing before it (each logs a missing function; no job is lost or charged
+an attempt). The API and MCP servers run unchanged on either side. No row changes at migration time. Jobs left
+`running` by earlier interruptions are settled by the new worker's first claims: run again when they have
+attempts left, ended when they have none, and ended `failed: expired` when older than 24 hours, each with its
+synthesis. Rollback, on an explicit decision only: stop the worker, run `docs/runbooks/5047-undo.sql` (the step
+before `5046-undo.sql`), then install and start the pre-5047 worker.
 
 ## The queue defer (5046)
 

@@ -5,13 +5,18 @@
 //! CONFLICT DO UPDATE), and after row security the application role has no
 //! UPDATE on `synthesis_jobs`. Every queue transition goes through a
 //! maintenance-owned definer the worker login may EXECUTE
-//! (`episcience_queue_claim` / `_finish` / `_retry`), and no job row is ever
+//! (`episcience_queue_claim` / `_renew` / `_finish` / `_retry` / `_defer`), and no job row is ever
 //! created for an existing synthesis: rechecks and stage-6 retries come from
 //! `episcience_owner_worklist`, which returns `(synthesis, principal)` pairs
 //! only.
 //!
 //! Per job:
-//! 1. claim (the definer marks it `running`, one more attempt);
+//! 1. claim (the definer marks it `running`, one more attempt, and returns a
+//!    claim token with a lease of [`CLAIM_LEASE`]; principals take turns, and
+//!    a job whose prerequisites still have an open job is not offered). The
+//!    lease is renewed while the job runs; a job whose worker was killed is
+//!    claimed again once its lease has run out, and the earlier claim's token
+//!    then moves nothing ([`JobOutcome::Lost`]);
 //! 2. older than [`JOB_MAX_AGE`] → `failed: expired`, never run;
 //! 3. authorize the queue row's `principal_id` ([`Worker::authorize`]):
 //!    unresolvable → `failed: authority: …`; any operator link →
@@ -32,6 +37,10 @@
 //!    any other failure is retried until the row's `max_attempts`, then
 //!    `failed`;
 //! 5. `complete`.
+//!
+//! A job that ends `failed` before its synthesis did leaves the synthesis
+//! `failed` too: the finish definer writes that, since the worker may hold no
+//! authority to.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -94,7 +103,21 @@ enum QueueArgs<'a> {
     Retry { delay_secs: f64, error: &'a str },
 }
 
-/// The failure reason for an expired job.
+/// How long a claim holds a job without being renewed.
+pub const CLAIM_LEASE: Duration = Duration::from_secs(10 * 60);
+
+/// A claim is renewed this many times per lease.
+const RENEWALS_PER_LEASE: u32 = 5;
+
+/// The SQLSTATE a queue definer raises when the job is no longer running under
+/// the caller's claim token (5047).
+const CLAIM_LOST: &str = "QC001";
+
+fn is_claim_lost(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some(CLAIM_LOST))
+}
+
+/// The failure reason for an expired job (5047's finish definer knows it).
 pub const REASON_EXPIRED: &str = "expired";
 
 /// The failure reason for a principal with an operator link.
@@ -110,6 +133,8 @@ pub struct ClaimedJob {
     pub payload: serde_json::Value,
     pub attempts: i32,
     pub created_at: DateTime<Utc>,
+    /// Proves this claim to every later queue call.
+    pub claim_token: Uuid,
 }
 
 /// What one [`Worker::run_once`] did.
@@ -127,6 +152,9 @@ pub enum JobOutcome {
     /// The model was unavailable: the job went back to the queue with its
     /// attempt returned, and claiming is paused.
     Deferred { job: Uuid, reason: String },
+    /// The claim ran out and the job is another claim's now: the run was
+    /// dropped and nothing more was written for it.
+    Lost(Uuid),
     /// Claiming is paused until the model is worth trying again; no job was
     /// claimed.
     Paused,
@@ -368,6 +396,8 @@ pub struct Worker {
     pub model_pause: ModelPause,
     /// The first such pause ([`MODEL_PAUSE_FIRST`]; tests shorten it).
     pub model_pause_first: Duration,
+    /// The claim lease ([`CLAIM_LEASE`]; tests shorten it).
+    pub lease: Duration,
 }
 
 impl Worker {
@@ -389,6 +419,7 @@ impl Worker {
             backoff: WorklistBackoff::default(),
             model_pause: ModelPause::default(),
             model_pause_first: MODEL_PAUSE_FIRST,
+            lease: CLAIM_LEASE,
         }
     }
 
@@ -443,19 +474,19 @@ impl Worker {
     /// Run one queue-definer call, again on a TRANSIENT failure
     /// ([`is_transient_sqlx`]) up to [`QUEUE_CALL_TRIES`] times with a growing
     /// pause: a job whose `finish` or `retry` is lost to a connection blip
-    /// would otherwise stay `running`, which the claim definer never picks up
-    /// again. A deterministic failure (a RAISE) is returned at once.
+    /// would otherwise run again once its lease is out. A deterministic failure
+    /// (a RAISE) is returned at once.
     async fn queue_call(
         &self,
         sql: &'static str,
-        job: Uuid,
+        job: &ClaimedJob,
         a: QueueArgs<'_>,
     ) -> Result<(), sqlx::Error> {
         let mut pause = QUEUE_CALL_FIRST_PAUSE;
         let mut tries = 0u32;
         loop {
             tries += 1;
-            let q = sqlx::query(sql).bind(job);
+            let q = sqlx::query(sql).bind(job.job_id).bind(job.claim_token);
             let q = match a {
                 QueueArgs::Finish { state, error } => q.bind(state).bind(error),
                 QueueArgs::Retry { delay_secs, error } => q.bind(delay_secs).bind(error),
@@ -463,7 +494,7 @@ impl Worker {
             match q.execute(&self.resolve_pool).await {
                 Ok(_) => return Ok(()),
                 Err(e) if is_transient_sqlx(&e) && tries < QUEUE_CALL_TRIES => {
-                    tracing::warn!(%job, tries, error = %e, "queue call failed transiently; trying again");
+                    tracing::warn!(job = %job.job_id, tries, error = %e, "queue call failed transiently; trying again");
                     tokio::time::sleep(pause).await;
                     pause = pause.saturating_mul(2);
                 }
@@ -472,9 +503,14 @@ impl Worker {
         }
     }
 
-    async fn finish(&self, job: Uuid, state: &str, error: Option<&str>) -> Result<(), sqlx::Error> {
+    async fn finish(
+        &self,
+        job: &ClaimedJob,
+        state: &str,
+        error: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
         self.queue_call(
-            "SELECT public.episcience_queue_finish($1, $2, $3)",
+            "SELECT public.episcience_queue_finish($1, $2, $3, $4)",
             job,
             QueueArgs::Finish { state, error },
         )
@@ -484,7 +520,8 @@ impl Worker {
     /// Send a job back to the queue (a transient failure), or finish it
     /// `failed` when the retry definer refuses (the job used its attempts).
     /// A retry call that still fails transiently after its tries is returned
-    /// as an error (the job stays `running`; logged by the loop).
+    /// as an error (logged by the loop; the job runs again once its lease is
+    /// out).
     async fn retry_or_fail(
         &self,
         job: &ClaimedJob,
@@ -496,8 +533,8 @@ impl Worker {
         let delay_secs = i64::try_from(delay.as_secs()).unwrap_or(i64::MAX) as f64;
         let retried = self
             .queue_call(
-                "SELECT public.episcience_queue_retry($1, make_interval(secs => $2::double precision), $3)",
-                job.job_id,
+                "SELECT public.episcience_queue_retry($1, $2, make_interval(secs => $3::double precision), $4)",
+                job,
                 QueueArgs::Retry {
                     delay_secs,
                     error: &reason,
@@ -512,10 +549,10 @@ impl Worker {
                     reason,
                 })
             }
-            Err(e) if is_transient_sqlx(&e) => Err(e),
+            Err(e) if is_transient_sqlx(&e) || is_claim_lost(&e) => Err(e),
             // The definer refuses a job that has used its attempts: finish
             // it failed.
-            Err(_) => self.failed(job.job_id, reason).await,
+            Err(_) => self.failed(job, reason).await,
         }
     }
 
@@ -536,8 +573,8 @@ impl Worker {
         );
         let deferred = self
             .queue_call(
-                "SELECT public.episcience_queue_defer($1, make_interval(secs => $2::double precision), $3)",
-                job.job_id,
+                "SELECT public.episcience_queue_defer($1, $2, make_interval(secs => $3::double precision), $4)",
+                job,
                 QueueArgs::Retry {
                     delay_secs: delay.as_secs_f64(),
                     error: &reason,
@@ -549,7 +586,7 @@ impl Worker {
                 job: job.job_id,
                 reason,
             }),
-            Err(e) if is_transient_sqlx(&e) => Err(e),
+            Err(e) if is_transient_sqlx(&e) || is_claim_lost(&e) => Err(e),
             Err(e) => {
                 tracing::error!(job = %job.job_id, error = %e, "defer refused; retrying the job instead");
                 self.retry_or_fail(job, reason).await
@@ -557,10 +594,49 @@ impl Worker {
         }
     }
 
-    async fn failed(&self, job: Uuid, reason: String) -> Result<JobOutcome, sqlx::Error> {
+    async fn failed(&self, job: &ClaimedJob, reason: String) -> Result<JobOutcome, sqlx::Error> {
         self.finish(job, "failed", Some(&reason)).await?;
-        tracing::warn!(%job, %reason, "synthesis job failed");
-        Ok(JobOutcome::Failed { job, reason })
+        tracing::warn!(job = %job.job_id, %reason, "synthesis job failed");
+        Ok(JobOutcome::Failed {
+            job: job.job_id,
+            reason,
+        })
+    }
+
+    /// Renew the claim until it is lost; returns only then. A claim that could
+    /// not be renewed counts as lost while the lease still runs (after 3/5 of
+    /// it: the next sleep and call take up to 2/5), so this run has stopped
+    /// before another worker can claim the job.
+    async fn hold_claim(&self, job: &ClaimedJob, claimed: std::time::Instant) {
+        let step = self.lease / RENEWALS_PER_LEASE;
+        let mut renewed = claimed;
+        loop {
+            tokio::time::sleep(step).await;
+            let started = std::time::Instant::now();
+            let call = sqlx::query(
+                "SELECT public.episcience_queue_renew($1, $2, make_interval(secs => $3::double precision))",
+            )
+            .bind(job.job_id)
+            .bind(job.claim_token)
+            .bind(self.lease.as_secs_f64())
+            .execute(&self.resolve_pool);
+            match tokio::time::timeout(step, call).await {
+                Ok(Ok(_)) => {
+                    renewed = started;
+                    continue;
+                }
+                Ok(Err(e)) if is_claim_lost(&e) => return,
+                Ok(Err(e)) => {
+                    tracing::warn!(job = %job.job_id, error = %e, "claim not renewed; trying again");
+                }
+                Err(_) => {
+                    tracing::warn!(job = %job.job_id, "claim renewal timed out; trying again");
+                }
+            }
+            if renewed.elapsed() >= step * (RENEWALS_PER_LEASE - 2) {
+                return;
+            }
+        }
     }
 
     /// Claim the next due job and run it to one of its ends; claim nothing
@@ -569,74 +645,96 @@ impl Worker {
     /// # Errors
     /// A database failure on a queue definer (the claim, or a finish or retry
     /// that still fails transiently after [`QUEUE_CALL_TRIES`] tries); the
-    /// job then stays `running` until an operator acts, which is what the
-    /// definers' state machine reports.
+    /// job is claimed again once its lease is out.
     pub async fn run_once(&self) -> Result<JobOutcome, sqlx::Error> {
         if self.model_pause.active() {
             return Ok(JobOutcome::Paused);
         }
+        let claimed_at = std::time::Instant::now();
         let claimed: Option<ClaimedJob> = sqlx::query_as(
-            "SELECT job_id, synthesis_id, principal_id, job_type, payload, attempts, created_at \
-               FROM public.episcience_queue_claim($1)",
+            "SELECT job_id, synthesis_id, principal_id, job_type, payload, attempts, created_at, \
+                    claim_token \
+               FROM public.episcience_queue_claim($1, make_interval(secs => $2::double precision))",
         )
         .bind(&self.name)
+        .bind(self.lease.as_secs_f64())
         .fetch_optional(&self.resolve_pool)
         .await?;
         let Some(job) = claimed else {
             return Ok(JobOutcome::Idle);
         };
+        match self.run_claimed(&job, claimed_at).await {
+            Err(e) if is_claim_lost(&e) => {
+                tracing::warn!(job = %job.job_id, "the claim ran out; the job is another claim's now");
+                Ok(JobOutcome::Lost(job.job_id))
+            }
+            outcome => outcome,
+        }
+    }
 
+    /// Run a claimed job to one of its ends, renewing the claim meanwhile.
+    async fn run_claimed(
+        &self,
+        job: &ClaimedJob,
+        claimed_at: std::time::Instant,
+    ) -> Result<JobOutcome, sqlx::Error> {
         if Utc::now() - job.created_at > JOB_MAX_AGE {
-            return self.failed(job.job_id, REASON_EXPIRED.into()).await;
+            return self.failed(job, REASON_EXPIRED.into()).await;
         }
         if job.job_type != "synthesis" {
             return self
-                .failed(job.job_id, format!("unknown job type {}", job.job_type))
+                .failed(job, format!("unknown job type {}", job.job_type))
                 .await;
         }
         match self.authorize(job.principal_id).await {
             Ok(_) => {}
-            Err(r @ Refusal::Transient(_)) => return self.retry_or_fail(&job, r.reason()).await,
-            Err(r) => return self.failed(job.job_id, r.reason()).await,
+            Err(r @ Refusal::Transient(_)) => return self.retry_or_fail(job, r.reason()).await,
+            Err(r) => return self.failed(job, r.reason()).await,
         }
         let payload: SynthesisJobPayload = match serde_json::from_value(job.payload.clone()) {
             Ok(p) => p,
             Err(e) => {
                 return self
-                    .failed(job.job_id, format!("invalid synthesis payload: {e}"))
+                    .failed(job, format!("invalid synthesis payload: {e}"))
                     .await
             }
         };
         if payload.synthesis_id != job.synthesis_id {
             return self
                 .failed(
-                    job.job_id,
+                    job,
                     "invalid synthesis payload: it names another synthesis".into(),
                 )
                 .await;
         }
 
         let session = self.session(job.principal_id, job.synthesis_id);
-        match self.handler.run(&session, payload, job.principal_id).await {
+        // Dropping the run rolls its open stage back and kills its model call.
+        let ran = tokio::select! {
+            biased;
+            ran = self.handler.run(&session, payload, job.principal_id) => ran,
+            () = self.hold_claim(job, claimed_at) => return Ok(JobOutcome::Lost(job.job_id)),
+        };
+        match ran {
             Ok(_) => {
                 self.model_pause.clear();
-                self.finish(job.job_id, "complete", None).await?;
+                self.finish(job, "complete", None).await?;
                 Ok(JobOutcome::Completed(job.job_id))
             }
-            Err(RunError::Authority(m)) => self.failed(job.job_id, format!("authority: {m}")).await,
+            Err(RunError::Authority(m)) => self.failed(job, format!("authority: {m}")).await,
             Err(RunError::Unavailable {
                 reason,
                 retry_after,
-            }) => self.defer(&job, reason, retry_after).await,
+            }) => self.defer(job, reason, retry_after).await,
             Err(RunError::Failed(e)) => {
                 let reason = e.to_string();
                 // Not retryable (an invalid payload, a refusal): a re-run
                 // would fail the same way, and a refused prompt would be paid
                 // for again.
                 if !e.should_retry() {
-                    return self.failed(job.job_id, reason).await;
+                    return self.failed(job, reason).await;
                 }
-                self.retry_or_fail(&job, reason).await
+                self.retry_or_fail(job, reason).await
             }
         }
     }
@@ -817,8 +915,8 @@ impl Worker {
     /// Run until `stop` turns true: drain due jobs (sleeping `idle` between
     /// empty polls) and run the worklist every [`WORKLIST_PERIOD`]. `stop` is
     /// checked only BETWEEN jobs, so a job in flight runs to one of its ends
-    /// (a job cut off mid-stage would stay `running`: the claim definer never
-    /// picks a running job up again). Errors are logged; the loop keeps
+    /// (a job cut off mid-stage uses an attempt and waits for its lease to run
+    /// out). Errors are logged; the loop keeps
     /// running.
     pub async fn run_until(self, idle: Duration, mut stop: tokio::sync::watch::Receiver<bool>) {
         let mut last_worklist: Option<std::time::Instant> = None;

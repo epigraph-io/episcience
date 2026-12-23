@@ -801,7 +801,7 @@ async fn the_worker_scores_novelty_as_the_job_principal_on_its_stage_session() {
 
 /// T-J2. Full revocation between enqueue and run: the principal holds no
 /// live membership at all. The job ends `failed: authority: …` on its first
-/// attempt, the synthesis row is untouched and no derived row exists.
+/// attempt, its synthesis is marked failed and no derived row exists.
 /// Kills: running before authorizing, and retrying an authority refusal.
 #[tokio::test]
 async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
@@ -823,7 +823,7 @@ async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
     assert_eq!(state, "failed");
     assert!(err.unwrap_or_default().starts_with("authority: "));
     assert_eq!(attempts, 1, "never retried");
-    assert_eq!(status(a, s).await.0, "pending", "the row is untouched");
+    assert_eq!(status(a, s).await.0, "failed", "it ends with its job");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -836,8 +836,8 @@ async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
 /// T-J2b (B-M1). H1 loses team T but keeps its personal group, so it still
 /// resolves with a non-empty writable set: the refusal must come from the
 /// PER-STAGE check (the T-owned synthesis is neither visible nor writable
-/// any more). The job ends `failed: authority`, no stage row changes, and it
-/// is never `complete` nor retried. Kills: authorizing only at job start,
+/// any more). The job ends `failed: authority`, its synthesis with it, no stage
+/// writes a row, and it is never `complete` nor retried. Kills: authorizing only at job start,
 /// and treating a stage refusal as transient.
 #[tokio::test]
 async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
@@ -863,7 +863,7 @@ async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
     }
     let (state, _, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -876,7 +876,7 @@ async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
 /// write it (a `reader` of team T, the synthesis `group(T)`) passes the start
 /// authorization (its personal group is writable) and the synthesis is
 /// visible to it, so only the per-stage writable check can refuse. The job
-/// ends `failed: authority` with nothing written. Kills: the owner-group
+/// ends `failed: authority` with no stage row written. Kills: the owner-group
 /// writable check removed from `StageSession::begin` (visibility alone would
 /// let the stages run, and row security would then refuse mid-stage as a
 /// transient error that is retried).
@@ -906,7 +906,7 @@ async fn t_j2c_a_reader_of_the_owner_group_cannot_run_its_job() {
     }
     let (state, _, attempts, _) = job(a, s).await;
     assert_eq!((state.as_str(), attempts), ("failed", 1));
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -1417,8 +1417,8 @@ async fn t_j8_the_seed_filter_keeps_public_and_own_group_claims_only() {
 }
 
 /// T-J9. A job older than 24 h is failed `expired` without running: the
-/// synthesis stays pending, nothing derived exists. Kills: the age cap
-/// removed or checked after the stages.
+/// synthesis shows as failed with a reason, nothing derived exists. Kills: the
+/// age cap removed or checked after the stages, the synthesis left pending.
 #[tokio::test]
 async fn t_j9_a_job_older_than_a_day_is_failed_unrun() {
     let db = TestDb::fresh().await;
@@ -1438,7 +1438,14 @@ async fn t_j9_a_job_older_than_a_day_is_failed_unrun() {
             reason: REASON_EXPIRED.into()
         }
     );
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT failure_reason FROM syntheses WHERE id = $1")
+            .bind(s)
+            .fetch_one(a)
+            .await
+            .unwrap();
+    assert!(reason.unwrap_or_default().starts_with("expired"));
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
 }
 
@@ -1470,6 +1477,7 @@ async fn an_operated_principal_is_failed_unrun() {
             reason: REASON_OPERATED.into()
         }
     );
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -2330,7 +2338,7 @@ const WAIT: Duration = Duration::from_secs(90);
 /// (`55P03`); the test releases the lock only after seeing that first try
 /// end, and the next try completes the job. Kills: the bounded retry
 /// disabled (the first `55P03` is returned: `run_once` errs and the job
-/// stays `running`, which the claim definer never picks up again).
+/// stays `running` until its lease is out, and then runs a second time).
 #[tokio::test]
 async fn a_finish_blocked_once_is_tried_again_and_completes_the_job() {
     let db = TestDb::fresh().await;
@@ -2468,6 +2476,131 @@ async fn a_retry_that_keeps_failing_transiently_leaves_the_job_running() {
     assert_eq!((state.as_str(), attempts, rows), ("running", 1, 1));
 }
 
+/// The claim lease of the job's row, moved into the past: what the clock does
+/// once nobody renews it.
+async fn run_out_lease(a: &PgPool, id: Uuid) {
+    sqlx::query(
+        "UPDATE synthesis_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(a)
+    .await
+    .expect("run out the lease");
+}
+
+/// A worker killed while it ran a job (its task aborted at the first model
+/// call, clusters already written) leaves the job `running`; once the lease is
+/// out another worker claims it and completes the synthesis, on the second
+/// attempt. Kills: a running job never claimed again, a claim that ignores the
+/// lease, a second run that cannot start from a half-done first one.
+#[tokio::test]
+async fn a_killed_workers_job_runs_again() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let (llm, entered, _open) = gate(valid_llm(&db, s));
+    let killed = worker(&db, llm).await;
+    let run = tokio::spawn(async move { killed.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    assert!(derived(a, s).await.0 > 0, "killed half-way");
+    assert_eq!(job(a, s).await.0, "running");
+
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle, "leased");
+    run_out_lease(a, s).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let (state, err, attempts, rows) = job(a, s).await;
+    assert_eq!(
+        (state.as_str(), attempts, rows),
+        ("complete", 2, 1),
+        "{err:?}"
+    );
+    assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// A run longer than its lease keeps the job, because the worker renews the
+/// claim while it works. Kills: the renewal removed (the second worker would
+/// claim the job, and the first would lose it).
+#[tokio::test]
+async fn a_run_longer_than_its_lease_keeps_the_job() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let (llm, entered, open) = gate(valid_llm(&db, s));
+    let mut w = worker(&db, llm).await;
+    w.lease = Duration::from_secs(5);
+    let run = tokio::spawn(async move { w.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let other = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(other.run_once().await.unwrap(), JobOutcome::Idle);
+    open.send(()).expect("still running");
+    assert_eq!(
+        tokio::time::timeout(WAIT, run)
+            .await
+            .expect("run_once ends")
+            .expect("task")
+            .unwrap(),
+        JobOutcome::Completed(s)
+    );
+    assert_eq!(job(a, s).await.2, 1, "one attempt");
+}
+
+/// A worker that lost its claim (it was cut off long enough for another one to
+/// claim the job) drops its run and changes nothing: the other claim's worker
+/// finishes the job. Kills: the claim watch removed from the run (the first
+/// worker would wait at the model for good), a lost claim reported as a failure.
+#[tokio::test]
+async fn a_worker_that_lost_its_claim_drops_the_run() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let (llm, entered, _open) = gate(valid_llm(&db, s));
+    let mut first = worker(&db, llm).await;
+    first.lease = Duration::from_secs(20);
+    let run = tokio::spawn(async move { first.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    let second = worker(&db, valid_llm(&db, s)).await;
+    // Again when the first worker's renewal came between the two calls.
+    let taken = tokio::time::timeout(WAIT, async {
+        loop {
+            run_out_lease(a, s).await;
+            match second.run_once().await.unwrap() {
+                JobOutcome::Idle => {}
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the second worker claims the job");
+    assert_eq!(taken, JobOutcome::Completed(s));
+    assert_eq!(
+        tokio::time::timeout(WAIT, run)
+            .await
+            .expect("the first run is dropped, its model call unanswered")
+            .expect("task")
+            .unwrap(),
+        JobOutcome::Lost(s)
+    );
+    let (state, err, attempts, _) = job(a, s).await;
+    assert_eq!((state.as_str(), attempts), ("complete", 2), "{err:?}");
+    assert_eq!(status(a, s).await.0, "complete");
+}
+
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database
 /// forced the principal at insert for app sessions; here a privileged
@@ -2591,8 +2724,8 @@ async fn the_recall_audit_row_names_the_acting_principal_not_the_author_or_owner
 /// principal on A's owner session, so without the check the stages would
 /// run on the payload's synthesis B under A's authority. Job A (H1's
 /// synthesis) carries a payload naming B (H2's PUBLIC synthesis, readable by
-/// H1): the job ends `failed` with the payload reason, and neither A nor B
-/// gets a status change or a derived row. Kills: the worker's payload/job
+/// H1): the job ends `failed` with the payload reason, A with it, B keeps its
+/// status, and neither gets a derived row. Kills: the worker's payload/job
 /// consistency check removed (the job would then end with a stage error or a
 /// retry, never this reason).
 #[tokio::test]
@@ -2622,8 +2755,8 @@ async fn a_payload_that_names_another_synthesis_is_failed_unrun() {
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
     assert!(err.unwrap_or_default().contains("names another synthesis"));
-    for id in [s, b] {
-        assert_eq!(status(a, id).await.0, "pending", "{id}");
+    for (id, want) in [(s, "failed"), (b, "pending")] {
+        assert_eq!(status(a, id).await.0, want, "{id}");
         assert_eq!(derived(a, id).await, (0, 0, 0, 0), "{id}");
     }
 }

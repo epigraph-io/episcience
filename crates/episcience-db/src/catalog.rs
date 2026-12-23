@@ -56,7 +56,7 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 13] = [
+pub const DEFINERS: [Definer; 14] = [
     Definer {
         signature: "episcience_members_all_public(text,uuid)",
         execute: Some("episcience_rw"),
@@ -78,19 +78,23 @@ pub const DEFINERS: [Definer; 13] = [
         execute: None,
     },
     Definer {
-        signature: "episcience_queue_claim(text)",
+        signature: "episcience_queue_claim(text,interval)",
         execute: Some("episcience_queue"),
     },
     Definer {
-        signature: "episcience_queue_defer(uuid,interval,text)",
+        signature: "episcience_queue_defer(uuid,uuid,interval,text)",
         execute: Some("episcience_queue"),
     },
     Definer {
-        signature: "episcience_queue_finish(uuid,text,text)",
+        signature: "episcience_queue_finish(uuid,uuid,text,text)",
         execute: Some("episcience_queue"),
     },
     Definer {
-        signature: "episcience_queue_retry(uuid,interval,text)",
+        signature: "episcience_queue_renew(uuid,uuid,interval)",
+        execute: Some("episcience_queue"),
+    },
+    Definer {
+        signature: "episcience_queue_retry(uuid,uuid,interval,text)",
         execute: Some("episcience_queue"),
     },
     Definer {

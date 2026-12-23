@@ -159,7 +159,7 @@ fn the_workers_unstamped_statements_are_definer_calls_only() {
     );
     assert!(
         Regex::new(
-            r"(?s)let q = sqlx::query\(sql\)\.bind\(job\);.*?q\.execute\(&self\.resolve_pool\)"
+            r"(?s)let q = sqlx::query\(sql\)\.bind\(job\.job_id\)\.bind\(job\.claim_token\);.*?q\.execute\(&self\.resolve_pool\)"
         )
         .unwrap()
         .is_match(&src),

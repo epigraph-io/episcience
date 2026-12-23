@@ -533,6 +533,10 @@ pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 /// returned.
 pub const QUEUE_DEFER_VERSION: i64 = 5046;
 
+/// The queue's claim leases and tokens, its turns by principal, and the hold
+/// for prerequisites.
+pub const QUEUE_LEASES_VERSION: i64 = 5047;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -657,7 +661,8 @@ mod tests {
                 WIKI_ARTICLE_COLUMNS_VERSION,
                 EXTERNAL_BLOBS_VERSION,
                 BLOB_CLAIMS_VERSION,
-                QUEUE_DEFER_VERSION
+                QUEUE_DEFER_VERSION,
+                QUEUE_LEASES_VERSION
             ]
         );
     }
