@@ -587,8 +587,8 @@ fn opens_command(after: &[Read]) -> bool {
     match found.as_str() {
         "href" | "url" | "nolinkurl" | "style" | "class" | "cssid" | "data" | "mmltoken"
         | "enclose" | "require" | "usepackage" | "setoptions" | "let" | "futurelet" | "csname"
-        | "expandafter" | "catcode" => true,
-        "newline" | "newpage" => false,
+        | "expandafter" | "catcode" | "newcommand" | "newenvironment" | "newtheorem"
+        | "newtagform" | "newextarrow" | "newcolumntype" | "newif" => true,
         // Their options hold a style; without any they hold a formula.
         "bbox" | "unicode" | "cancel" | "bcancel" | "xcancel" => after[found.len()..]
             .iter()
@@ -598,8 +598,8 @@ fn opens_command(after: &[Read]) -> bool {
             name.ends_with("def")
                 || name.contains("color")
                 || [
-                    "html", "hyper", "include", "input", "special", "pdf", "new", "renew",
-                    "provide", "declare",
+                    "html", "hyper", "include", "input", "special", "pdf", "renew", "provide",
+                    "declare",
                 ]
                 .iter()
                 .any(|start| name.starts_with(start))
@@ -1203,6 +1203,14 @@ mod tests {
                 "\\newcommand{\\a}{b} \\csname a\\endcsname",
                 "\\ newcommand{\\a}{b} \\ csname a\\endcsname",
             ),
+            (
+                "\\newenvironment{a} \\Newextarrow{a} \\newtagform{a}",
+                "\\ newenvironment{a} \\ Newextarrow{a} \\ newtagform{a}",
+            ),
+            (
+                "\\newcolumntype{a} \\newtheorem{a} \\newif\\ifa",
+                "\\ newcolumntype{a} \\ newtheorem{a} \\ newif\\ifa",
+            ),
             ("\\\\href{a} \\Url{b}", "\\\\ href{a} \\ Url{b}"),
             ("\\begin{stylek=\"a\"}", "\\ begin{style k=\"a\"}"),
             ("\\begin{href} \\^^68ref", "\\ begin{href} \\^ ^68ref"),
@@ -1232,6 +1240,7 @@ mod tests {
             r"$\langle\psi|\phi\rangle$, $\operatorname{Tr}\rho$, $\overline{x}$, $\underbrace{x}_{n}$",
             r"$f'(x)$, $\frac{f'}{g''}$, $x^{'}$, a=b, $\{f' : x\}$, $x'=y$, ab=1",
             r#"{"a": 1, "b": ["c"]}, \text{"a"}, "a" {b} "c""#,
+            r"$\SI{5}{\newton}$, $\si{\newton\per\metre}$, $\SI{2}{\newtonmetre}$",
             r"$\Delta G^{\circ}$, $\text{Li@C60}$, $\cancel{x}$, $\pm 5\%$, $\newline$, $\label{eq:a}$",
         ] {
             assert_eq!(strip(text, &[]), text);
@@ -1396,7 +1405,7 @@ mod tests {
                     (?:href|(?:nolink)?url|style|class|cssid|data|mmltoken|enclose
                         |(?:require|use)(?:package)?|setoptions|(?:future)?let|csname
                         |expandafter|catcode|[a-z]*def)(?:[^a-z]|$)
-                    |html|hyper|include|input|special|pdf|new(?:c|e)|renew|provide|declare
+                    |html|hyper|include|input|special|pdf|new(?:command|environment|theorem|tagform|extarrow|columntype|if)|renew|provide|declare
                     |[a-z]*color|(?:bbox|unicode|[bx]?cancel)\s*\[))",
                 r#"\\[/\\][^ /\\?\#\[\]{}<>^|"`]*?(?:%|\.\w)|/\\[^ /\\?\#\[\]{}<>^|"`]*?(?:%|\.[^\W_])"#,
                 r"\n[ \t\r]*\n",
