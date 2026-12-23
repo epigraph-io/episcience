@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use episcience_core::synthesis::clustering;
 use episcience_core::synthesis::errors::SynthesisError;
-use episcience_core::synthesis::links::strip_unsourced_links;
+use episcience_core::synthesis::links::{strip_unsourced_links, Sourced};
 use episcience_core::synthesis::traversal::{self, EdgeProvider, EdgeType, TraversalConfig};
 use episcience_core::synthesis::verifier::{self, VerificationReason};
 use episcience_core::synthesis::{BeliefIntervalEntry, Cluster, SubgraphSnapshot};
@@ -661,6 +661,33 @@ pub async fn fetch_claim_embeddings<'e, E: sqlx::PgExecutor<'e>>(
         .collect())
 }
 
+/// The most bytes of one answer's text narrating and composing read. Far more
+/// than a model writes, it bounds the work done between two model calls.
+const MAX_ANSWER_BYTES: usize = 1 << 20;
+
+/// The text of `json`'s field `name`, empty when there is none.
+///
+/// # Errors
+/// [`SynthesisError::Validation`] when it is over [`MAX_ANSWER_BYTES`].
+fn answer_text<'a>(json: &'a serde_json::Value, name: &str) -> Result<&'a str, SynthesisError> {
+    let text = json.get(name).and_then(|v| v.as_str()).unwrap_or("");
+    if text.len() > MAX_ANSWER_BYTES {
+        return Err(SynthesisError::Validation(format!(
+            "`{name}` is {} bytes, over the {MAX_ANSWER_BYTES}-byte limit",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
+/// The addresses in `sources`, found off the async threads: a source is a claim
+/// of any length, and a caller's time limit has to be able to end the wait.
+async fn sourced_addresses(sources: Vec<String>) -> Result<Sourced, SynthesisError> {
+    tokio::task::spawn_blocking(move || Sourced::from_texts(sources.iter().map(String::as_str)))
+        .await
+        .map_err(|e| SynthesisError::Validation(format!("reading the sources: {e}")))
+}
+
 /// The [`SynthesisError`] a citation rule's `reason` is reported as while
 /// narrating or composing.
 fn citation_error(reason: VerificationReason) -> SynthesisError {
@@ -860,10 +887,9 @@ where
         use episcience_core::synthesis::verifier::{
             default_citation_rubric, VerificationContext, VerificationOutcome,
         };
-        let sources: Vec<&str> = contents.iter().map(|(_, text)| text.as_str()).collect();
+        let sourced = sourced_addresses(contents.iter().map(|(_, t)| t.clone()).collect()).await?;
         let field = |json: &serde_json::Value, name: &str| {
-            let text = json.get(name).and_then(|v| v.as_str()).unwrap_or("");
-            strip_unsourced_links(text, &sources)
+            answer_text(json, name).map(|text| strip_unsourced_links(text, &sourced))
         };
         let section = self
             .skill
@@ -873,7 +899,7 @@ where
         let schema = crate::synthesis::llm_schema::narration_schema();
         let response = self
             .call_llm_with_schema_retry(&prompt, Some(&schema), 1, |json| {
-                let (title, summary) = (field(json, "title"), field(json, "summary"));
+                let (title, summary) = (field(json, "title")?, field(json, "summary")?);
                 for (name, text) in [("title", &title), ("summary", &summary)] {
                     if text.trim().is_empty() {
                         return Err(SynthesisError::Validation(format!(
@@ -900,8 +926,8 @@ where
                 }
             })
             .await?;
-        let title = field(&response, "title");
-        let summary = field(&response, "summary");
+        let title = field(&response, "title")?;
+        let summary = field(&response, "summary")?;
         Ok(Cluster {
             title,
             summary,
@@ -967,13 +993,14 @@ where
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
-        let sources: Vec<&str> = std::iter::once(query)
+        let sources = std::iter::once(query)
             .chain(clusters.iter().map(|c| c.summary.as_str()))
+            .map(str::to_string)
             .collect();
+        let sourced = sourced_addresses(sources).await?;
         let finish = |json: &serde_json::Value| {
-            let narrative = json.get("narrative").and_then(|v| v.as_str()).unwrap_or("");
-            splice_compose_placeholders(narrative, clusters)
-                .map(|spliced| strip_unsourced_links(&spliced, &sources))
+            splice_compose_placeholders(answer_text(json, "narrative")?, clusters)
+                .map(|spliced| strip_unsourced_links(&spliced, &sourced))
         };
         // The latest draft whose only fault is a citation.
         let miscited = std::sync::Mutex::new(None);
@@ -2416,6 +2443,36 @@ mod tests {
             .expect("accepted without the image");
         assert_eq!(c.title, "T x");
         assert_eq!(c.summary, format!("[{a}] x at https://ok.test/d."));
+    }
+
+    /// An answer too long to read between two model calls costs the retry.
+    #[tokio::test]
+    async fn narrate_rejects_an_answer_over_the_size_limit() {
+        let a = Uuid::new_v4();
+        let long = format!("[{a}] {}", "x".repeat(MAX_ANSWER_BYTES));
+        let mut p = scripted_pipeline(
+            vec![
+                narration("draft", long),
+                narration("final", format!("[{a}].")),
+            ],
+            20,
+        );
+        let c = p.narrate_cluster(&cluster_of(vec![a]), &[]).await.unwrap();
+        assert_eq!(c.title, "final");
+    }
+
+    /// A claim's length does not keep the caller's time limit from ending the
+    /// wait: on one thread, the limit fires while the sources are being read.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_time_limit_ends_the_reading_of_long_sources() {
+        let a = Uuid::new_v4();
+        let claim = "a//b www. ".repeat(200_000);
+        let mut p = scripted_pipeline(vec![narration("t", format!("[{a}]."))], 20);
+        let contents = [(a, claim)];
+        let cluster = cluster_of(vec![a]);
+        let limit = std::time::Duration::from_millis(1);
+        let run = tokio::time::timeout(limit, p.narrate_cluster(&cluster, &contents)).await;
+        assert!(run.is_err(), "the limit did not fire");
     }
 
     /// An id outside the cluster is a retry in every form it can be written.
