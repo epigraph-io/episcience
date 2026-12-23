@@ -14,7 +14,7 @@
 //! - no `//`, no `www.` and none of the [`SCHEMES`] with its `:` has anything
 //!   but a space, a tab or a line end after it, inside a longer word too;
 //! - no `@` stands between a character and a dotted name with a part, after
-//!   its first, that starts with a letter;
+//!   its first, that starts with a letter or with digits and a letter;
 //! - none of `![`, `](`, `]:` and `[[`, no `<` that could open a tag and no
 //!   `&` that starts a character reference is left, except the forms that
 //!   [`strip_unsourced_links`] names.
@@ -157,7 +157,8 @@ impl Sourced {
 /// - `![label](address)` and `[label](address)` become the label, with a
 ///   sourced address in parentheses after it. `[<claim id>](address)` keeps
 ///   its brackets: they are the citation;
-/// - any other address becomes `(link removed)`;
+/// - any other address becomes `(link removed)`, but a mail address only gets
+///   a space after its `@`;
 /// - what else could open an address, a link, an image or a tag gets a space
 ///   inside it (see the module's text). `<br>`, `<sub>`, `<sup>`,
 ///   `[text](#anchor)` and the `[…](doi:…)` / `(arxiv:…)` citation forms stay.
@@ -203,8 +204,16 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
             Step::Address(from, to) => {
                 put(&mut out, i, from);
                 let address = written(&read[from..to]);
+                // Before the `@` of a mail address, or of `Fe@Fe3O4.core`.
+                let name = address.split_once('@').map(|(name, _)| name);
                 if sourced.0.contains(&address) {
                     keep(&mut out, &address, to);
+                } else if let Some(name) = name.filter(|n| n.chars().all(in_word)) {
+                    i = from + name.len() + 1;
+                    put(&mut out, from, i);
+                    out.space();
+                    after_address = false;
+                    continue;
                 } else {
                     if out
                         .seen
@@ -243,6 +252,9 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
                                 && written(&read[i + 1..name_end(&read, i + 1)])
                                     .split('.')
                                     .skip(1)
+                                    .map(|label| {
+                                        label.trim_start_matches(|c: char| c.is_ascii_digit())
+                                    })
                                     .any(|label| label.starts_with(char::is_alphabetic))
                         }
                         _ => false,
@@ -640,7 +652,7 @@ mod tests {
             ("<https://x.test/>", "< (link removed)>"),
             (
                 "mail <a.b@x.test> or c@x.test.",
-                "mail < (link removed)> or (link removed).",
+                "mail < a.b@ x.test> or c@ x.test.",
             ),
             ("`GET https://x.test/`", "`GET (link removed)`"),
             ("```\n![p](/\\x.test)\n```", "```\np\n```"),
@@ -834,6 +846,8 @@ mod tests {
             ("src//lib.rs and //y.z", "src// lib.rs and // y.z"),
             ("//y.z, (//y.z), //y.z.", "// y.z, (// y.z), // y.z."),
             ("Ga@N.As, x@y.z", "Ga@ N.As, x@ y.z"),
+            ("a@x.1com, a@.2b, a@1.2.3-b", "a@ x.1com, a@ .2b, a@1.2.3-b"),
+            ("Fe@Fe3O4.core, x@y.max", "Fe@ Fe3O4.core, x@ y.max"),
             ("metadata:x, file:a", "metadata: x, file: a"),
             ("C[C@@H](N)C(=O)O", "C[C@@H] (N)C(=O)O"),
             ("[a](doi:10.1/b(c)", "[a] (doi:10.1/b(c)"),
@@ -885,7 +899,7 @@ mod tests {
             [
                 r"\\([!-/:-@\[-`{-~])",
                 r"<br ?/?>|</?su[bp]>|\]\((?:#[\w-]*|(?:doi|arxiv):[\w./()-]+)\)",
-                r"(?i)(?://|www\.|(?:https?|ftp|javascript|data|vbscript|file|mailto):)[^ \t\r\n]|[^ \t\r\n]@[\w.-]*\.[a-z]",
+                r"(?i)(?://|www\.|(?:https?|ftp|javascript|data|vbscript|file|mailto):)[^ \t\r\n]|[^ \t\r\n]@[\w.-]*\.[0-9]*[a-z]",
                 r"!\[|\]\(|\]:|\[\[|<[A-Za-z/!?]",
                 r"&(?:#[0-9xX]|[A-Za-z0-9]+;)",
             ]
