@@ -116,9 +116,10 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 /// The first id in `text` that is not a full id of one of `members`, `None`
 /// when there is none. In order:
 ///
-/// 1. a full id outside `members`: its groups with a dash in three of the four
-///    gaps or more and no further hex digit at either end, wherever it stands,
-///    or 32 hex digits in brackets;
+/// 1. a full id outside `members`: its groups with a dash in all four gaps,
+///    whatever stands next to it; or in three of them, with no further hex
+///    digit at either end (a removed tag or mark ends a run of digits); or 32
+///    hex digits in brackets;
 /// 2. a shortened id: 8 or more hex digits standing alone, or 6 or more in
 ///    brackets, that begin a member's id; or a token in brackets or after the
 ///    word `claim` that is the start of some other id (its first 8 digits,
@@ -158,7 +159,8 @@ pub fn citation_violation(
         .map(|re| Regex::new(re).expect("static regex"))
     });
 
-    let text = as_shown(&without_addresses(text));
+    let marked = with_tag_marks(&without_addresses(text));
+    let text = marked.replace(TAG, "");
     let known: HashSet<Uuid> = members.iter().copied().collect();
     let hallucinated = |id: Uuid| {
         (!known.contains(&id)).then_some(VerificationReason::HallucinatedCitation { claim_id: id })
@@ -179,6 +181,8 @@ pub fn citation_violation(
                         starts.push(token.to_string());
                     }
                 }
+                // An id is the source's too when it touches other characters.
+                whole.extend(full.find_iter(&shown).map(|m| m.as_str().to_string()));
             }
             starts.sort();
             (whole, starts)
@@ -186,18 +190,33 @@ pub fn citation_violation(
         let next = starts.get(starts.partition_point(|s| s.as_str() < t));
         whole.contains(t) || next.is_some_and(|s| s.starts_with(t))
     };
-    // A line break (`<br>`) inside an id does not hide it either.
-    let plain = text.replace(['*', '`', '\u{b}'], "").replace("~~", "");
+    // Without tags, emphasis and line breaks (`<br>`), none of which hides an
+    // id, and the places where one stood.
+    let (mut plain, mut removed) = (String::new(), HashSet::new());
+    let mut rest = marked.as_str();
+    while let Some(c) = rest.chars().next() {
+        let mark = match c {
+            '*' | '`' | '\u{b}' | TAG => 1,
+            '~' if rest.starts_with("~~") => 2,
+            _ => 0,
+        };
+        if mark > 0 {
+            removed.insert(plain.len());
+        } else {
+            plain.push(c);
+        }
+        rest = &rest[mark.max(c.len_utf8())..];
+    }
     let brackets: Vec<_> = bracket.find_iter(&plain).map(|m| m.range()).collect();
     if let Some(reason) = full.captures_iter(&plain).find_map(|c| {
         let whole = c.get(0).expect("group 0");
         let id = Uuid::parse_str(&[&c[1], &c[3], &c[5], &c[7], &c[9]].concat()).ok()?;
         let dashes = [2, 4, 6, 8].iter().filter(|g| c[**g].contains('-')).count();
         let hex = |c: char| c.is_ascii_hexdigit();
-        if dashes < 3
-            || plain[..whole.start()].ends_with(hex)
-            || plain[whole.end()..].starts_with(hex)
-        {
+        let (start, end) = (whole.start(), whole.end());
+        let longer = plain[..start].ends_with(hex) && !removed.contains(&start)
+            || plain[end..].starts_with(hex) && !removed.contains(&end);
+        if dashes < 3 || dashes == 3 && longer {
             return None;
         }
         let at = brackets.partition_point(|b| b.end <= whole.start());
@@ -286,10 +305,19 @@ const NOT_PROSE: [&str; 11] = [
     "cf",
 ];
 
+/// Where [`with_tag_marks`] removed a tag.
+const TAG: char = '\u{1}';
+
 /// `text` with one spelling per id: character references and backslash escapes
-/// resolved, formatting tags gone (a `<br>` as `\u{b}`), every dash a hyphen, full-width characters as ASCII, no character
-/// that shows nothing, lowercase.
+/// resolved, `<sub>` and `<sup>` tags gone (a `<br>` as `\u{b}`), every dash a
+/// hyphen, full-width characters as ASCII, no character that shows nothing,
+/// lowercase.
 fn as_shown(text: &str) -> String {
+    with_tag_marks(text).replace(TAG, "")
+}
+
+/// [`as_shown`] with a [`TAG`] in the place of each `<sub>` and `<sup>` tag.
+fn with_tag_marks(text: &str) -> String {
     static MARKUP: OnceLock<Regex> = OnceLock::new();
     let markup = MARKUP.get_or_init(|| {
         Regex::new(
@@ -312,7 +340,7 @@ fn as_shown(text: &str) -> String {
                         Some("shy" | "zwj" | "zwnj") => "",
                         Some(_) => "\u{fffd}",
                         None if c.get(4).is_some() => "\u{b}",
-                        None => "",
+                        None => return TAG.to_string(),
                     }
                     .to_string()
                 }
@@ -472,6 +500,7 @@ mod tests {
             OUTSIDE.replace("9e", "9e<sub></sub>"),
             OUTSIDE.replace("9e", "9<sup>e</sup>"),
             OUTSIDE.replace("9e", "9e<br>"),
+            OUTSIDE.replace("9e", "~~9e~~"),
             OUTSIDE.replace("-9", "<br />-9"),
             OUTSIDE.replacen('-', ".", 1),
             OUTSIDE.replacen('-', "/", 1),
@@ -480,6 +509,23 @@ mod tests {
             OUTSIDE.replacen('-', "&middot;", 1),
             OUTSIDE.replacen('-', "        ", 1),
             OUTSIDE.replace("7425", "**7425**"),
+            format!("[{MEMBER}<sup>{OUTSIDE}</sup>]"),
+            format!("[{MEMBER}{OUTSIDE}]"),
+            format!("[{OUTSIDE}{OUTSIDE}]"),
+            format!("<sup>{MEMBER}</sup><sup>{OUTSIDE}</sup>"),
+            format!("evidence<sup>{OUTSIDE}</sup>"),
+            format!("the**{OUTSIDE}**"),
+            format!("{OUTSIDE}<sup>2</sup>"),
+            format!("[{OUTSIDE}<sup>2</sup>]"),
+            format!("source{OUTSIDE}"),
+            format!("figure{OUTSIDE}"),
+            format!("`{OUTSIDE}`"),
+            format!("claim_{OUTSIDE}"),
+            format!("1{OUTSIDE}"),
+            format!("{OUTSIDE}0"),
+            format!("the<sup>{}</sup>2", OUTSIDE.replacen('-', " ", 1)),
+            format!("**e**{}~~2~~", OUTSIDE.replacen('-', " ", 1)),
+            format!("e<br>{}`2`", OUTSIDE.replacen('-', ".", 1)),
         ] {
             assert_eq!(
                 verdict(&extra),
@@ -552,7 +598,8 @@ mod tests {
             "10000000 2000-3000 4000 500000000000".into(),
             "0.12345678 1234 5678 - 1234 123456789012".into(),
             "10000000-2000 3000-4000 500000000000".into(),
-            format!("1{OUTSIDE} and {OUTSIDE}0"),
+            format!("{MEMBER}<sup>2</sup>, the**{MEMBER}**, [{MEMBER}{MEMBER}]"),
+            format!("1{0} and {0}0", OUTSIDE.replacen('-', " ", 1)),
             "sample 12ab34cd_0001_0002_0003_000000000001".into(),
             OUTSIDE.replace('-', "."),
             "md5 d41d8cd98f00b204e9800998ecf8427e".into(),
@@ -572,10 +619,12 @@ mod tests {
     /// the start of a member's in brackets.
     #[test]
     fn accepts_a_token_that_a_source_has() {
+        const JOINED: &str = "3b241101-e2bb-4255-8caf-4136c566a962";
         let md5 = "d41d8cd98f00b204e9800998ecf8427e";
         let source = format!(
             "Lot 1A2B3C4D, _e3b0c442_ and 3d5e7f90-0001 of 20240105/1a2b3c4e, {md5}, \
-             claim {OUTSIDE}, 0190a3c4, commit 5a6b7c8d9e0f, SN-2b3c4d5e, x-{OUTSIDE}."
+             claim {OUTSIDE}, 0190a3c4, commit 5a6b7c8d9e0f, SN-2b3c4d5e, x-{OUTSIDE}, \
+             file{JOINED}."
         );
         for extra in [
             "[1a2b3c4d]".into(),
@@ -584,6 +633,7 @@ mod tests {
             "[20240105/1a2b3c4e]".into(),
             format!("[{md5}]"),
             format!("As claim {OUTSIDE} shows"),
+            format!("In file{JOINED}"),
             "commit 0190a3c4".into(),
             "[5a6b7c8d], [commit 5a6b7c8d9e], claim 5a6b7c8d".into(),
             "[2b3c4d5e]".into(),
