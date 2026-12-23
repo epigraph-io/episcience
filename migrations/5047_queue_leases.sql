@@ -50,6 +50,8 @@ RETURNS TABLE (job_id uuid, synthesis_id uuid, principal_id uuid, job_type text,
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
 SET search_path = public, pg_temp AS $fn$
 #variable_conflict use_column
+DECLARE
+    v_job uuid;
 BEGIN
     IF p_worker IS NULL OR btrim(p_worker) = '' THEN
         RAISE EXCEPTION 'episcience queue: a worker name is required' USING ERRCODE = '22004';
@@ -59,35 +61,39 @@ BEGIN
     END IF;
 
     -- A job whose last attempt was cut off ends here. Its synthesis may have
-    -- reached its own end first; then only the job's end was lost.
-    WITH spent AS (
+    -- reached its own end first; then only the job's end was lost. One row at a
+    -- time: a synthesis that cannot be updated must not stop the queue.
+    FOR v_job IN
         SELECT j.id
           FROM synthesis_jobs j
          WHERE j.state = 'running'
            AND j.attempts >= j.max_attempts
            AND coalesce(j.lease_expires_at, coalesce(j.started_at, j.updated_at) + p_lease) <= now()
            FOR UPDATE OF j SKIP LOCKED
-    ), ended AS (
+    LOOP
+        BEGIN
+            UPDATE syntheses s
+               SET status = 'failed',
+                   failure_reason = 'the job was cut off on its last attempt'
+             WHERE s.id = v_job
+               AND s.status IN ('pending', 'running');
+        EXCEPTION
+            WHEN lock_not_available OR deadlock_detected OR serialization_failure THEN
+                CONTINUE; -- a later claim ends it
+            WHEN OTHERS THEN
+                RAISE WARNING 'episcience queue: synthesis % not marked failed: % (%)', v_job, SQLERRM, SQLSTATE;
+        END;
         UPDATE synthesis_jobs j
-           SET state = CASE WHEN s.status IN ('complete', 'rejected', 'deleted')
+           SET state = CASE WHEN EXISTS (SELECT 1 FROM syntheses s
+                                          WHERE s.id = j.id AND s.status IN ('complete', 'rejected', 'deleted'))
                             THEN 'complete' ELSE 'failed' END,
                completed_at = now(),
                claim_token = NULL,
                lease_expires_at = NULL,
                last_error = 'the lease of the last attempt ran out',
                updated_at = now()
-          FROM spent n
-          JOIN syntheses s ON s.id = n.id
-         WHERE j.id = n.id
-        RETURNING j.id, j.state
-    )
-    UPDATE syntheses s
-       SET status = 'failed',
-           failure_reason = 'the job was cut off on its last attempt'
-      FROM ended e
-     WHERE s.id = e.id
-       AND e.state = 'failed'
-       AND s.status IN ('pending', 'running');
+         WHERE j.id = v_job;
+    END LOOP;
 
     RETURN QUERY
     WITH next_job AS (
@@ -189,13 +195,21 @@ BEGIN
         RAISE EXCEPTION 'episcience queue: job % is not running under this claim', p_job USING ERRCODE = 'QC001';
     END IF;
     IF p_state = 'failed' THEN
-        UPDATE syntheses s
-           SET status = 'failed',
-               failure_reason = CASE WHEN p_error = 'expired'
-                                     THEN 'expired: the job was more than 24 hours old'
-                                     ELSE 'the job ended before the synthesis was finished' END
-         WHERE s.id = p_job
-           AND s.status IN ('pending', 'running');
+        -- The job ends even when its synthesis cannot be updated.
+        BEGIN
+            UPDATE syntheses s
+               SET status = 'failed',
+                   failure_reason = CASE WHEN p_error = 'expired'
+                                         THEN 'expired: the job was more than 24 hours old'
+                                         ELSE 'the job ended before the synthesis was finished' END
+             WHERE s.id = p_job
+               AND s.status IN ('pending', 'running');
+        EXCEPTION
+            WHEN lock_not_available OR deadlock_detected OR serialization_failure THEN
+                RAISE; -- transient: the worker calls again
+            WHEN OTHERS THEN
+                RAISE WARNING 'episcience queue: synthesis % not marked failed: % (%)', p_job, SQLERRM, SQLSTATE;
+        END;
     END IF;
 END $fn$;
 

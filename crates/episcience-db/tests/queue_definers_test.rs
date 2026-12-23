@@ -514,6 +514,109 @@ async fn a_failed_job_marks_an_unfinished_synthesis_failed() {
     }
 }
 
+/// A PUBLIC synthesis whose prerequisite stopped being public is narrowed as it
+/// is marked failed (5035's publish rule), its job row with it, on both ways a
+/// job ends `failed`. And a synthesis whose row cannot be updated at all stops
+/// neither its own job's end nor the queue: the job still ends, and the next
+/// principal's job is handed out. Kills: the per-row sub-block removed from the
+/// clean-up (every claim would raise) or from the finish (the job would stay
+/// `running`).
+#[tokio::test]
+async fn a_synthesis_that_cannot_be_marked_failed_does_not_stop_the_queue() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let h2 = principal(a, "h2").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    sqlx::raw_sql(
+        "CREATE TABLE public.test_blocked (id uuid);
+         GRANT SELECT ON public.test_blocked TO PUBLIC;
+         CREATE FUNCTION public.test_block() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM public.test_blocked b WHERE b.id = NEW.id) THEN
+                 RAISE EXCEPTION 'test: this row cannot be updated';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER test_block BEFORE UPDATE ON public.syntheses
+             FOR EACH ROW EXECUTE FUNCTION public.test_block();",
+    )
+    .execute(a)
+    .await
+    .expect("a row that cannot be updated");
+
+    for blocked in [false, true] {
+        for cut_off in [false, true] {
+            let what = format!("blocked {blocked}, cut off {cut_off}");
+            let pre =
+                admin_synthesis(a, h1.agent, "complete", "public", h1.personal_group, None).await;
+            let s = Uuid::now_v7();
+            episcience_db::SynthesisRepository::create_pending(
+                a,
+                s,
+                "narrowed input",
+                h1.agent,
+                None,
+                &[pre],
+                "p",
+                "m",
+                episcience_core::Ownership::new(
+                    h1.personal_group,
+                    episcience_core::Visibility::Public,
+                ),
+            )
+            .await
+            .unwrap();
+            admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+            let (job, _, token) = claim_next(&w).await.expect("claimed");
+            assert_eq!(job, s, "{what}");
+            sqlx::query("UPDATE syntheses SET visibility = 'group' WHERE id = $1")
+                .bind(pre)
+                .execute(a)
+                .await
+                .expect("narrow the prerequisite");
+            if blocked {
+                sqlx::query("INSERT INTO public.test_blocked VALUES ($1)")
+                    .bind(s)
+                    .execute(a)
+                    .await
+                    .unwrap();
+            }
+            let next =
+                admin_synthesis(a, h2.agent, "pending", "group", h2.personal_group, None).await;
+            admin_job(a, next, h2.agent, "queued", "-1 minute").await;
+            if cut_off {
+                set_job(
+                    a,
+                    s,
+                    "attempts = max_attempts, lease_expires_at = now() - interval '1 second'",
+                )
+                .await;
+            } else {
+                finish(&w, s, token, "failed", Some("x")).await;
+            }
+            let (job, _, token) = claim_next(&w).await.expect("the queue goes on");
+            assert_eq!(job, next, "{what}");
+            finish(&w, next, token, "complete", None).await;
+            assert_eq!(job_state(a, s).await.0, "failed", "{what}");
+            let (status, vis, job_vis): (String, String, String) = sqlx::query_as(
+                "SELECT s.status, s.visibility, j.visibility \
+                   FROM syntheses s JOIN synthesis_jobs j ON j.id = s.id WHERE s.id = $1",
+            )
+            .bind(s)
+            .fetch_one(a)
+            .await
+            .unwrap();
+            let want = if blocked {
+                ("pending", "public", "public")
+            } else {
+                ("failed", "group", "group")
+            };
+            assert_eq!((&*status, &*vis, &*job_vis), want, "{what}");
+        }
+    }
+}
+
 /// The claim takes principals in turn: with three jobs of A due before the one
 /// of B, B's runs second, and a retried or deferred job of A keeps the turn A
 /// used. Kills: the claim ordered by due time alone, the turn given back by a
