@@ -2489,8 +2489,10 @@ mod tests {
             .narrate_cluster(&cluster_of(vec![a]), &[(a, text.clone())])
             .await
             .expect("accepted at once");
-        assert_eq!(c.summary, format!("[{a}] {text}"));
-        assert_eq!(c.title, "Au(111)//Si(111) at 3 < 4");
+        // Only the `//` gets a space.
+        let kept = text.replace("Au(111)//", "Au(111)// ");
+        assert_eq!(c.summary, format!("[{a}] {kept}"));
+        assert_eq!(c.title, "Au(111)// Si(111) at 3 < 4");
     }
 
     /// An answer too long to read between two model calls costs the retry.

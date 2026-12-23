@@ -7,17 +7,19 @@
 //!
 //! No renderer is fixed for a narrative (API and MCP clients bring their own),
 //! and Markdown parsers differ on where a table, a code span or a definition
-//! starts. So the text is not parsed. One pass over its characters, the same
-//! everywhere (in code too), takes away what every reader needs for a link:
+//! starts. So the text is not parsed, and what holds is a property of the
+//! resulting string, the same everywhere in it (in code too). Outside an
+//! address that a source has, whole:
 //!
-//! - a space goes into each pair of characters that opens one: `![`, `](`,
-//!   `]:`, `[[`, a `<` that could open a tag, a `&` that starts a character
-//!   reference. A space reads the same in plain text, so a title needs no
-//!   other treatment;
-//! - an address standing in the text, which some renderers link by themselves,
-//!   stays only if a source has it, whole.
+//! - no `//`, no `www.` and none of the [`SCHEMES`] with its `:` has anything
+//!   but a space, a tab or a line end after it, inside a longer word too;
+//! - no `@` stands between a character and a dotted name;
+//! - none of `![`, `](`, `]:` and `[[`, no `<` that could open a tag and no
+//!   `&` that starts a character reference is left, except the forms that
+//!   [`strip_unsourced_links`] names.
 //!
-//! Not covered: a renderer that links a bare domain name (`example.com`).
+//! A space goes in where one is needed. It reads the same in plain text, so a
+//! title needs no other treatment.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -26,6 +28,18 @@ use regex::Regex;
 
 /// What replaces an address that is in no source.
 const REMOVED: &str = "(link removed)";
+
+/// The schemes that open an address with no `//` after them.
+const SCHEMES: [&str; 8] = [
+    "http:",
+    "https:",
+    "ftp:",
+    "javascript:",
+    "data:",
+    "vbscript:",
+    "file:",
+    "mailto:",
+];
 
 /// Tags that hold formatting only, kept when written exactly so.
 const KEPT_TAGS: [&str; 7] = [
@@ -143,9 +157,9 @@ impl Sourced {
 ///   sourced address in parentheses after it. `[<claim id>](address)` keeps
 ///   its brackets: they are the citation;
 /// - any other address becomes `(link removed)`;
-/// - what else could open a link, an image or a tag gets a space inside it
-///   (see the module's text). `<br>`, `<sub>`, `<sup>`, `[text](#anchor)` and
-///   the `[…](doi:…)` / `(arxiv:…)` citation forms stay.
+/// - what else could open an address, a link, an image or a tag gets a space
+///   inside it (see the module's text). `<br>`, `<sub>`, `<sup>`,
+///   `[text](#anchor)` and the `[…](doi:…)` / `(arxiv:…)` citation forms stay.
 ///
 /// Doing it twice changes nothing more, and it takes time linear in `text`.
 pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
@@ -154,16 +168,21 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
     let read = read(&text);
     let at = |i: usize| read.get(i).map_or(text.len(), |r| r.1);
     let is = |i: usize, c: char| read.get(i).is_some_and(|r| r.0 == c);
-    // Some renderers link a `www.` that no address follows.
-    let push_word = |out: &mut String, from: usize, to: usize| {
-        let dot = www(&read[from..to]).map_or(from, |www| from + www + 3);
-        out.push_str(&text[at(from)..at(dot)]);
-        if dot > from {
-            out.push(' ');
+    let put = |out: &mut Out, from: usize, to: usize| {
+        for i in from..to {
+            out.put(&text[at(i)..at(i + 1)], read[i].0);
         }
-        out.push_str(&text[at(dot)..at(to)]);
     };
-    let mut out = String::with_capacity(text.len() + text.len() / 8);
+    let keep = |out: &mut Out, address: &str, end: usize| {
+        if out.joins(address) {
+            out.space();
+        }
+        out.put(address, ')');
+        if runs_on(&text, &read, end) {
+            out.space();
+        }
+    };
+    let mut out = Out::default();
     let (mut i, mut after_address) = (0, false);
     while i < read.len() {
         // `<address>`: the brackets go with a sourced one.
@@ -172,14 +191,8 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
             if let Step::Address(from, to) = step(&read, i + 1, false) {
                 let address = written(&read[from..to]);
                 if from == i + 1 && is(to, '>') && sourced.0.contains(&address) {
-                    if out.ends_with(char::is_alphanumeric) {
-                        out.push(' ');
-                    }
-                    out.push_str(&address);
                     i = to + 1;
-                    if runs_on(&text, &read, i) {
-                        out.push(' ');
-                    }
+                    keep(&mut out, &address, i);
                     after_address = true;
                     continue;
                 }
@@ -187,34 +200,33 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
         }
         match step(&read, i, after_address) {
             Step::Address(from, to) => {
-                push_word(&mut out, i, from);
+                put(&mut out, i, from);
                 let address = written(&read[from..to]);
                 if sourced.0.contains(&address) {
-                    out.push_str(&address);
-                    if runs_on(&text, &read, to) {
-                        out.push(' ');
-                    }
+                    keep(&mut out, &address, to);
                 } else {
-                    if out.ends_with(|c: char| matches!(c, ']' | '\\') || in_word(c)) {
-                        out.push(' ');
+                    if out
+                        .seen
+                        .ends_with(|c: char| matches!(c, ']' | '\\') || in_word(c))
+                    {
+                        out.space();
                     }
-                    out.push_str(REMOVED);
+                    out.put(REMOVED, ')');
                 }
                 i = to;
                 after_address = true;
                 continue;
             }
             Step::Word(end) => {
-                push_word(&mut out, i, end);
+                put(&mut out, i, end);
                 i = end;
             }
             Step::Other => {
                 let rest = &text[at(i)..];
                 if let Some(tag) = KEPT_TAGS.iter().find(|t| rest.starts_with(**t)) {
-                    out.push_str(tag);
+                    out.put(tag, '>');
                     i += tag.len();
                 } else {
-                    out.push_str(&text[at(i)..at(i + 1)]);
                     let opens = match read[i].0 {
                         '<' => read.get(i + 1).is_some_and(|r| {
                             r.0.is_ascii_alphabetic() || matches!(r.0, '/' | '!' | '?')
@@ -225,10 +237,18 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
                         }
                         '!' | '[' => is(i + 1, '['),
                         ']' => is(i + 1, ':') || is(i + 1, '(') && !is_local(&text[at(i + 1)..]),
+                        '@' => {
+                            (rest.starts_with('\\') || out.seen.ends_with(|c| !is_space(c)))
+                                && written(&read[i + 1..name_end(&read, i + 1)])
+                                    .split('.')
+                                    .skip(1)
+                                    .any(|label| label.starts_with(char::is_alphabetic))
+                        }
                         _ => false,
                     };
+                    put(&mut out, i, i + 1);
                     if opens {
-                        out.push(' ');
+                        out.space();
                     }
                     i += 1;
                 }
@@ -236,7 +256,60 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
         }
         after_address = false;
     }
-    out
+    out.text
+}
+
+/// The text written so far. Nothing gets into it but through [`Out::put`],
+/// which holds the module's rule on `//`, `www.` and the [`SCHEMES`].
+#[derive(Default)]
+struct Out {
+    text: String,
+    /// `text` as a reader sees it, with a `)` for each address and a `>` for
+    /// each tag.
+    seen: String,
+}
+
+impl Out {
+    /// Add `written`, which a reader sees as `c`.
+    fn put(&mut self, written: &str, c: char) {
+        let ends = |with: &str| {
+            let start = self.seen.len().checked_sub(with.len());
+            start.is_some_and(|s| self.seen.as_bytes()[s..].eq_ignore_ascii_case(with.as_bytes()))
+        };
+        // Before the dot: some renderers link a `www.` that nothing follows.
+        if c == '.' && ends("www")
+            || !is_space(c) && (ends("//") || ends(":") && SCHEMES.iter().any(|s| ends(s)))
+        {
+            self.space();
+        }
+        self.text.push_str(written);
+        self.seen.push(c);
+    }
+
+    fn space(&mut self) {
+        self.text.push(' ');
+        self.seen.push(' ');
+    }
+
+    /// Whether the last character and `address` could be read as another
+    /// address. Almost any character can be part of the name in a mail
+    /// address.
+    fn joins(&self, address: &str) -> bool {
+        let Some(last) = self.seen.chars().next_back() else {
+            return false;
+        };
+        if address.contains("//") {
+            last.is_alphanumeric() || "+.-@/\\#?&%:<".contains(last)
+        } else {
+            !is_space(last) && !"()[]>".contains(last)
+        }
+    }
+}
+
+/// The white space that ends an address for every reader. Some read on over
+/// others, such as a no-break space.
+fn is_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 /// `text` with a space for every address in it.
@@ -396,15 +469,9 @@ fn step(read: &[Read], i: usize, after_address: bool) -> Step {
             }
         }
         if is(end, '@') {
-            let host = run(end + 1, &|c| c.is_alphanumeric() || "._-".contains(c));
-            let name = written(&read[end + 1..host]);
+            let name = written(&read[end + 1..name_end(read, end + 1)]);
             let name = name.trim_end_matches(['.', '_', '-']);
-            // No part after the first of `Anneal@v1.2-b` starts with a letter.
-            if name
-                .split('.')
-                .skip(1)
-                .any(|part| part.starts_with(char::is_alphabetic))
-            {
+            if is_host(name) {
                 return Step::Address(i, end + 1 + name.chars().count());
             }
         }
@@ -421,13 +488,10 @@ fn step(read: &[Read], i: usize, after_address: bool) -> Step {
     let in_a_path = plain && !after_address && i > 0 && read[i - 1].0.is_alphanumeric();
     if is(i, '/') && is(i + 1, '/') && !in_a_path {
         let host_end = run(i + 2, &|c| !ends_address(c) && !"/?#".contains(c));
-        let host = &read[i + 2..host_end];
-        let named = host.first().is_some_and(|r| r.0.is_alphanumeric())
-            && (written(host) == "localhost"
-                || host.windows(3).any(|w| {
-                    w[1].0 == '.' && w[0].0.is_alphanumeric() && w[2].0.is_alphanumeric()
-                }));
-        if named || host.iter().any(|r| r.0 == '@') {
+        let host = written(&read[i + 2..host_end]);
+        let name = host.split(':').next().unwrap_or_default();
+        let named = name.starts_with(char::is_alphanumeric) && is_host(name);
+        if named || host.contains('@') {
             let to = address_end(read, i + 2);
             if to > i + 2 {
                 return Step::Address(i, to);
@@ -435,6 +499,26 @@ fn step(read: &[Read], i: usize, after_address: bool) -> Step {
         }
     }
     Step::Other
+}
+
+/// Where the letters, digits, `.`, `_` and `-` from `from` on end.
+fn name_end(read: &[Read], from: usize) -> usize {
+    let more = |r: &&Read| r.0.is_alphanumeric() || "._-".contains(r.0);
+    from + read[from..].iter().take_while(more).count()
+}
+
+/// Whether `name` could be a host's: `localhost`, or its last part has two
+/// characters or more, a letter first, and is no element (`Ga@N.As`).
+fn is_host(name: &str) -> bool {
+    let Some((_, last)) = name.trim_end_matches('.').rsplit_once('.') else {
+        return name == "localhost";
+    };
+    let mut last = last.chars();
+    match (last.next(), last.next(), last.next()) {
+        (Some(a), Some(b), None) => a.is_alphabetic() && !(a.is_uppercase() && b.is_lowercase()),
+        (Some(a), Some(_), Some(_)) => a.is_alphabetic(),
+        _ => false,
+    }
 }
 
 /// Where a `www.` starts in `word`, not after a letter or digit.
@@ -483,7 +567,7 @@ fn address_end(read: &[Read], from: usize) -> usize {
 }
 
 /// Whether a renderer that links an address by itself could take more than the
-/// address that ends at `end`: it runs on to ASCII white space or a tag, less
+/// address that ends at `end`: it runs on to white space ([`is_space`]) or a tag, less
 /// the punctuation at its end (`]` is not among it).
 fn runs_on(text: &str, read: &[Read], end: usize) -> bool {
     let after = read[end.min(read.len())..]
@@ -494,7 +578,7 @@ fn runs_on(text: &str, read: &[Read], end: usize) -> bool {
     };
     let (c, at) = read[next];
     let tag = KEPT_TAGS.iter().any(|t| text[at..].starts_with(t));
-    !(c.is_ascii_whitespace() || tag)
+    !(is_space(c) || tag)
 }
 
 /// Whether a character reference (`&name;`, `&#…`) starts at `i`.
@@ -538,7 +622,7 @@ mod tests {
                 "![p][r]\n\n[r]: //x.test/i",
                 "! [p][r]\n\n[r] : (link removed)",
             ),
-            ("[a [b]](https:x.test/i)", "[a [b]] (https:x.test/i)"),
+            ("[a [b]](https:x.test/i)", "[a [b]] (https: x.test/i)"),
             ("![a [b]](/\\x.test/i)", "! [a [b]] (/\\x.test/i)"),
             ("[a][//x.test/i]", "[a][(link removed)]"),
             ("[[//x.test/i|a]]", "[ [(link removed)|a]]"),
@@ -548,7 +632,7 @@ mod tests {
             ("a.www.x.test b", "a. (link removed) b"),
             ("a_www.x.test b", "a_ (link removed) b"),
             ("see www.\u{e9}.x.test b", "see (link removed) b"),
-            ("see www.`@x.test/ b", "see www .`@x.test/ b"),
+            ("see www.`@x.test/ b", "see www .`@ x.test/ b"),
             ("see https:\\/\\/x.test/a, then", "see (link removed), then"),
             ("see https&#58;//x.test/a", "see https& #58;(link removed)"),
             ("<https://x.test/>", "< (link removed)>"),
@@ -644,17 +728,18 @@ mod tests {
     fn a_kept_address_ends_where_the_sources_does() {
         let source = "See https://ok.test and m@ok.test.";
         for (after, want) in [
-            ("`@x.test/`", " `@x.test/`"),
-            ("\"*@x.test/*", " \"*@x.test/*"),
-            ("|@x.test/", " |@x.test/"),
-            ("]`@x.test/`", " ]`@x.test/`"),
+            ("`@x.test/`", " `@ x.test/`"),
+            ("\"*@x.test/*", " \"*@ x.test/*"),
+            ("|@x.test/", " |@ x.test/"),
+            ("]`@x.test/`", " ]`@ x.test/`"),
             ("]", " ]"),
             (")]", " )]"),
             ("!]]", " !]]"),
-            ("&lt;@x.test/", " &lt;@x.test/"),
-            ("<@x.test/", " <@x.test/"),
-            ("\u{a0}@x.test/", " \u{a0}@x.test/"),
+            ("&lt;@x.test/", " &lt;@ x.test/"),
+            ("<@x.test/", " <@ x.test/"),
+            ("\u{a0}@x.test/", " \u{a0}@ x.test/"),
             ("}", " }"),
+            ("\u{c}@x.test/", " \u{c}@ x.test/"),
             ("\\]", " \\]"),
         ] {
             for address in ["https://ok.test", "m@ok.test"] {
@@ -675,6 +760,55 @@ mod tests {
         );
     }
 
+    /// A kept address is not read together with what stands before it.
+    #[test]
+    fn a_kept_address_starts_where_the_sources_does() {
+        let source = "https://ok.test m@ok.test www.ok.test/b //ok.test/c";
+        for (text, want) in [
+            ("evil.<m@ok.test>", "evil. m@ok.test"),
+            ("WWW.<m@ok.test>", "WWW . m@ok.test"),
+            ("\"m@ok.test, a/m@ok.test", "\" m@ok.test, a/ m@ok.test"),
+            ("\u{a0}m@ok.test", "\u{a0} m@ok.test"),
+            ("mailto:m@ok.test", "mailto: m@ok.test"),
+            ("a_www.ok.test/b", "a_ www.ok.test/b"),
+            (
+                "x@<https://ok.test> \u{e9}https://ok.test",
+                "x@ https://ok.test \u{e9} https://ok.test",
+            ),
+            (
+                "http:<//ok.test/c> \u{e9}://ok.test/c",
+                "http: < //ok.test/c > \u{e9}: //ok.test/c",
+            ),
+            ("(m@ok.test) [m@ok.test ]", "(m@ok.test) [m@ok.test ]"),
+            ("<<m@ok.test>", "< m@ok.test"),
+        ] {
+            assert_eq!(strip(text, &[source]), want, "{text}");
+        }
+    }
+
+    /// The module's rule on `//`, schemes, `www.` and `@`, form by form.
+    #[test]
+    fn a_space_follows_what_opens_an_address() {
+        for (text, want) in [
+            ("https://^@x.test/", "https: // ^@ x.test/"),
+            ("ftp://\u{b}@x.test/i", "ftp: // \u{b}@ x.test/i"),
+            ("//|@x.test/www", "// |@ x.test/www"),
+            ("$\\href{http:x.test/q}{E}$", "$\\href{http: x.test/q}{E}$"),
+            (
+                "\\href{JavaScript:alert(1)}",
+                "\\href{JavaScript: alert(1)}",
+            ),
+            ("data\\:x vbscript:x", "data\\: x vbscript: x"),
+            ("awww.x.test", "awww .x.test"),
+            ("awww.a.wWw.b\u{a0}", "awww .a. (link removed)\u{a0}"),
+            ("////x", "// // x"),
+            ("//\u{a0}x.test", "// \u{a0}x.test"),
+            ("\u{e9}@x.test", "\u{e9}@ x.test"),
+        ] {
+            assert_eq!(strip(text, &[]), want, "{text}");
+        }
+    }
+
     /// What is no link stays as it is.
     #[test]
     fn keeps_citations_notation_and_code() {
@@ -683,15 +817,25 @@ mod tests {
             format!("Seen [{id}](doi:10.1/x-y_z) and [{id}] (arxiv:2401.00001)."),
             format!("[{id}], [{id}][{id}] (protocol:Anneal@v1.2-b) #12"),
             "[Gaps](#gaps-and-limits)".into(),
-            "a < b, x: y, 3 // 4, src//lib.rs, 1/2, e.g. this".into(),
-            "Au(111)//Si(111), (0001)//(11-20) and [110]//[1-10]".into(),
-            "```c\n//x = 1; // y\nf(a[i], &b);\n```".into(),
+            "a < b, x: y, 3 // 4, 1/2, e.g. this".into(),
+            "```c\n// x = 1; // y\nf(a[i], &b);\n```".into(),
             "# T\n\n* a\\_b &amp; *c* &alpha;  \r\n\t> d\n\n| e | f |\n|---|---|\n".into(),
             "15 K at 2 @ 3.5 T and Li@C60".into(),
             format!("[{id}](doi:10.1016/S0022-0248(01)01234-5), a"),
             "5 &Aring; &pm; 1 &rarr; &le; 2, &ge; 3 &ne; 4".into(),
         ] {
             assert_eq!(strip(&text, &[]), text);
+        }
+        // A space goes in; no text is lost.
+        for (text, want) in [
+            ("Au(111)//Si(111), //2.5", "Au(111)// Si(111), // 2.5"),
+            ("src//lib.rs and //y.z", "src// lib.rs and // y.z"),
+            ("Ga@N.As, x@y.z", "Ga@ N.As, x@ y.z"),
+            ("metadata:x, file:a", "metadata: x, file: a"),
+            ("C[C@@H](N)C(=O)O", "C[C@@H] (N)C(=O)O"),
+            ("[a](doi:10.1/b(c)", "[a] (doi:10.1/b(c)"),
+        ] {
+            assert_eq!(strip(text, &[]), want);
         }
         assert_eq!(
             strip(&format!("[{id}](https://x.test/{id}): a"), &[]),
@@ -730,11 +874,97 @@ mod tests {
 
     const OK: [&str; 3] = ["https://ok.test/a", "https://ok.test", "m@ok.test"];
 
+    /// The module's rule, with no parser: `out` as written, and again with its
+    /// escapes resolved.
+    fn assert_rule(out: &str) {
+        static NONE: OnceLock<[Regex; 5]> = OnceLock::new();
+        let [escape, kept, address, bracket, reference] = NONE.get_or_init(|| {
+            [
+                r"\\([!-/:-@\[-`{-~])",
+                r"<br ?/?>|</?su[bp]>|\]\((?:#[\w-]*|(?:doi|arxiv):[\w./()-]+)\)",
+                r"(?i)(?://|www\.|(?:https?|ftp|javascript|data|vbscript|file|mailto):)[^ \t\r\n]|[^ \t\r\n]@[\w.-]*\.[a-z]",
+                r"!\[|\]\(|\]:|\[\[|<[A-Za-z/!?]",
+                r"&(?:#[0-9xX]|[A-Za-z0-9]+;)",
+            ]
+            .map(|r| Regex::new(r).unwrap())
+        });
+        let resolved = escape.replace_all(out, "$1").replace("&amp;", "&");
+        for text in [out, &resolved] {
+            let text = without_ok(text);
+            let text = kept.replace_all(&text, "\u{fffc}");
+            for rule in [address, bracket] {
+                let found = rule.find(&text).map(|m| m.as_str());
+                assert_eq!(found, None, "in {out:?}");
+            }
+        }
+        let mut text = out.to_string();
+        for kept in KEPT_REFERENCES {
+            text = text.replace(kept, "\u{fffc}");
+        }
+        let found = reference.find(&text).map(|m| m.as_str());
+        assert_eq!(found, None, "in {out:?}");
+    }
+
+    /// `text` with a mark for each address of [`OK`] that stands by itself.
+    fn without_ok(text: &str) -> String {
+        let (mut out, mut rest) = (String::new(), text);
+        while let Some(c) = rest.chars().next() {
+            let found = OK.iter().find(|ok| {
+                let before = out.chars().next_back().unwrap_or(' ');
+                let starts = if ok.contains("//") {
+                    !before.is_alphanumeric() && !"+.-@/\\#?&%:".contains(before)
+                } else {
+                    " \t\r\n()[]<>".contains(before)
+                };
+                starts
+                    && rest.strip_prefix(**ok).is_some_and(|after| {
+                        let after = after.trim_start_matches(|c| ".,;:!?'\")*_~".contains(c));
+                        after.is_empty()
+                            || after.starts_with([' ', '\t', '\r', '\n'])
+                            || KEPT_TAGS.iter().any(|t| after.starts_with(t))
+                    })
+            });
+            out.push(found.map_or(c, |_| '\u{fffc}'));
+            rest = &rest[found.map_or(c.len_utf8(), |ok| ok.len())..];
+        }
+        out
+    }
+
+    /// [`assert_rule`] sees what it is there for.
+    #[test]
+    fn the_rule_is_checked() {
+        for text in [
+            "//x",
+            "a//\u{a0}",
+            "HTTP:x",
+            "awww.x",
+            "\u{e9}@x.test",
+            "![",
+            "[a](b)",
+            "[a]:",
+            "[[",
+            "<a",
+            "<br",
+            "&#58;",
+            "&colon;",
+            "http\\:x",
+            "evil.m@ok.test",
+            "https://ok.test`",
+            "https://ok.test/b",
+            "[a](javascript: x)",
+        ] {
+            let seen = std::panic::catch_unwind(|| assert_rule(text));
+            assert!(seen.is_err(), "{text}");
+        }
+        assert_rule("https://ok.test/a, (m@ok.test) *https://ok.test*<br>[a](#b) &deg; // www. x");
+    }
+
     /// Three Markdown parsers, each as plain CommonMark and with the GitHub
     /// extensions, find no destination in `out` but [`OK`] and the forms that
     /// are no address, no raw HTML but the kept tags, and leave a renderer
     /// that links addresses in the text it shows none but [`OK`].
     fn assert_clean(out: &str) {
+        assert_rule(out);
         let (mut destinations, mut html, mut shown) = (vec![], vec![], vec![out.to_string()]);
         read_with_pulldown(out, &mut destinations, &mut html, &mut shown);
         read_with_comrak(out, &mut destinations, &mut html, &mut shown);
@@ -763,8 +993,11 @@ mod tests {
         }
         static LINKED: OnceLock<Regex> = OnceLock::new();
         let linked = LINKED.get_or_init(|| {
-            Regex::new(r"(?i)(?:[a-z]://|(?:^|[^\w])//|(?:^|[^a-z0-9])www\.|[a-z0-9.+_-]@)x\.test")
-                .unwrap()
+            // The host may stand after a user name, a path or another host.
+            Regex::new(
+                r"(?i)(?:(?:https?|ftp|javascript|data|vbscript|file|mailto):|//|www\.)[^ \t\r\n<]*x\.test|[^ \t\r\n]@x\.test",
+            )
+            .unwrap()
         });
         for text in shown {
             assert!(!linked.is_match(&text), "{text:?} in {out:?}");
@@ -877,6 +1110,12 @@ mod tests {
                 "<div>", "<!--", "-->", "<?", "<![CDATA[", "]]>", "<sub>", "</sub>", "<br>",
                 "|a|\n|-|\n|", "\n|a|b|\n|-|-|\n|", "\n|-|\n", "\n|-|-|\n", "\\|", "# ", "\n---\n",
                 "- [ ] ", "[!NOTE]\n", "$", "$$", "[[", "]]",
+                "^", "{", "}", "\u{1}", "\u{b}", "\u{c}", "\u{85}", "\u{3000}", "/", ".", "@", "-", "+",
+                "=", "?", "%", ",", "1", "http:", "HTTP:x.test/i", "https://", "ftp://", "//", "www",
+                "WWW.", "awww.", "a_www.x.test", ".x.test", "x.test/", "javascript:x", "data:", "file:",
+                "vbscript:", "mailto:", "evil.", "<m@ok.test>", "<https://ok.test/a>", "e@", "Ga@N.As",
+                "//2.5", "//y.z", "a//b.c", "\\:", "\\.", "\\@", "&amp;#58;", "&deg;", "&Aring;",
+                "\\href{http:x.test/q}{E}", "{style=\"background:url(http:x.test/i)\"}", "[a](doi:10.1/b(c)d)",
             ]), 0..14)
         ) {
             let out = strip(&parts.concat(), &OK);
@@ -927,6 +1166,12 @@ mod tests {
             ("https://ok.test", ".", "`"),
             ("", "](doi:1", ""),
             ("", "\\", ""),
+            ("", "`@a", "."),
+            ("", "`@a.1", ""),
+            ("", "http:", ""),
+            ("", "awww.", ""),
+            ("", "](doi:(", ")"),
+            ("", "](doi:", "()"),
         ] {
             let half = SIZE / 2;
             let text = format!(
