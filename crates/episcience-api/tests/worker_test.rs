@@ -3025,6 +3025,133 @@ async fn a_run_that_lost_its_claim_records_no_failure() {
         assert_eq!(job(a, s).await.0, "running", "{what}");
     }
 }
+
+/// `synthesis.failed` payloads of synthesis `id`, with the actor.
+async fn failures(a: &PgPool, id: Uuid) -> Vec<(Option<Uuid>, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT actor_id, payload FROM events \
+          WHERE event_type = 'synthesis.failed' AND payload ->> 'synthesis_id' = $1",
+    )
+    .bind(id.to_string())
+    .fetch_all(a)
+    .await
+    .expect("events")
+}
+
+/// Every way the queue itself ends a PUBLIC synthesis is announced once: a job
+/// cut off on its last attempt, an expired one and a refused principal's each
+/// publish one `synthesis.failed` with the reason on the row, the job's
+/// principal and the workflow run, and neither a later pass nor another worker
+/// publishes a second one. A group synthesis is ended the same way and not
+/// announced, and a failure the run announced itself is not announced again.
+/// Kills: the mark not set by the claim or by the finish, the mark not
+/// cleared, the mark set for a synthesis that had already ended, the event
+/// published for a group synthesis, or by a worker that publishes none.
+#[tokio::test]
+async fn a_synthesis_the_queue_ended_is_announced_once() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let run_id = Uuid::now_v7();
+    let mut ended = vec![];
+    for (what, set, reason) in [
+        (
+            "cut off",
+            "state = 'running', attempts = max_attempts, started_at = now(), \
+             lease_expires_at = now() - interval '1 second'",
+            "the job was cut off on its last attempt",
+        ),
+        (
+            "expired",
+            "created_at = now() - interval '25 hours'",
+            "expired: the job was more than 24 hours old",
+        ),
+        (
+            "refused",
+            "",
+            "the job ended before the synthesis was finished",
+        ),
+    ] {
+        for visibility in [Visibility::Public, Visibility::Group] {
+            let p = support::principal(a, "p").await;
+            let s = enqueue(a, p.agent, p.agent, p.personal_group, visibility).await;
+            sqlx::query(
+                "UPDATE synthesis_jobs \
+                    SET payload = payload || jsonb_build_object('workflow_run_id', $2::text) \
+                  WHERE id = $1",
+            )
+            .bind(s)
+            .bind(run_id.to_string())
+            .execute(a)
+            .await
+            .unwrap();
+            if set.is_empty() {
+                revoke(a, p.personal_group, p.agent).await;
+            } else {
+                sqlx::query(&format!("UPDATE synthesis_jobs SET {set} WHERE id = $1"))
+                    .bind(s)
+                    .execute(a)
+                    .await
+                    .unwrap();
+            }
+            ended.push((what, visibility, s, p.agent, reason));
+        }
+    }
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    let mut passes = 0;
+    while w.run_once().await.unwrap() != JobOutcome::Idle {
+        passes += 1;
+        assert!(passes < 20, "the queue drains");
+    }
+    for again in [w, worker(&db, Arc::new(DownLlm)).await] {
+        assert_eq!(again.run_once().await.unwrap(), JobOutcome::Idle);
+    }
+    for (what, visibility, s, principal, reason) in ended {
+        let what = format!("{what}, {visibility:?}");
+        assert_eq!(status(a, s).await.0, "failed", "{what}");
+        let want = if visibility == Visibility::Public {
+            vec![(
+                Some(principal),
+                serde_json::json!({
+                    "synthesis_id": s,
+                    "workflow_run_id": run_id,
+                    "failure_reason": reason,
+                }),
+            )]
+        } else {
+            vec![]
+        };
+        assert_eq!(failures(a, s).await, want, "{what}");
+    }
+
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Failed { .. }
+    ));
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, s).await.len(), 1, "announced by the run only");
+
+    // A worker that publishes no events publishes none for the queue either.
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    revoke(a, p.personal_group, p.agent).await;
+    let mut quiet = worker(&db, Arc::new(DownLlm)).await;
+    quiet.handler.publish_events = false;
+    assert!(matches!(
+        quiet.run_once().await.unwrap(),
+        JobOutcome::Failed { .. }
+    ));
+    assert_eq!(status(a, s).await.0, "failed");
+    assert_eq!(failures(a, s).await, vec![]);
+}
+
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database
 /// forced the principal at insert for app sessions; here a privileged

@@ -40,7 +40,8 @@
 //!
 //! A job that ends `failed` before its synthesis did leaves the synthesis
 //! `failed` too: the finish definer writes that, since the worker may hold no
-//! authority to.
+//! authority to. So does the claim, for a job cut off on its last attempt. The
+//! worker then publishes `synthesis.failed` for it ([`announce`]).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,7 @@ use episcience_db::{SynthesisRepository, SynthesisStalenessRepository};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::jobs::announce;
 use crate::jobs::session::{is_transient_db, is_transient_sqlx, OwnerSession, StageSession};
 use crate::jobs::synthesis_job::{RunError, SynthesisJobHandler, SynthesisJobPayload};
 
@@ -102,6 +104,9 @@ enum QueueArgs<'a> {
     /// `retry` and `defer`: the delay, and why.
     Retry { delay_secs: f64, error: &'a str },
 }
+
+/// The most failures the queue recorded that are announced at a time.
+const ANNOUNCE_LIMIT: usize = 50;
 
 /// How long a claim holds a job without being renewed.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(10 * 60);
@@ -598,10 +603,29 @@ impl Worker {
     async fn failed(&self, job: &ClaimedJob, reason: String) -> Result<JobOutcome, sqlx::Error> {
         self.finish(job, "failed", Some(&reason)).await?;
         tracing::warn!(job = %job.job_id, %reason, "synthesis job failed");
+        self.announce_failures().await;
         Ok(JobOutcome::Failed {
             job: job.job_id,
             reason,
         })
+    }
+
+    /// Publish `synthesis.failed` for the syntheses the queue itself ended
+    /// ([`announce`]). A failure is logged; the next claim tries again.
+    async fn announce_failures(&self) {
+        if !self.handler.publish_events {
+            return;
+        }
+        for _ in 0..ANNOUNCE_LIMIT {
+            match announce::announce_one_failure(&self.scoped).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
+                    return;
+                }
+            }
+        }
     }
 
     /// Renew the claim until it is lost; returns only then. A claim that could
@@ -661,6 +685,8 @@ impl Worker {
         .bind(self.lease.as_secs_f64())
         .fetch_optional(&self.resolve_pool)
         .await?;
+        // The claim may have ended jobs that were cut off.
+        self.announce_failures().await;
         let Some(job) = claimed else {
             return Ok(JobOutcome::Idle);
         };

@@ -40,6 +40,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
             "episcience_queue_hold",
             "episcience_queue_renew",
             "episcience_queue_retry",
+            "episcience_queue_take_failure",
         ]
     );
     let db = TestDb::fresh().await;

@@ -34,12 +34,15 @@ DROP FUNCTION public.episcience_queue_finish(uuid, uuid, text, text);
 DROP FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text);
 DROP FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text);
 DROP FUNCTION public.episcience_queue_hold(uuid, uuid);
+DROP FUNCTION public.episcience_queue_take_failure();
 
 DROP INDEX public.synthesis_jobs_principal_claimed_idx;
+DROP INDEX public.synthesis_jobs_failure_unannounced_idx;
 ALTER TABLE public.synthesis_jobs
     DROP COLUMN claim_token,
     DROP COLUMN lease_expires_at,
-    DROP COLUMN last_claimed_at;
+    DROP COLUMN last_claimed_at,
+    DROP COLUMN failure_unannounced;
 
 CREATE FUNCTION public.episcience_queue_claim(p_worker text)
 RETURNS TABLE (job_id uuid, synthesis_id uuid, principal_id uuid, job_type text, payload jsonb,

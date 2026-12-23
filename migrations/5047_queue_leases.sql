@@ -4,15 +4,16 @@ SET LOCAL lock_timeout = '5s';
 -- 5047_queue_leases.sql -- a claim is a lease, the queue takes turns, and a
 -- job waits for its prerequisites.
 --
--- WHAT: three nullable columns on synthesis_jobs (claim_token,
--- lease_expires_at, last_claimed_at) with one index, and the queue definers
--- replaced (EXECUTE to episcience_queue only, as before):
+-- WHAT: four columns on synthesis_jobs (claim_token, lease_expires_at and
+-- last_claimed_at, nullable; failure_unannounced, false) with two indexes, and
+-- the queue definers replaced (EXECUTE to episcience_queue only, as before):
 --   episcience_queue_claim(worker, lease)            the next job, with a token
 --   episcience_queue_renew(job, token, lease)        a longer lease
 --   episcience_queue_finish(job, token, state, err)  running -> complete | failed
 --   episcience_queue_retry(job, token, delay, err)   running -> queued, later
 --   episcience_queue_defer(job, token, delay, err)   the same, attempt returned
 --   episcience_queue_hold(job, token)                lock the job, if still claimed
+--   episcience_queue_take_failure()                  one failure to announce
 --
 -- WHY:
 --   * A job cut off mid-run stayed `running` for good. A running job past its
@@ -26,6 +27,8 @@ SET LOCAL lock_timeout = '5s';
 --     can still expire.
 --   * A job that ends `failed` marks its synthesis failed when the synthesis is
 --     still pending or running: the worker may hold no authority to write it.
+--     The same call sets failure_unannounced, and episcience_queue_take_failure
+--     hands each such synthesis out once, for its `synthesis.failed` event.
 --   * The claim and the finish write a synthesis that another session may hold
 --     locked. They wait one second for a lock, not without end: the claim then
 --     leaves that job to a later claim, and the finish is called again.
@@ -40,10 +43,13 @@ SET LOCAL lock_timeout = '5s';
 ALTER TABLE public.synthesis_jobs
     ADD COLUMN claim_token uuid,
     ADD COLUMN lease_expires_at timestamp with time zone,
-    ADD COLUMN last_claimed_at timestamp with time zone;
+    ADD COLUMN last_claimed_at timestamp with time zone,
+    ADD COLUMN failure_unannounced boolean NOT NULL DEFAULT false;
 
 CREATE INDEX synthesis_jobs_principal_claimed_idx
     ON public.synthesis_jobs (principal_id, last_claimed_at);
+CREATE INDEX synthesis_jobs_failure_unannounced_idx
+    ON public.synthesis_jobs (completed_at) WHERE failure_unannounced;
 
 DROP FUNCTION public.episcience_queue_claim(text);
 DROP FUNCTION public.episcience_queue_finish(uuid, text, text);
@@ -59,6 +65,7 @@ SET lock_timeout = '1s' AS $fn$
 #variable_conflict use_column
 DECLARE
     v_job uuid;
+    v_marked boolean;
 BEGIN
     IF p_worker IS NULL OR btrim(p_worker) = '' THEN
         RAISE EXCEPTION 'episcience queue: a worker name is required' USING ERRCODE = '22004';
@@ -78,12 +85,14 @@ BEGIN
            AND coalesce(j.lease_expires_at, coalesce(j.started_at, j.updated_at) + p_lease) <= now()
            FOR UPDATE OF j SKIP LOCKED
     LOOP
+        v_marked := false;
         BEGIN
             UPDATE syntheses s
                SET status = 'failed',
                    failure_reason = 'the job was cut off on its last attempt'
              WHERE s.id = v_job
-               AND s.status IN ('pending', 'running');
+               AND s.status IN ('pending', 'running', 'verifying');
+            v_marked := FOUND;
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected OR serialization_failure THEN
                 CONTINUE; -- a later claim ends it
@@ -98,6 +107,7 @@ BEGIN
                claim_token = NULL,
                lease_expires_at = NULL,
                last_error = 'the lease of the last attempt ran out',
+               failure_unannounced = v_marked,
                updated_at = now()
          WHERE j.id = v_job;
     END LOOP;
@@ -183,6 +193,7 @@ SET search_path = public, pg_temp
 SET lock_timeout = '1s' AS $fn$
 DECLARE
     v_n integer;
+    v_marked boolean := false;
 BEGIN
     IF p_job IS NULL OR p_token IS NULL OR p_state IS NULL OR p_state NOT IN ('complete', 'failed') THEN
         RAISE EXCEPTION 'episcience queue: finish takes a job, its claim token and the state complete or failed'
@@ -211,13 +222,17 @@ BEGIN
                                          THEN 'expired: the job was more than 24 hours old'
                                          ELSE 'the job ended before the synthesis was finished' END
              WHERE s.id = p_job
-               AND s.status IN ('pending', 'running');
+               AND s.status IN ('pending', 'running', 'verifying');
+            v_marked := FOUND;
         EXCEPTION
             WHEN lock_not_available OR deadlock_detected OR serialization_failure THEN
                 RAISE; -- transient: the worker calls again
             WHEN OTHERS THEN
                 RAISE WARNING 'episcience queue: synthesis % not marked failed: % (%)', p_job, SQLERRM, SQLSTATE;
         END;
+        IF v_marked THEN
+            UPDATE synthesis_jobs j SET failure_unannounced = true WHERE j.id = p_job;
+        END IF;
     END IF;
 END $fn$;
 
@@ -321,3 +336,33 @@ END $fn$;
 ALTER FUNCTION public.episcience_queue_hold(uuid, uuid) OWNER TO epigraph_maintenance;
 REVOKE ALL ON FUNCTION public.episcience_queue_hold(uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.episcience_queue_hold(uuid, uuid) TO episcience_queue;
+
+-- The mark is cleared in the caller's transaction, the one that publishes the
+-- event: both commit, or neither does.
+CREATE FUNCTION public.episcience_queue_take_failure()
+RETURNS TABLE (synthesis_id uuid, principal_id uuid, workflow_run_id text, failure_reason text)
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = public, pg_temp AS $fn$
+#variable_conflict use_column
+BEGIN
+    RETURN QUERY
+    WITH next_failure AS (
+        SELECT j.id, s.failure_reason
+          FROM synthesis_jobs j
+          JOIN syntheses s ON s.id = j.id
+         WHERE j.failure_unannounced
+           AND s.status = 'failed'
+         ORDER BY j.completed_at, j.id
+         LIMIT 1
+         FOR UPDATE OF j SKIP LOCKED
+    )
+    UPDATE synthesis_jobs j
+       SET failure_unannounced = false
+      FROM next_failure n
+     WHERE j.id = n.id
+    RETURNING j.id, j.principal_id, j.payload ->> 'workflow_run_id', n.failure_reason;
+END $fn$;
+
+ALTER FUNCTION public.episcience_queue_take_failure() OWNER TO epigraph_maintenance;
+REVOKE ALL ON FUNCTION public.episcience_queue_take_failure() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.episcience_queue_take_failure() TO episcience_queue;

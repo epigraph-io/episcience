@@ -103,8 +103,9 @@ reason every object an EpiScience migration creates or references is
   a model outage. No existing row changes. Undo (operator request only; the
   step before `5045-undo.sql`): `docs/runbooks/5046-undo.sql`.
 - `5047_queue_leases.sql` — a queue claim is a lease with a token (three
-  nullable columns and an index on `synthesis_jobs`); the queue definers are
-  replaced and take the token, `episcience_queue_renew` is new. The claim takes
+  nullable columns, the mark `failure_unannounced` and two indexes on
+  `synthesis_jobs`); the queue definers are replaced and take the token;
+  `episcience_queue_renew`, `_hold` and `_take_failure` are new. The claim takes
   principals in turn and holds a job while a prerequisite's job is open; a job
   that ends `failed` marks an unfinished synthesis failed. The earlier worker
   claims nothing after it. No existing row changes. Undo (operator request

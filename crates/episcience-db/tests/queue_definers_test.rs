@@ -468,6 +468,7 @@ async fn a_job_cut_off_on_its_last_attempt_ends_with_its_synthesis() {
         ("running", "-1 second"),
         ("complete", "-1 second"),
         ("running", "5 minutes"),
+        ("verifying", "-1 second"),
     ] {
         let s = admin_synthesis(a, h1.agent, status, "group", g, None).await;
         admin_job(a, s, h1.agent, "running", "-1 hour").await;
@@ -494,6 +495,19 @@ async fn a_job_cut_off_on_its_last_attempt_ends_with_its_synthesis() {
     );
     assert_eq!(job_state(a, ids[2]).await.0, "running");
     assert_eq!(synthesis_end(a, ids[2]).await.0, "running");
+    assert_eq!(synthesis_end(a, ids[3]).await.0, "failed");
+    // The claim marked the two it ended, and only those, for their events.
+    let mut taken = std::collections::BTreeSet::new();
+    while let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT synthesis_id FROM public.episcience_queue_take_failure()",
+    )
+    .fetch_optional(&w)
+    .await
+    .unwrap()
+    {
+        assert!(taken.insert(id), "taken once");
+    }
+    assert_eq!(taken, [ids[0], ids[3]].into());
 }
 
 /// A job finished `failed` marks its synthesis failed, with a reason that
@@ -517,6 +531,7 @@ async fn a_failed_job_marks_an_unfinished_synthesis_failed() {
         ),
         ("pending", "failed", Some("authority: raw"), "failed", ended),
         ("running", "failed", None, "failed", ended),
+        ("verifying", "failed", None, "failed", ended),
         ("complete", "failed", Some("late"), "complete", None),
         ("rejected", "failed", Some("late"), "rejected", None),
         ("running", "complete", None, "running", None),
@@ -531,6 +546,47 @@ async fn a_failed_job_marks_an_unfinished_synthesis_failed() {
             (after.to_string(), reason.map(str::to_string)),
             "{before} after {state} ({error:?})"
         );
+    }
+}
+
+/// A synthesis the queue marked failed is handed out for its event once, and
+/// again when the transaction that took it did not commit. One that had
+/// reached its own end is never handed out. Kills: the mark set whether or not
+/// the synthesis was marked, the mark not cleared.
+#[tokio::test]
+async fn a_failure_the_queue_recorded_is_taken_once() {
+    const TAKE: &str = "SELECT synthesis_id, principal_id, failure_reason \
+                          FROM public.episcience_queue_take_failure()";
+    type Taken = Option<(Uuid, Option<Uuid>, Option<String>)>;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    for (before, state) in [
+        ("pending", "failed"),
+        ("failed", "failed"),
+        ("rejected", "failed"),
+        ("running", "complete"),
+    ] {
+        let s = admin_synthesis(a, h1.agent, before, "group", h1.personal_group, None).await;
+        admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+        let (_, _, token) = claim_next(&w).await.expect("claimed");
+        finish(&w, s, token, state, Some("raw")).await;
+        let want = (before == "pending").then(|| {
+            (
+                s,
+                Some(h1.agent),
+                Some("the job ended before the synthesis was finished".to_string()),
+            )
+        });
+        let mut tx = w.begin().await.unwrap();
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&mut *tx).await.unwrap();
+        assert_eq!(taken, want, "{before}");
+        tx.rollback().await.unwrap();
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&w).await.unwrap();
+        assert_eq!(taken, want, "{before}: not taken before the commit");
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&w).await.unwrap();
+        assert_eq!(taken, None, "{before}: once");
     }
 }
 
@@ -773,7 +829,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
     let db = TestDb::fresh().await;
     let a = &db.admin;
     // (signature, which of app / worker / maint may execute it)
-    let expected: [(&str, [bool; 3]); 12] = [
+    let expected: [(&str, [bool; 3]); 13] = [
         (
             "episcience_members_all_public(text,uuid)",
             [true, true, false],
@@ -799,6 +855,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
             [false, true, false],
         ),
         ("episcience_queue_hold(uuid,uuid)", [false, true, false]),
+        ("episcience_queue_take_failure()", [false, true, false]),
         (
             "episcience_owner_worklist(text,integer)",
             [false, true, false],
