@@ -688,6 +688,10 @@ async fn the_5045_undo_refuses_links_and_run_reapplies_it() {
         .execute(a)
         .await
         .expect("5048 is undone next");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5047-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5047 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5046-undo.sql"))
         .execute(a)
         .await

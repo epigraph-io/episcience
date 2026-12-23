@@ -9,7 +9,8 @@
 //! set. It never loads a `.env` file (the checkout's holds the superuser
 //! DSN).
 //!
-//! Three pools on that one DSN, all tagged `application_name=episcience-worker`:
+//! Three pools on that one DSN (`episcience_api::jobs::pools`), all tagged
+//! `application_name=episcience-worker` and with a lock timeout:
 //! - the stamped `ScopedPool` every stage transaction comes from;
 //! - `RESOLVE_POOL` (unstamped): `Viewer::resolve`, the operator-link parity
 //!   check and the queue/worklist definers;
@@ -22,32 +23,18 @@
 //! kernel-maintenance role reachable from the login); the session-GUC probe;
 //! the tenancy contract probe and the schema probe; then the loop.
 
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
+use epigraph_db::SessionGucMode;
+use episcience_api::jobs::pools::{self, APPLICATION_NAME};
 use episcience_api::jobs::worker::Worker;
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tracing_subscriber::EnvFilter;
-
-const APPLICATION_NAME: &str = "episcience-worker";
 
 fn refuse(msg: impl std::fmt::Display) -> ! {
     eprintln!("ERROR: {msg}");
     std::process::exit(2);
-}
-
-/// `url` with `application_name` set (unless the DSN already names one).
-fn with_application_name(url: &str) -> String {
-    if url.contains("application_name=") {
-        url.to_string()
-    } else if url.contains('?') {
-        format!("{url}&application_name={APPLICATION_NAME}")
-    } else {
-        format!("{url}?application_name={APPLICATION_NAME}")
-    }
 }
 
 #[tokio::main]
@@ -64,46 +51,32 @@ async fn main() {
         refuse(e);
     }
     let url = match episcience_api::config::worker_database_url(episcience_api::config::env_value) {
-        Ok(u) => with_application_name(&u),
+        Ok(u) => pools::worker_url(&u),
         Err(e) => refuse(e),
     };
     let mode =
         SessionGucMode::from_env(&std::env::var("EPIGRAPH_SESSION_GUC_MODE").unwrap_or_default());
-    let opts = match PgConnectOptions::from_str(&url) {
-        Ok(o) => o,
-        Err(e) => refuse(format!(
+    if let Err(e) = url.parse::<sqlx::postgres::PgConnectOptions>() {
+        refuse(format!(
             "{} is not a valid DSN: {e}",
             episcience_api::config::WORKER_DATABASE_URL_VAR
-        )),
-    };
+        ));
+    }
 
     tracing::info!("Connecting to PostgreSQL (worker login)...");
-    let plain = |max: u32| {
-        PgPoolOptions::new()
-            .max_connections(max)
-            .acquire_timeout(Duration::from_secs(30))
-            .connect_with(opts.clone())
-    };
-    let resolve_pool = plain(3)
+    let resolve_pool = pools::unstamped(&url)
         .await
         .unwrap_or_else(|e| refuse(format!("connect RESOLVE_POOL: {e}")));
     if let Err(e) = episcience_db::tenancy_contract::refuse_privileged_session(&resolve_pool).await
     {
         refuse(e);
     }
-    let engine_pool = plain(3)
+    let engine_pool = pools::unstamped(&url)
         .await
         .unwrap_or_else(|e| refuse(format!("connect ENGINE_POOL: {e}")));
-    let scoped = ScopedPool::connect_with_options(
-        &url,
-        mode,
-        ScopedPoolOptions {
-            max_connections: 5,
-            ..ScopedPoolOptions::default()
-        },
-    )
-    .await
-    .unwrap_or_else(|e| refuse(format!("connect the stamped pool: {e}")));
+    let scoped = pools::stamped(&url, mode)
+        .await
+        .unwrap_or_else(|e| refuse(format!("connect the stamped pool: {e}")));
     if let Err(e) = scoped.probe_session_gucs().await {
         refuse(e);
     }

@@ -7,6 +7,8 @@
 //! the maintenance-owned queue definers. Every stage's writes run on a
 //! [`StageSession`] stamped as the job's acting principal.
 
+pub mod announce;
+pub mod pools;
 pub mod session;
 pub mod synthesis_job;
 pub mod worker;

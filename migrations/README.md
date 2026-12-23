@@ -102,19 +102,27 @@ reason every object an EpiScience migration creates or references is
   running job back to the queue with its attempt returned, for a usage limit or
   a model outage. No existing row changes. Undo (operator request only; the
   step before `5045-undo.sql`): `docs/runbooks/5046-undo.sql`.
+- `5047_queue_leases.sql` — a queue claim is a lease with a token (three
+  nullable columns, the mark `failure_unannounced` and two indexes on
+  `synthesis_jobs`); the queue definers are replaced and take the token;
+  `episcience_queue_renew`, `_hold` and `_take_failure` are new. The claim takes
+  principals in turn and holds a job while a prerequisite's job is open; a job
+  that ends `failed` marks an unfinished synthesis failed. The earlier worker
+  claims nothing after it. No existing row changes. Undo (operator request
+  only; the step before `5046-undo.sql`): `docs/runbooks/5047-undo.sql`.
 - `5048_deleted_synthesis_keeps_text.sql` — `syntheses_check` and
   `syntheses_check1` accept a `deleted` row that kept its narrative and
   completion time, so a completed synthesis can be soft-deleted; every other
   status keeps the 5032 rule. No row changes. Undo (operator request only;
-  refuses while a deleted synthesis carries its text; a step before
-  `5046-undo.sql`): `docs/runbooks/5048-undo.sql`.
+  refuses while a deleted synthesis carries its text; the step before
+  `5047-undo.sql`): `docs/runbooks/5048-undo.sql`.
 - `5050_derived_rows_follow_parent.sql` — the insert guards of 5035 read the
   parent whose pair they copy `FOR SHARE`, so an insert and a change of its
   parent wait for each other; `episcience_derived_pair_mismatches()` (INVOKER)
   counts the derived rows whose pair is not their parent's; the narrowing sweep
   also narrows those left public under a group parent, and `verify` refuses
-  while any row differs. No row changes in the migration. (5047 to 5049 are
-  reserved for other changes.) Undo (operator request only; the step before
+  while any row differs. No row changes in the migration. (5049 is
+  unused.) Undo (operator request only; the step before
   `5048-undo.sql`): `docs/runbooks/5050-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.

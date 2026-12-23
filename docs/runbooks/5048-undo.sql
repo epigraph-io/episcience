@@ -15,7 +15,7 @@
 --
 -- Afterwards deleting a completed synthesis fails again, whichever binary
 -- runs. It deletes the 5048 ledger row, so a later `episcience-migrate run`
--- re-applies 5048. It is a step before docs/runbooks/5046-undo.sql, which
+-- re-applies 5048. It is the step before docs/runbooks/5047-undo.sql, which
 -- refuses while 5048 is recorded.
 
 SET LOCAL lock_timeout = '5s';

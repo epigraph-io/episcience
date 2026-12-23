@@ -150,8 +150,8 @@ async fn the_privilege_predicate_names_each_drift() {
     let kernel = TestDb::fresh_kernel_only().await;
     let cases: [(&str, &str); 8] = [
         (
-            "GRANT EXECUTE ON FUNCTION public.episcience_queue_claim(text) TO episcience_rw",
-            "episcience_rw EXECUTE episcience_queue_claim(text): true, expected false",
+            "GRANT EXECUTE ON FUNCTION public.episcience_queue_claim(text, interval) TO episcience_rw",
+            "episcience_rw EXECUTE episcience_queue_claim(text,interval): true, expected false",
         ),
         (
             "GRANT SELECT ON public.samples TO epigraph_app",

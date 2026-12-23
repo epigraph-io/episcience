@@ -289,7 +289,7 @@ Synthesis claims connect back into the kernel through two tables:
   | ----------------- | --------------------- | ------------------------------------------------------ |
   | `WAS_DERIVED_FROM`| W3C PROV-O            | This synthesis was derived from the target row.        |
   | `REFINES`         | episcience-specific   | This synthesis refines (replaces, sharpens) the target.|
-  | `COMPOSED_OF`     | episcience-specific   | This synthesis is composed of the listed components.   |
+  | `COMPOSED_OF`     | episcience-specific   | This synthesis was composed with the target's text.    |
   | `ATTRIBUTED_TO`   | episcience-specific (PROV-O-inspired) | This synthesis is attributed to the target agent. |
 
   Only `WAS_DERIVED_FROM` is from the W3C PROV-O standard set; the other three are episcience-specific predicates. The `target_kind` column is restricted to `claim | synthesis | agent`, so the edge can point at a kernel claim, another synthesis, or the responsible agent. An `epigraph_edge_id` column lets episcience pair each PROV-O edge with the kernel edge it mirrors once the worker has written it out — see `synthesis_provo_edges_pending_idx` for the queue of rows still awaiting that write.

@@ -929,7 +929,7 @@ async fn a_privileged_enqueue_must_name_its_principal() {
     assert_eq!(code(r), "23502");
     let mut tx = a.begin().await.unwrap();
     episcience_db::SynthesisJobsRepository::enqueue_tx(
-        &mut *tx,
+        &mut tx,
         s,
         c.h1.agent,
         &serde_json::json!({"agent_id": c.h2.agent}),
@@ -1141,6 +1141,10 @@ async fn the_5035_undo_script_reverts_and_5035_reapplies() {
         .execute(&db.admin)
         .await
         .expect("5048 is undone next");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5047-undo.sql"))
+        .execute(&db.admin)
+        .await
+        .expect("5047 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5046-undo.sql"))
         .execute(&db.admin)
         .await
@@ -2310,6 +2314,10 @@ async fn the_rollback_leaves_values_the_previous_binary_decodes() {
         .execute(a)
         .await
         .expect("5048 is undone next");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5047-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5047 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5046-undo.sql"))
         .execute(a)
         .await

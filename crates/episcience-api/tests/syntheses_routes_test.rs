@@ -1465,6 +1465,153 @@ async fn patch_visibility_owner_succeeds_to_public() {
     cleanup_synthesis(&pool, id).await;
 }
 
+/// A public synthesis with its job row: its owner and its id.
+async fn public_synthesis_with_job(pool: &PgPool) -> (Uuid, Uuid) {
+    let owner = testdb::principal(pool, "owner").await;
+    let id = Uuid::now_v7();
+    SynthesisRepository::create_pending(
+        pool,
+        id,
+        "narrowed while a run writes",
+        owner.agent,
+        None,
+        &[],
+        "anthropic",
+        "claude-sonnet-4-6",
+        episcience_core::Ownership::new(owner.personal_group, Visibility::Public),
+    )
+    .await
+    .expect("seed synthesis");
+    sqlx::query(
+        "INSERT INTO synthesis_jobs (id, job_type, payload, state, principal_id) \
+         VALUES ($1, 'synthesis', jsonb_build_object('synthesis_id', $1), 'queued', $2)",
+    )
+    .bind(id)
+    .bind(owner.agent)
+    .execute(pool)
+    .await
+    .expect("seed job");
+    (owner.agent, id)
+}
+
+/// The PATCH that makes synthesis `id` a group one.
+async fn narrow(server: &TestServer, who: Uuid, id: Uuid) -> TestResponse {
+    let (hn, hv) = bearer(&mint_test_jwt(who));
+    server
+        .patch(&format!("/api/v1/eln/syntheses/{id}/visibility"))
+        .add_header(hn, hv)
+        .json(&serde_json::json!({"visibility": "group"}))
+        .await
+}
+
+async fn visibility_of(pool: &PgPool, id: Uuid) -> String {
+    sqlx::query_scalar("SELECT visibility FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .expect("visibility")
+}
+
+/// A visibility change that meets a run's write in a real deadlock still
+/// succeeds: the run holds the job row and then writes the synthesis, the
+/// request holds the synthesis and waits for the job row. Kills: the retry of
+/// `update_visibility` removed.
+#[tokio::test]
+async fn patch_visibility_survives_a_deadlock_with_a_run() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = &db.admin;
+    let server = build_test_server(pool.clone()).await;
+    let (owner, id) = public_synthesis_with_job(pool).await;
+
+    let mut run = pool.begin().await.unwrap();
+    // The request, which waits first, is the one the database ends.
+    sqlx::query("SET LOCAL deadlock_timeout = '60s'")
+        .execute(&mut *run)
+        .await
+        .unwrap();
+    sqlx::query("SELECT 1 FROM synthesis_jobs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *run)
+        .await
+        .unwrap();
+    let runs_write = async {
+        loop {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
+                  WHERE datname = current_database() AND wait_event_type = 'Lock' \
+                    AND query LIKE 'UPDATE syntheses%')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Only gets through once the request has let the synthesis go.
+        sqlx::query("UPDATE syntheses SET failure_reason = 'written by the run' WHERE id = $1")
+            .bind(id)
+            .execute(&mut *run)
+            .await
+            .expect("the run's write");
+        run.commit().await.unwrap();
+    };
+    let (resp, ()) = tokio::time::timeout(std::time::Duration::from_secs(50), async {
+        tokio::join!(narrow(&server, owner, id), runs_write)
+    })
+    .await
+    .expect("the deadlock is broken");
+
+    assert_eq!(
+        resp.status_code(),
+        axum::http::StatusCode::NO_CONTENT,
+        "{}",
+        resp.text()
+    );
+    assert_eq!(visibility_of(pool, id).await, "group");
+}
+
+/// The retry is bounded, and only a deadlock is retried: a request that loses
+/// every time ends with an error after three runs of its transaction, another
+/// database error after one. Kills: a retry without an end, or of every error.
+#[tokio::test]
+async fn patch_visibility_gives_up_after_three_deadlocks() {
+    for (code, runs) in [("40P01", 3_i64), ("55P03", 1)] {
+        let db = testdb::TestDb::fresh().await;
+        let pool = &db.admin;
+        let server = build_test_server(pool.clone()).await;
+        let (owner, id) = public_synthesis_with_job(pool).await;
+        // A sequence keeps its count when the transaction rolls back.
+        for ddl in [
+            "CREATE SEQUENCE public.test_runs".to_string(),
+            "GRANT USAGE ON SEQUENCE public.test_runs TO PUBLIC".to_string(),
+            format!(
+                "CREATE FUNCTION public.test_lose() RETURNS trigger LANGUAGE plpgsql AS \
+                 $f$ BEGIN PERFORM nextval('public.test_runs'); \
+                 RAISE EXCEPTION 'lost' USING ERRCODE = '{code}'; END $f$"
+            ),
+            "CREATE TRIGGER test_lose BEFORE UPDATE OF visibility ON syntheses \
+             FOR EACH ROW EXECUTE FUNCTION public.test_lose()"
+                .to_string(),
+        ] {
+            sqlx::query(&ddl).execute(pool).await.expect("test trigger");
+        }
+        let resp = narrow(&server, owner, id).await;
+        assert_eq!(
+            resp.status_code(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "{code}"
+        );
+        let ran: i64 = sqlx::query_scalar("SELECT last_value FROM public.test_runs")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(ran, runs, "{code}");
+        assert_eq!(visibility_of(pool, id).await, "public", "{code}");
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Test 28: PATCH visibility — non-owner 403
 // ──────────────────────────────────────────────────────────────────────────────

@@ -13,7 +13,7 @@
 --
 -- No row changes: rows the sweep narrowed stay narrowed. It deletes the 5050
 -- ledger row, so a later `episcience-migrate run` re-applies 5050. It is the
--- step before docs/runbooks/5046-undo.sql, which refuses while 5050 is recorded.
+-- step before docs/runbooks/5048-undo.sql, which refuses while 5050 is recorded.
 
 SET LOCAL lock_timeout = '5s';
 

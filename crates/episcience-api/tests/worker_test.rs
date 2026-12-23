@@ -801,7 +801,7 @@ async fn the_worker_scores_novelty_as_the_job_principal_on_its_stage_session() {
 
 /// T-J2. Full revocation between enqueue and run: the principal holds no
 /// live membership at all. The job ends `failed: authority: …` on its first
-/// attempt, the synthesis row is untouched and no derived row exists.
+/// attempt, its synthesis is marked failed and no derived row exists.
 /// Kills: running before authorizing, and retrying an authority refusal.
 #[tokio::test]
 async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
@@ -823,7 +823,7 @@ async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
     assert_eq!(state, "failed");
     assert!(err.unwrap_or_default().starts_with("authority: "));
     assert_eq!(attempts, 1, "never retried");
-    assert_eq!(status(a, s).await.0, "pending", "the row is untouched");
+    assert_eq!(status(a, s).await.0, "failed", "it ends with its job");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -836,8 +836,8 @@ async fn t_j2_a_fully_revoked_principal_fails_closed_with_nothing_written() {
 /// T-J2b (B-M1). H1 loses team T but keeps its personal group, so it still
 /// resolves with a non-empty writable set: the refusal must come from the
 /// PER-STAGE check (the T-owned synthesis is neither visible nor writable
-/// any more). The job ends `failed: authority`, no stage row changes, and it
-/// is never `complete` nor retried. Kills: authorizing only at job start,
+/// any more). The job ends `failed: authority`, its synthesis with it, no stage
+/// writes a row, and it is never `complete` nor retried. Kills: authorizing only at job start,
 /// and treating a stage refusal as transient.
 #[tokio::test]
 async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
@@ -863,7 +863,7 @@ async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
     }
     let (state, _, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -876,7 +876,7 @@ async fn t_j2b_losing_the_owner_group_mid_life_stops_every_stage() {
 /// write it (a `reader` of team T, the synthesis `group(T)`) passes the start
 /// authorization (its personal group is writable) and the synthesis is
 /// visible to it, so only the per-stage writable check can refuse. The job
-/// ends `failed: authority` with nothing written. Kills: the owner-group
+/// ends `failed: authority` with no stage row written. Kills: the owner-group
 /// writable check removed from `StageSession::begin` (visibility alone would
 /// let the stages run, and row security would then refuse mid-stage as a
 /// transient error that is retried).
@@ -906,7 +906,7 @@ async fn t_j2c_a_reader_of_the_owner_group_cannot_run_its_job() {
     }
     let (state, _, attempts, _) = job(a, s).await;
     assert_eq!((state.as_str(), attempts), ("failed", 1));
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -1517,8 +1517,8 @@ async fn t_j8_the_seed_filter_keeps_public_and_own_group_claims_only() {
 }
 
 /// T-J9. A job older than 24 h is failed `expired` without running: the
-/// synthesis stays pending, nothing derived exists. Kills: the age cap
-/// removed or checked after the stages.
+/// synthesis shows as failed with a reason, nothing derived exists. Kills: the
+/// age cap removed or checked after the stages, the synthesis left pending.
 #[tokio::test]
 async fn t_j9_a_job_older_than_a_day_is_failed_unrun() {
     let db = TestDb::fresh().await;
@@ -1538,7 +1538,14 @@ async fn t_j9_a_job_older_than_a_day_is_failed_unrun() {
             reason: REASON_EXPIRED.into()
         }
     );
-    assert_eq!(status(a, s).await.0, "pending");
+    assert_eq!(status(a, s).await.0, "failed");
+    let reason: Option<String> =
+        sqlx::query_scalar("SELECT failure_reason FROM syntheses WHERE id = $1")
+            .bind(s)
+            .fetch_one(a)
+            .await
+            .unwrap();
+    assert!(reason.unwrap_or_default().starts_with("expired"));
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
 }
 
@@ -1570,6 +1577,7 @@ async fn an_operated_principal_is_failed_unrun() {
             reason: REASON_OPERATED.into()
         }
     );
+    assert_eq!(status(a, s).await.0, "failed");
     assert_eq!(derived(a, s).await, (0, 0, 0, 0));
     assert_eq!(
         engine_recall_rows(a).await,
@@ -2163,6 +2171,7 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
         resolve_pool: w.resolve_pool.clone(),
         principal: h1.agent,
         synthesis_id: s,
+        claim: None,
     });
     match session.begin().await {
         Err(SessionError::Db(_)) => {}
@@ -2385,7 +2394,7 @@ async fn a_panicking_stage_fails_the_job_and_the_worker_goes_on() {
 /// A worker whose RESOLVE_POOL (the pool every queue-definer call uses) runs
 /// with a 300 ms lock timeout, so a queue call blocked on the job row fails
 /// with `55P03` (lock not available), a transient failure. Stages run on the
-/// stamped pool, which has no lock timeout.
+/// worker's own stamped pool, whose lock timeout is longer.
 async fn short_lock_worker(db: &TestDb, llm: Arc<dyn LlmProvider>, name: &str) -> Worker {
     let base = worker(db, llm).await;
     let short_lock = PgPoolOptions::new()
@@ -2396,9 +2405,14 @@ async fn short_lock_worker(db: &TestDb, llm: Arc<dyn LlmProvider>, name: &str) -
         )
         .await
         .expect("resolve pool with a short lock timeout");
+    // The worker's own stage pool settings: a stage waits a bounded time too.
+    let url = episcience_api::jobs::pools::worker_url(&db.login_url(WORKER_LOGIN));
+    let scoped = episcience_api::jobs::pools::stamped(&url, SessionGucMode::Session)
+        .await
+        .expect("the stamped pool");
     Worker::new(
         name.into(),
-        base.scoped.clone(),
+        Arc::new(scoped),
         short_lock,
         base.handler.clone(),
         Duration::ZERO,
@@ -2430,7 +2444,7 @@ const WAIT: Duration = Duration::from_secs(90);
 /// (`55P03`); the test releases the lock only after seeing that first try
 /// end, and the next try completes the job. Kills: the bounded retry
 /// disabled (the first `55P03` is returned: `run_once` errs and the job
-/// stays `running`, which the claim definer never picks up again).
+/// stays `running` until its lease is out, and then runs a second time).
 #[tokio::test]
 async fn a_finish_blocked_once_is_tried_again_and_completes_the_job() {
     let db = TestDb::fresh().await;
@@ -2568,6 +2582,676 @@ async fn a_retry_that_keeps_failing_transiently_leaves_the_job_running() {
     assert_eq!((state.as_str(), attempts, rows), ("running", 1, 1));
 }
 
+/// Every compose prompt that reached the wrapped LLM.
+struct ComposeCapture {
+    inner: Arc<dyn LlmProvider>,
+    composed: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl LlmProvider for ComposeCapture {
+    fn name(&self) -> &str {
+        "capture"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "capture"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        if prompt.contains("{{CLUSTER_") {
+            self.composed.lock().unwrap().push(prompt.to_string());
+        }
+        self.inner.complete_json(prompt).await
+    }
+}
+
+/// The claim lease of the job's row, moved into the past: what the clock does
+/// once nobody renews it.
+async fn run_out_lease(a: &PgPool, id: Uuid) {
+    sqlx::query(
+        "UPDATE synthesis_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(a)
+    .await
+    .expect("run out the lease");
+}
+
+/// A worker killed while it ran a job (its task aborted at the first model
+/// call, clusters already written) leaves the job `running`; once the lease is
+/// out another worker claims it and completes the synthesis, on the second
+/// attempt. Kills: a running job never claimed again, a claim that ignores the
+/// lease, a second run that cannot start from a half-done first one.
+#[tokio::test]
+async fn a_killed_workers_job_runs_again() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let (llm, entered, _open) = gate(valid_llm(&db, s));
+    let killed = worker(&db, llm).await;
+    let run = tokio::spawn(async move { killed.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    assert!(derived(a, s).await.0 > 0, "killed half-way");
+    assert_eq!(job(a, s).await.0, "running");
+
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle, "leased");
+    run_out_lease(a, s).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let (state, err, attempts, rows) = job(a, s).await;
+    assert_eq!(
+        (state.as_str(), attempts, rows),
+        ("complete", 2, 1),
+        "{err:?}"
+    );
+    assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// A run longer than its lease keeps the job, because the worker renews the
+/// claim while it works. Kills: the renewal removed (the second worker would
+/// claim the job, and the first would lose it).
+#[tokio::test]
+async fn a_run_longer_than_its_lease_keeps_the_job() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let (llm, entered, open) = gate(valid_llm(&db, s));
+    let mut w = worker(&db, llm).await;
+    w.lease = Duration::from_secs(5);
+    let run = tokio::spawn(async move { w.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    let other = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(other.run_once().await.unwrap(), JobOutcome::Idle);
+    open.send(()).expect("still running");
+    assert_eq!(
+        tokio::time::timeout(WAIT, run)
+            .await
+            .expect("run_once ends")
+            .expect("task")
+            .unwrap(),
+        JobOutcome::Completed(s)
+    );
+    assert_eq!(job(a, s).await.2, 1, "one attempt");
+}
+
+/// A worker that lost its claim (it was cut off long enough for another one to
+/// claim the job) drops its run and changes nothing: the other claim's worker
+/// finishes the job. Kills: the claim watch removed from the run (the first
+/// worker would wait at the model for good), a lost claim reported as a failure.
+#[tokio::test]
+async fn a_worker_that_lost_its_claim_drops_the_run() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let (llm, entered, _open) = gate(valid_llm(&db, s));
+    let mut first = worker(&db, llm).await;
+    first.lease = Duration::from_secs(20);
+    let run = tokio::spawn(async move { first.run_once().await });
+    tokio::time::timeout(WAIT, entered)
+        .await
+        .expect("the run reaches the model")
+        .expect("gate");
+    let second = worker(&db, valid_llm(&db, s)).await;
+    // Again when the first worker's renewal came between the two calls.
+    let taken = tokio::time::timeout(WAIT, async {
+        loop {
+            run_out_lease(a, s).await;
+            match second.run_once().await.unwrap() {
+                JobOutcome::Idle => {}
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the second worker claims the job");
+    assert_eq!(taken, JobOutcome::Completed(s));
+    assert_eq!(
+        tokio::time::timeout(WAIT, run)
+            .await
+            .expect("the first run is dropped, its model call unanswered")
+            .expect("task")
+            .unwrap(),
+        JobOutcome::Lost(s)
+    );
+    let (state, err, attempts, _) = job(a, s).await;
+    assert_eq!((state.as_str(), attempts), ("complete", 2), "{err:?}");
+    assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// A synthesis with prerequisites is composed with the text of those that
+/// completed, and only those its own readers may see: its owner group's one is
+/// in the compose prompt, one of another group is not, and neither is one that
+/// failed. Kills: the prerequisites not handed to the composer, the audience
+/// rule dropped from the read.
+#[tokio::test]
+async fn a_synthesis_is_composed_with_its_prerequisites_text() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let team = support::team_group(a, &h1, &[]).await;
+    let mut pre = vec![];
+    for (group, narrative) in [
+        (h1.personal_group, Some("the crease pattern folds flat")),
+        (team, Some("the team only text")),
+        (h1.personal_group, None),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, \
+                 clustering_method, llm_provider, llm_model, content_hash, visibility, \
+                 owner_group_id, narrative, completed_at) \
+             VALUES ($1, 'an earlier question', $2, \
+                     CASE WHEN $4::text IS NULL THEN 'failed' ELSE 'complete' END, '{}'::jsonb, \
+                     'signed_louvain', 'p', 'm', decode(repeat('00', 32), 'hex'), 'group', $3, \
+                     $4, CASE WHEN $4::text IS NULL THEN NULL ELSE now() END)",
+        )
+        .bind(id)
+        .bind(h1.agent)
+        .bind(group)
+        .bind(narrative)
+        .execute(a)
+        .await
+        .expect("prerequisite");
+        pre.push(id);
+    }
+    let s = Uuid::now_v7();
+    episcience_db::SynthesisRepository::create_pending(
+        a,
+        s,
+        "origami",
+        h1.agent,
+        None,
+        &pre,
+        "mock",
+        "mock-model",
+        episcience_core::Ownership::new(h1.personal_group, Visibility::Group),
+    )
+    .await
+    .expect("create_pending");
+    let payload = serde_json::json!({
+        "synthesis_id": s, "query": "origami", "traversal_config": null,
+        "agent_id": h1.agent, "parent_synthesis_id": null,
+        "prereq_synthesis_ids": pre, "workflow_run_id": null,
+    });
+    sqlx::query(
+        "INSERT INTO synthesis_jobs (id, job_type, payload, state, principal_id)
+         VALUES ($1, 'synthesis', $2, 'queued', $3)",
+    )
+    .bind(s)
+    .bind(payload)
+    .bind(h1.agent)
+    .execute(a)
+    .await
+    .expect("job");
+
+    let composed = Arc::new(Mutex::new(vec![]));
+    let w = worker(
+        &db,
+        Arc::new(ComposeCapture {
+            inner: valid_llm(&db, s),
+            composed: composed.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let prompts = composed.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "one compose call");
+    assert!(
+        prompts[0].contains("the crease pattern folds flat"),
+        "{}",
+        prompts[0]
+    );
+    assert!(prompts[0].contains("an earlier question"));
+    assert!(!prompts[0].contains("the team only text"));
+}
+
+/// A synthesis of `owner`'s with this `status` and `narrative`, and no job.
+async fn prior(
+    a: &PgPool,
+    owner: &Principal,
+    status: &str,
+    query: &str,
+    narrative: Option<&str>,
+) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, \
+             clustering_method, llm_provider, llm_model, content_hash, visibility, \
+             owner_group_id, narrative, completed_at) \
+         VALUES ($1, $2, $3, $4::text, '{}'::jsonb, 'signed_louvain', 'p', 'm', \
+                 decode(repeat('00', 32), 'hex'), 'public', $5, $6, \
+                 CASE WHEN $4::text = 'complete' THEN now() END)",
+    )
+    .bind(id)
+    .bind(query)
+    .bind(owner.agent)
+    .bind(status)
+    .bind(owner.personal_group)
+    .bind(narrative)
+    .execute(a)
+    .await
+    .expect("an earlier synthesis");
+    id
+}
+
+/// A PUBLIC synthesis says it is composed of those prerequisites whose text its
+/// narrative was composed with, and of no other: one that failed and one that
+/// was rejected get no `COMPOSED_OF` edge, in the outbox or in the kernel. The
+/// row still names all three (the publishability checks read them there).
+/// Kills: the edges planned from every prerequisite of the row.
+#[tokio::test]
+async fn only_prerequisites_whose_text_was_used_get_a_composed_of_edge() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let failed = prior(a, &h1, "failed", "q-failed", None).await;
+    let rejected = prior(a, &h1, "rejected", "q-rejected", None).await;
+    let used = prior(a, &h1, "complete", "q-used", Some("used text")).await;
+    let pre = vec![failed, rejected, used];
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE syntheses SET prereq_synthesis_ids = $2 WHERE id = $1")
+        .bind(s)
+        .bind(&pre)
+        .execute(a)
+        .await
+        .expect("prerequisites");
+    let composed = Arc::new(Mutex::new(vec![]));
+    let w = worker(
+        &db,
+        Arc::new(ComposeCapture {
+            inner: valid_llm(&db, s),
+            composed: composed.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let prompt = composed.lock().unwrap().join("\n");
+    assert!(prompt.contains("used text"), "{prompt}");
+    assert!(
+        !prompt.contains("q-rejected") && !prompt.contains("q-failed"),
+        "{prompt}"
+    );
+    let planned: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM synthesis_provo_edges \
+          WHERE synthesis_id = $1 AND predicate = 'COMPOSED_OF'",
+    )
+    .bind(s)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(planned, vec![used]);
+    let in_kernel: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT target_id FROM edges WHERE source_id = $1 AND target_id = ANY ($2)",
+    )
+    .bind(s)
+    .bind(&pre)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(in_kernel, vec![used]);
+    let on_row: Vec<Uuid> =
+        sqlx::query_scalar("SELECT unnest(prereq_synthesis_ids) FROM syntheses WHERE id = $1")
+            .bind(s)
+            .fetch_all(a)
+            .await
+            .unwrap();
+    assert_eq!(on_row, pre);
+}
+
+/// A worker on the pools `episcience-worker` opens (`jobs::pools`), no setting
+/// changed.
+async fn deployed_worker(db: &TestDb, llm: Arc<dyn LlmProvider>) -> Worker {
+    use episcience_api::jobs::pools;
+    let url = pools::worker_url(&db.login_url(WORKER_LOGIN));
+    let base = worker(db, llm).await;
+    let mut handler = base.handler.clone();
+    handler.pool = pools::unstamped(&url).await.expect("ENGINE_POOL");
+    Worker::new(
+        "worker-test-deployed".into(),
+        Arc::new(
+            pools::stamped(&url, SessionGucMode::Session)
+                .await
+                .expect("the stamped pool"),
+        ),
+        pools::unstamped(&url).await.expect("RESOLVE_POOL"),
+        handler,
+        // Longer than the test, so that a retried job is not claimed again.
+        Duration::from_secs(600),
+    )
+}
+
+/// Another session's row lock on synthesis `id`, held until it is rolled back.
+async fn lock_synthesis(a: &PgPool, id: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = a.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM syntheses WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("lock the synthesis");
+    tx
+}
+
+/// A synthesis another session holds locked does not stop the claim: A's job
+/// was cut off on its last attempt and its synthesis is locked, and the worker
+/// still runs B's job; A's job ends once the lock is gone. On the worker's own
+/// pool settings. Kills: the claim's lock timeout (the claim waits as long as
+/// the lock is held, up to the pool's timeout, and then fails).
+#[tokio::test]
+async fn a_locked_synthesis_does_not_stop_the_claim() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let h2 = support::principal(a, "h2").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let b = enqueue(a, h2.agent, h2.agent, h2.personal_group, Visibility::Group).await;
+    sqlx::query(
+        "UPDATE synthesis_jobs SET state = 'running', attempts = max_attempts, \
+                started_at = now(), lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(s)
+    .execute(a)
+    .await
+    .unwrap();
+    let w = deployed_worker(&db, valid_llm(&db, b)).await;
+    let lock = lock_synthesis(a, s).await;
+    let ran = tokio::time::timeout(WAIT, w.run_once()).await;
+    assert_eq!(
+        ran.expect("the claim does not wait for the lock").unwrap(),
+        JobOutcome::Completed(b)
+    );
+    assert_eq!(job(a, s).await.0, "running", "left to a later claim");
+    lock.rollback().await.unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(job(a, s).await.0, "failed");
+}
+
+/// A job claimed again while another session (a suspended worker, inside a
+/// stage) still holds its synthesis locked: the run gives up on the lock while
+/// its lease is being renewed, goes back to the queue, and B's job runs, the
+/// lock still held. On the worker's own pool settings. Kills: the pools' lock
+/// timeout (the run would wait, and renew its claim, for as long as the lock is
+/// held).
+#[tokio::test]
+async fn a_run_blocked_on_a_locked_synthesis_gives_the_queue_back() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let h2 = support::principal(a, "h2").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query(
+        "UPDATE synthesis_jobs SET state = 'running', attempts = 1, started_at = now(), \
+                lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(s)
+    .execute(a)
+    .await
+    .unwrap();
+    let b = enqueue(a, h2.agent, h2.agent, h2.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(b)
+        .execute(a)
+        .await
+        .unwrap();
+    let mut w = deployed_worker(&db, valid_llm(&db, b)).await;
+    w.lease = Duration::from_secs(30);
+    let lock = lock_synthesis(a, s).await;
+    let ran = tokio::time::timeout(Duration::from_secs(60), w.run_once())
+        .await
+        .expect("the run does not wait for the lock")
+        .unwrap();
+    match ran {
+        JobOutcome::Retried { job, reason } => {
+            assert_eq!(job, s);
+            assert!(reason.contains("lock timeout"), "{reason}");
+        }
+        o => panic!("expected a retry, got {o:?}"),
+    }
+    assert_eq!(job(a, s).await.0, "queued");
+    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+        .bind(b)
+        .execute(a)
+        .await
+        .unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(b));
+    lock.rollback().await.unwrap();
+}
+
+/// A finish that runs into its lock timeout is called again and its result
+/// kept: the job of a refused principal ends `failed`, with its synthesis,
+/// after another session held the synthesis locked during the first call. On
+/// the worker's own pool settings. Kills: the lock timeout treated as an
+/// answer (the job ends with its synthesis left `pending`), the finish not
+/// tried again, the finish's own lock timeout (its first call would still be
+/// waiting when the lock goes).
+#[tokio::test]
+async fn a_finish_that_times_out_on_a_lock_is_called_again() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE synthesis_jobs SET job_type = 'unknown' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = deployed_worker(&db, valid_llm(&db, s)).await;
+    let lock = lock_synthesis(a, s).await;
+    let run = tokio::spawn(async move { w.run_once().await });
+    let mut calls = std::collections::BTreeSet::new();
+    tokio::time::timeout(WAIT, async {
+        while calls.len() < 2 && !run.is_finished() {
+            calls.extend(waiting_calls(a, "episcience_queue_finish").await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a second finish call, or the end of the run");
+    lock.rollback().await.unwrap();
+    let ran = tokio::time::timeout(WAIT, run)
+        .await
+        .expect("run_once ends")
+        .expect("task")
+        .expect("the finish got through");
+    assert!(
+        matches!(ran, JobOutcome::Failed { job, .. } if job == s),
+        "{ran:?}"
+    );
+    assert_eq!(calls.len(), 2, "the first call timed out");
+    assert_eq!(job(a, s).await.0, "failed");
+    assert_eq!(status(a, s).await.0, "failed");
+}
+
+/// A run whose job another claim took meanwhile, and whose model call then
+/// fails: nothing is written to the synthesis the other claim is running, and
+/// no event is published, whatever attempt the job is on and whether the model
+/// failed or was unavailable. Kills: the claim check before the failure is
+/// recorded, or before the row goes back to `pending`.
+#[tokio::test]
+async fn a_run_that_lost_its_claim_records_no_failure() {
+    let unavailable: Arc<dyn LlmProvider> = Arc::new(UnavailableLlm {
+        limit: true,
+        calls: Mutex::new(0),
+        up: std::sync::atomic::AtomicBool::new(false),
+        inner: Arc::new(DownLlm),
+    });
+    for (llm, attempts) in [
+        (Arc::new(DownLlm) as Arc<dyn LlmProvider>, 2),
+        (Arc::new(DownLlm), 3),
+        (unavailable, 2),
+    ] {
+        let what = format!("{} on attempt {attempts}", llm.name());
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        let (llm, entered, open) = gate(llm);
+        let w = worker(&db, llm).await;
+        let run = tokio::spawn(async move { w.run_once().await });
+        tokio::time::timeout(WAIT, entered)
+            .await
+            .expect("the run reaches the model")
+            .expect("gate");
+        // What the claim does when it hands the job to another worker.
+        sqlx::query(
+            "UPDATE synthesis_jobs SET claim_token = gen_random_uuid(), attempts = $2 WHERE id = $1",
+        )
+        .bind(s)
+        .bind(attempts)
+        .execute(a)
+        .await
+        .unwrap();
+        open.send(()).expect("open the gate");
+        let ran = tokio::time::timeout(WAIT, run)
+            .await
+            .expect("run_once ends")
+            .expect("task");
+        assert_eq!(ran.unwrap(), JobOutcome::Lost(s), "{what}");
+        assert_eq!(status(a, s).await.0, "running", "{what}");
+        assert_eq!(events(a, s).await, Vec::<String>::new(), "{what}");
+        assert_eq!(job(a, s).await.0, "running", "{what}");
+    }
+}
+
+/// `synthesis.failed` payloads of synthesis `id`, with the actor.
+async fn failures(a: &PgPool, id: Uuid) -> Vec<(Option<Uuid>, serde_json::Value)> {
+    sqlx::query_as(
+        "SELECT actor_id, payload FROM events \
+          WHERE event_type = 'synthesis.failed' AND payload ->> 'synthesis_id' = $1",
+    )
+    .bind(id.to_string())
+    .fetch_all(a)
+    .await
+    .expect("events")
+}
+
+/// Every way the queue itself ends a PUBLIC synthesis is announced once: a job
+/// cut off on its last attempt, an expired one and a refused principal's each
+/// publish one `synthesis.failed` with the reason on the row, the job's
+/// principal and the workflow run, and neither a later pass nor another worker
+/// publishes a second one. A group synthesis is ended the same way and not
+/// announced, and a failure the run announced itself is not announced again.
+/// Kills: the mark not set by the claim or by the finish, the mark not
+/// cleared, the mark set for a synthesis that had already ended, the event
+/// published for a group synthesis, or by a worker that publishes none.
+#[tokio::test]
+async fn a_synthesis_the_queue_ended_is_announced_once() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let run_id = Uuid::now_v7();
+    let mut ended = vec![];
+    for (what, set, reason) in [
+        (
+            "cut off",
+            "state = 'running', attempts = max_attempts, started_at = now(), \
+             lease_expires_at = now() - interval '1 second'",
+            "the job was cut off on its last attempt",
+        ),
+        (
+            "expired",
+            "created_at = now() - interval '25 hours'",
+            "expired: the job was more than 24 hours old",
+        ),
+        (
+            "refused",
+            "",
+            "the job ended before the synthesis was finished",
+        ),
+    ] {
+        for visibility in [Visibility::Public, Visibility::Group] {
+            let p = support::principal(a, "p").await;
+            let s = enqueue(a, p.agent, p.agent, p.personal_group, visibility).await;
+            sqlx::query(
+                "UPDATE synthesis_jobs \
+                    SET payload = payload || jsonb_build_object('workflow_run_id', $2::text) \
+                  WHERE id = $1",
+            )
+            .bind(s)
+            .bind(run_id.to_string())
+            .execute(a)
+            .await
+            .unwrap();
+            if set.is_empty() {
+                revoke(a, p.personal_group, p.agent).await;
+            } else {
+                sqlx::query(&format!("UPDATE synthesis_jobs SET {set} WHERE id = $1"))
+                    .bind(s)
+                    .execute(a)
+                    .await
+                    .unwrap();
+            }
+            ended.push((what, visibility, s, p.agent, reason));
+        }
+    }
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    let mut passes = 0;
+    while w.run_once().await.unwrap() != JobOutcome::Idle {
+        passes += 1;
+        assert!(passes < 20, "the queue drains");
+    }
+    for again in [w, worker(&db, Arc::new(DownLlm)).await] {
+        assert_eq!(again.run_once().await.unwrap(), JobOutcome::Idle);
+    }
+    for (what, visibility, s, principal, reason) in ended {
+        let what = format!("{what}, {visibility:?}");
+        assert_eq!(status(a, s).await.0, "failed", "{what}");
+        let want = if visibility == Visibility::Public {
+            vec![(
+                Some(principal),
+                serde_json::json!({
+                    "synthesis_id": s,
+                    "workflow_run_id": run_id,
+                    "failure_reason": reason,
+                }),
+            )]
+        } else {
+            vec![]
+        };
+        assert_eq!(failures(a, s).await, want, "{what}");
+    }
+
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Failed { .. }
+    ));
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, s).await.len(), 1, "announced by the run only");
+
+    // A worker that publishes no events publishes none for the queue either.
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    revoke(a, p.personal_group, p.agent).await;
+    let mut quiet = worker(&db, Arc::new(DownLlm)).await;
+    quiet.handler.publish_events = false;
+    assert!(matches!(
+        quiet.run_once().await.unwrap(),
+        JobOutcome::Failed { .. }
+    ));
+    assert_eq!(status(a, s).await.0, "failed");
+    assert_eq!(failures(a, s).await, vec![]);
+}
+
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database
 /// forced the principal at insert for app sessions; here a privileged
@@ -2691,8 +3375,8 @@ async fn the_recall_audit_row_names_the_acting_principal_not_the_author_or_owner
 /// principal on A's owner session, so without the check the stages would
 /// run on the payload's synthesis B under A's authority. Job A (H1's
 /// synthesis) carries a payload naming B (H2's PUBLIC synthesis, readable by
-/// H1): the job ends `failed` with the payload reason, and neither A nor B
-/// gets a status change or a derived row. Kills: the worker's payload/job
+/// H1): the job ends `failed` with the payload reason, A with it, B keeps its
+/// status, and neither gets a derived row. Kills: the worker's payload/job
 /// consistency check removed (the job would then end with a stage error or a
 /// retry, never this reason).
 #[tokio::test]
@@ -2722,8 +3406,8 @@ async fn a_payload_that_names_another_synthesis_is_failed_unrun() {
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
     assert!(err.unwrap_or_default().contains("names another synthesis"));
-    for id in [s, b] {
-        assert_eq!(status(a, id).await.0, "pending", "{id}");
+    for (id, want) in [(s, "failed"), (b, "pending")] {
+        assert_eq!(status(a, id).await.0, want, "{id}");
         assert_eq!(derived(a, id).await, (0, 0, 0, 0), "{id}");
     }
 }
@@ -2850,4 +3534,102 @@ async fn a_rejected_synthesis_spawns_its_refinement_on_the_worker_login() {
         JobOutcome::Completed(child)
     );
     assert_eq!(status(a, child).await.0, "rejected");
+}
+
+/// Public syntheses the queue ended and nobody has announced yet, oldest first.
+async fn unannounced(db: &TestDb, n: usize) -> Vec<Uuid> {
+    let a = &db.admin;
+    let mut quiet = worker(db, Arc::new(DownLlm)).await;
+    quiet.handler.publish_events = false;
+    let mut ended = vec![];
+    for _ in 0..n {
+        let p = support::principal(a, "p").await;
+        let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+        revoke(a, p.personal_group, p.agent).await;
+        assert!(matches!(
+            quiet.run_once().await.unwrap(),
+            JobOutcome::Failed { job, .. } if job == s
+        ));
+        ended.push(s);
+    }
+    assert_eq!(marked(a).await, ended);
+    ended
+}
+
+/// The jobs whose failure is still to be announced, oldest first.
+async fn marked(a: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM synthesis_jobs WHERE failure_unannounced ORDER BY completed_at, id",
+    )
+    .fetch_all(a)
+    .await
+    .unwrap()
+}
+
+/// An event that cannot be written for a passing reason is kept for later: with
+/// `events` locked past the lock timeout every mark stays, the pass stops at the
+/// first one instead of waiting for each, and once the lock is gone each event
+/// is published exactly once. On the worker's own pools. Kills: the error
+/// swallowed and the mark cleared, or the pass going on after it.
+#[tokio::test]
+async fn a_failure_is_announced_later_when_events_is_locked() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 3).await;
+    let w = deployed_worker(&db, Arc::new(DownLlm)).await;
+
+    let mut lock = a.begin().await.unwrap();
+    sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let ran = tokio::time::timeout(WAIT, w.run_once())
+        .await
+        .expect("the pass ends");
+    assert_eq!(ran.unwrap(), JobOutcome::Idle);
+    let waited = started.elapsed();
+    // One lock timeout is 10 s; two are 20.
+    assert!(
+        (Duration::from_secs(9)..Duration::from_secs(18)).contains(&waited),
+        "one wait, not one for each mark: {waited:?}"
+    );
+    assert_eq!(marked(a).await, ended, "every mark is still set");
+    lock.rollback().await.unwrap();
+
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        for s in &ended {
+            assert_eq!(failures(a, *s).await.len(), 1, "published once");
+        }
+    }
+    assert_eq!(marked(a).await, Vec::<Uuid>::new());
+}
+
+/// An event the database refuses is not tried again, and does not hold back the
+/// ones behind it. Kills: a rollback on every error, which would hand out the
+/// same mark first for ever.
+#[tokio::test]
+async fn a_refused_failure_event_does_not_hold_back_the_next() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 2).await;
+    for ddl in [
+        "CREATE FUNCTION public.test_refuse_event() RETURNS trigger LANGUAGE plpgsql AS \
+         $f$ BEGIN RAISE EXCEPTION 'refused by the test'; END $f$"
+            .to_string(),
+        format!(
+            "CREATE TRIGGER test_refuse_event BEFORE INSERT ON events FOR EACH ROW \
+             WHEN (NEW.payload ->> 'synthesis_id' = '{}') \
+             EXECUTE FUNCTION public.test_refuse_event()",
+            ended[0]
+        ),
+    ] {
+        sqlx::query(&ddl).execute(a).await.expect("the refusal");
+    }
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, ended[0]).await.len(), 0, "refused");
+    assert_eq!(failures(a, ended[1]).await.len(), 1, "the next one");
+    assert_eq!(marked(a).await, Vec::<Uuid>::new());
 }

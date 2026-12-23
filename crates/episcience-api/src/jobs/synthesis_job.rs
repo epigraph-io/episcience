@@ -333,7 +333,9 @@ impl SynthesisJobHandler {
     }
 
     /// Mark the synthesis failed and publish `synthesis.failed` (public
-    /// syntheses only), in one stage transaction; best effort. An authority
+    /// syntheses only), in one stage transaction that holds the job's claim
+    /// ([`StageSession::begin_claimed`]: a run that lost it writes nothing);
+    /// best effort. An authority
     /// refusal writes nothing (the principal may not write the row). An
     /// unavailable model is not a failure of the synthesis: its row goes back
     /// to `pending`, with no event.
@@ -358,7 +360,7 @@ impl SynthesisJobHandler {
         {
             let reason = e.to_string();
             let written = async {
-                let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+                let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
                 SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -376,7 +378,7 @@ impl SynthesisJobHandler {
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
         let failure_reason = e.to_string();
         let written = async {
-            let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+            let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
             SynthesisRepository::mark_failed(&mut *tx, synthesis_id, &failure_reason)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -890,9 +892,19 @@ impl SynthesisJobHandler {
             tx.commit().await.map_err(db_err)?;
         }
 
-        // 8. Stage 5 — Compose (no database).
+        // 8. Stage 5 — Compose. The claim held this job until its
+        //    prerequisites (the ROW's) finished; the narratives of those that
+        //    completed are background text for the composer.
+        let prerequisites = {
+            let mut tx = session.begin().await?;
+            let found = SynthesisRepository::prerequisite_narratives(&mut *tx, synthesis_id)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            found
+        };
         let narrative = pipeline
-            .stage5_compose(synthesis_id, &payload.query, &clusters)
+            .stage5_compose_after(synthesis_id, &payload.query, &clusters, &prerequisites)
             .await?;
 
         // 9. Stage 6 — Verify (pure).
@@ -943,28 +955,29 @@ impl SynthesisJobHandler {
         }
 
         // 10. Stage 7 — Publish.
-        // 10a. Plan provo edges. The parent and prerequisites come from the
-        //      ROW, the same source every publishability check reads, never
-        //      the payload.
+        // 10a. Plan provo edges. The parent comes from the ROW, the same
+        //      source every publishability check reads, never the payload, and
+        //      so do the prerequisites: those of the row's whose text stage 5
+        //      was given. The checks still read all of them.
         let cited: Vec<Uuid> = clusters
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
+        let used_prereqs: Vec<Uuid> = prerequisites.iter().map(|(id, _, _)| *id).collect();
         {
             let mut tx = begin_live(session, synthesis_id).await?;
-            let (row_parent, row_prereqs) = sqlx::query_as::<_, (Option<Uuid>, Option<Vec<Uuid>>)>(
-                "SELECT parent_synthesis_id, prereq_synthesis_ids FROM syntheses WHERE id = $1",
-            )
-            .bind(synthesis_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(db_err)?;
+            let row_parent: Option<Uuid> =
+                sqlx::query_scalar("SELECT parent_synthesis_id FROM syntheses WHERE id = $1")
+                    .bind(synthesis_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(db_err)?;
             publish::stage6_plan_edges_conn(
                 &mut tx,
                 synthesis_id,
                 &cited,
                 row_parent,
-                row_prereqs.as_deref().unwrap_or(&[]),
+                &used_prereqs,
                 acting,
                 workflow_run_id,
             )

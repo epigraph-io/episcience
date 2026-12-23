@@ -533,13 +533,16 @@ pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 /// returned.
 pub const QUEUE_DEFER_VERSION: i64 = 5046;
 
+/// The queue's claim leases and tokens, its turns by principal, and the hold
+/// for prerequisites.
+pub const QUEUE_LEASES_VERSION: i64 = 5047;
+
 /// `syntheses_check` / `syntheses_check1` relaxed for `deleted` rows: a
-/// completed synthesis can be soft-deleted (slot 5047 is another change's).
+/// completed synthesis can be soft-deleted.
 pub const DELETED_KEEPS_TEXT_VERSION: i64 = 5048;
 
 /// The insert guards lock the parent they copy a pair from, and the sweep
-/// narrows derived rows left public under a group parent (slots 5047 to 5049
-/// are reserved for other changes).
+/// narrows derived rows left public under a group parent (5049 is unused).
 pub const DERIVED_ROWS_VERSION: i64 = 5050;
 
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
@@ -676,6 +679,7 @@ mod tests {
                 EXTERNAL_BLOBS_VERSION,
                 BLOB_CLAIMS_VERSION,
                 QUEUE_DEFER_VERSION,
+                QUEUE_LEASES_VERSION,
                 DELETED_KEEPS_TEXT_VERSION,
                 DERIVED_ROWS_VERSION
             ]
