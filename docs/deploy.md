@@ -487,6 +487,22 @@ migrated database, but let a reader of a deleted synthesis still open it by id. 
 only: `docs/runbooks/5048-undo.sql`, the step before `5046-undo.sql`. It refuses while a deleted synthesis still
 carries its text: decide about those rows first.
 
+## Recomputing the search vectors
+
+Search compares a query with the vector stored for each synthesis, and two vectors compare only when the same
+model embedded the same kind of text. After a deploy that changes what is embedded (the vector now covers the
+start of the narrative past its title, up to 1,000 bytes), or after a change of embedder, recompute the stored
+ones. Nothing does this automatically. Run it as the migration owner, once the new worker and servers are running,
+with the worker's embedder variables set:
+
+```sh
+episcience-migrate recompute-embeddings           # counts, by stored model name; writes nothing
+episcience-migrate recompute-embeddings --apply   # one embedder call per complete synthesis
+```
+
+It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
+a real model's name before this version may be a mock one (both had the same name), so recompute them all.
+
 ## The queue defer (5046)
 
 ```sh
