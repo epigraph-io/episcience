@@ -59,9 +59,13 @@ pub struct SynthesizeArgs {
     #[serde(default)]
     pub parent_synthesis_id: Option<Uuid>,
 
-    /// Optional prerequisite syntheses. The worker waits for these to
-    /// complete (or fail) before running this synthesis.
-    #[schemars(description = "Optional prerequisite synthesis ids")]
+    /// Optional prerequisite syntheses (at most 10). The worker runs this
+    /// synthesis once the jobs of all of them have ended, and the narratives
+    /// of the complete ones that are public or in this synthesis' own group
+    /// are background for its text. One that failed is skipped.
+    #[schemars(
+        description = "Optional prerequisite synthesis ids (at most 10). This synthesis runs after their jobs have ended; the narratives of the complete ones that are public or in the same owner group are used as background."
+    )]
     #[serde(default)]
     pub prereq_synthesis_ids: Vec<Uuid>,
 
@@ -126,6 +130,7 @@ pub async fn handle(
     if args.query.trim().is_empty() {
         return Err(invalid_params("query cannot be empty"));
     }
+    crate::auth::tenancy::check_prerequisite_count(&args.prereq_synthesis_ids).map_err(from_api)?;
     let visibility = RequestedVisibility::parse(&args.visibility)
         .map_err(invalid_params)?
         .resolve()

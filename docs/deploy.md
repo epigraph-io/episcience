@@ -142,8 +142,10 @@ A job cut off on its third and last attempt ends `failed` with its synthesis.
 
 **Turns, limits and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the
 caller whose last turn is longest ago. A caller may have 50 jobs open (queued or running); a request over that is
-refused (409, or the MCP tool's error) until one ends. The job of a synthesis with prerequisites waits until
-theirs have ended; one still waiting 24 hours after it was created ends `failed: expired`.
+refused (409, or the MCP tool's error) until one ends. A synthesis may name at most 10 prerequisites; its job
+waits until theirs have ended, and the narratives of those that completed are given to its compose step. A
+prerequisite that failed holds nothing back and adds no text. A job still waiting 24 hours after it was created
+ends `failed: expired`.
 
 ### `episcience-maint` (names only)
 

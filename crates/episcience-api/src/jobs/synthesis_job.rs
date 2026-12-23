@@ -890,9 +890,19 @@ impl SynthesisJobHandler {
             tx.commit().await.map_err(db_err)?;
         }
 
-        // 8. Stage 5 — Compose (no database).
+        // 8. Stage 5 — Compose. The claim held this job until its
+        //    prerequisites (the ROW's) finished; the narratives of those that
+        //    completed are background text for the composer.
+        let prerequisites = {
+            let mut tx = session.begin().await?;
+            let found = SynthesisRepository::prerequisite_narratives(&mut *tx, synthesis_id)
+                .await
+                .map_err(db_err)?;
+            tx.commit().await.map_err(db_err)?;
+            found
+        };
         let narrative = pipeline
-            .stage5_compose(synthesis_id, &payload.query, &clusters)
+            .stage5_compose_after(synthesis_id, &payload.query, &clusters, &prerequisites)
             .await?;
 
         // 9. Stage 6 — Verify (pure).

@@ -72,6 +72,9 @@ impl SynthesisRepository {
     /// records the real one with [`Self::record_llm_usage`].
     pub const LLM_UNRECORDED: &'static str = "unrecorded";
 
+    /// The most prerequisites one synthesis may name.
+    pub const MAX_PREREQUISITES: usize = 10;
+
     /// Insert a pending synthesis. ROOT row: the caller declares its pair
     /// (`owner`); the author is `agent_id` (the calling principal). The
     /// default skill; see [`Self::create_pending_tx`].
@@ -595,6 +598,33 @@ impl SynthesisRepository {
             .execute(executor)
             .await?;
         Ok(())
+    }
+
+    /// The `(query, narrative)` of synthesis `id`'s prerequisites that are
+    /// complete, in the order the row names them, for the compose stage. The
+    /// audience rule is the seed filter's: a public synthesis gets public
+    /// prerequisites only, a group synthesis also those of its own owner group.
+    pub async fn prerequisite_narratives<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Vec<(String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT p.query, p.narrative
+               FROM syntheses s
+              CROSS JOIN LATERAL unnest(s.prereq_synthesis_ids) WITH ORDINALITY AS x(id, ord)
+               JOIN syntheses p ON p.id = x.id
+              WHERE s.id = $1
+                AND p.status = 'complete'
+                AND p.narrative IS NOT NULL
+                AND (p.visibility = 'public'
+                     OR (s.visibility = 'group' AND p.owner_group_id = s.owner_group_id))
+              ORDER BY x.ord
+              LIMIT $2",
+        )
+        .bind(id)
+        .bind(Self::MAX_PREREQUISITES as i64)
+        .fetch_all(executor)
+        .await?)
     }
 
     /// Mark a synthesis stale. Idempotent (`WHERE stale_since IS NULL`): an

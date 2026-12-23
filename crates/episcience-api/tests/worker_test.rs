@@ -2476,6 +2476,31 @@ async fn a_retry_that_keeps_failing_transiently_leaves_the_job_running() {
     assert_eq!((state.as_str(), attempts, rows), ("running", 1, 1));
 }
 
+/// Every compose prompt that reached the wrapped LLM.
+struct ComposeCapture {
+    inner: Arc<dyn LlmProvider>,
+    composed: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl LlmProvider for ComposeCapture {
+    fn name(&self) -> &str {
+        "capture"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "capture"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        if prompt.contains("{{CLUSTER_") {
+            self.composed.lock().unwrap().push(prompt.to_string());
+        }
+        self.inner.complete_json(prompt).await
+    }
+}
+
 /// The claim lease of the job's row, moved into the past: what the clock does
 /// once nobody renews it.
 async fn run_out_lease(a: &PgPool, id: Uuid) {
@@ -2599,6 +2624,93 @@ async fn a_worker_that_lost_its_claim_drops_the_run() {
     let (state, err, attempts, _) = job(a, s).await;
     assert_eq!((state.as_str(), attempts), ("complete", 2), "{err:?}");
     assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// A synthesis with prerequisites is composed with the text of those that
+/// completed, and only those its own readers may see: its owner group's one is
+/// in the compose prompt, one of another group is not, and neither is one that
+/// failed. Kills: the prerequisites not handed to the composer, the audience
+/// rule dropped from the read.
+#[tokio::test]
+async fn a_synthesis_is_composed_with_its_prerequisites_text() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let team = support::team_group(a, &h1, &[]).await;
+    let mut pre = vec![];
+    for (group, narrative) in [
+        (h1.personal_group, Some("the crease pattern folds flat")),
+        (team, Some("the team only text")),
+        (h1.personal_group, None),
+    ] {
+        let id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, \
+                 clustering_method, llm_provider, llm_model, content_hash, visibility, \
+                 owner_group_id, narrative, completed_at) \
+             VALUES ($1, 'an earlier question', $2, \
+                     CASE WHEN $4::text IS NULL THEN 'failed' ELSE 'complete' END, '{}'::jsonb, \
+                     'signed_louvain', 'p', 'm', decode(repeat('00', 32), 'hex'), 'group', $3, \
+                     $4, CASE WHEN $4::text IS NULL THEN NULL ELSE now() END)",
+        )
+        .bind(id)
+        .bind(h1.agent)
+        .bind(group)
+        .bind(narrative)
+        .execute(a)
+        .await
+        .expect("prerequisite");
+        pre.push(id);
+    }
+    let s = Uuid::now_v7();
+    episcience_db::SynthesisRepository::create_pending(
+        a,
+        s,
+        "origami",
+        h1.agent,
+        None,
+        &pre,
+        "mock",
+        "mock-model",
+        episcience_core::Ownership::new(h1.personal_group, Visibility::Group),
+    )
+    .await
+    .expect("create_pending");
+    let payload = serde_json::json!({
+        "synthesis_id": s, "query": "origami", "traversal_config": null,
+        "agent_id": h1.agent, "parent_synthesis_id": null,
+        "prereq_synthesis_ids": pre, "workflow_run_id": null,
+    });
+    sqlx::query(
+        "INSERT INTO synthesis_jobs (id, job_type, payload, state, principal_id)
+         VALUES ($1, 'synthesis', $2, 'queued', $3)",
+    )
+    .bind(s)
+    .bind(payload)
+    .bind(h1.agent)
+    .execute(a)
+    .await
+    .expect("job");
+
+    let composed = Arc::new(Mutex::new(vec![]));
+    let w = worker(
+        &db,
+        Arc::new(ComposeCapture {
+            inner: valid_llm(&db, s),
+            composed: composed.clone(),
+        }),
+    )
+    .await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let prompts = composed.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1, "one compose call");
+    assert!(
+        prompts[0].contains("the crease pattern folds flat"),
+        "{}",
+        prompts[0]
+    );
+    assert!(prompts[0].contains("an earlier question"));
+    assert!(!prompts[0].contains("the team only text"));
 }
 
 /// The worker never acts on the payload's `agent_id`: a job row whose

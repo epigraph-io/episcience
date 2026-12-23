@@ -1,5 +1,5 @@
 //! What one caller may ask of the synthesis queue (REST and MCP): how many
-//! jobs it may have open.
+//! jobs it may have open, and how many prerequisites one synthesis may name.
 //! Every refusal is paired with the same request accepted.
 //!
 //! Run with `DATABASE_URL` pointing at a migrated throwaway `*_test` database.
@@ -14,7 +14,7 @@ use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
 use episcience_core::Visibility;
 use episcience_db::errors::DbError;
-use episcience_db::{SynthesisJobsRepository, MAX_OPEN_JOBS_PER_PRINCIPAL};
+use episcience_db::{SynthesisJobsRepository, SynthesisRepository, MAX_OPEN_JOBS_PER_PRINCIPAL};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -172,4 +172,44 @@ async fn two_enqueues_at_once_cannot_pass_the_limit_together() {
         Err(DbError::Conflict(m)) => assert!(m.contains("too many open"), "{m}"),
         other => panic!("expected the limit, got {other:?}"),
     }
+}
+
+/// A synthesis may name at most `MAX_PREREQUISITES` prerequisites, on REST and
+/// MCP. Kills: the check removed from either surface.
+#[tokio::test]
+async fn the_number_of_prerequisites_is_limited() {
+    let pool = testdb::shared_pool("DATABASE_URL").await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let rest = rest_server(&pool, blobs.path()).await;
+    let p = testdb::principal(&pool, "chain").await;
+    let mut pre = vec![];
+    for _ in 0..=SynthesisRepository::MAX_PREREQUISITES {
+        pre.push(testdb::pending_synthesis(&pool, &p, Visibility::Group).await);
+    }
+    let marker = format!("prerequisites-{}", Uuid::now_v7());
+    let too_many = json!({"query": marker, "prereq_synthesis_ids": pre});
+    let clear = format!("the limit is {}", SynthesisRepository::MAX_PREREQUISITES);
+    let resp = create(&rest, p.agent, too_many.clone()).await;
+    assert_eq!(
+        resp.status_code(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        resp.text()
+    );
+    assert!(resp.text().contains(&clear), "{}", resp.text());
+    let mut mcp = mcp_client(&pool, blobs.path(), p.agent).await;
+    let reply = mcp.call_tool("synthesize", too_many).await;
+    assert!(
+        reply.error_message().contains(&clear),
+        "{}",
+        reply.error_message()
+    );
+    assert_eq!(with_query(&pool, &marker).await, 0, "nothing written");
+
+    pre.pop();
+    let at_limit = json!({"query": marker, "prereq_synthesis_ids": pre});
+    let resp = create(&rest, p.agent, at_limit.clone()).await;
+    assert_eq!(resp.status_code(), StatusCode::ACCEPTED, "{}", resp.text());
+    let _ = mcp.call_tool("synthesize", at_limit).await.result();
+    assert_eq!(with_query(&pool, &marker).await, 2);
 }

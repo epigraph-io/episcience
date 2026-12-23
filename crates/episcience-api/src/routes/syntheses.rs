@@ -45,6 +45,9 @@ pub struct CreateSynthesisRequest {
     pub traversal_config: Option<serde_json::Value>,
     #[serde(default)]
     pub parent_synthesis_id: Option<Uuid>,
+    /// At most 10. The synthesis runs after the jobs of these have ended, and
+    /// the narratives of the complete ones that are public or in its own group
+    /// are background for its text.
     #[serde(default)]
     pub prereq_synthesis_ids: Vec<Uuid>,
     /// `group` (default; `private` is an alias) or `public`. `shared` is
@@ -148,6 +151,7 @@ async fn create_synthesis(
     if req.query.trim().is_empty() {
         return Err(ApiError::Validation("query cannot be empty".into()));
     }
+    crate::auth::tenancy::check_prerequisite_count(&req.prereq_synthesis_ids)?;
     let visibility = req.visibility.resolve()?;
     // Every read that decides this write, and the write, on ONE stamped
     // transaction.
