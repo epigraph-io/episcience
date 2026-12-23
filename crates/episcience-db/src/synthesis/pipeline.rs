@@ -964,9 +964,10 @@ where
     /// (`WikiArticleSkill` relies on both; pinned by
     /// `stage5_compose_accepts_a_wiki_article_with_blocks_reordered_across_clusters`).
     ///
-    /// The spliced narrative loses the images and links whose address is in
-    /// neither the query nor a summary ([`strip_unsourced_links`]), and must
-    /// pass the citation rules a composer can break
+    /// The model's text loses the images and links whose address is in neither
+    /// the query nor a summary ([`strip_unsourced_links`]; the summaries were
+    /// cleaned in stage 4), and the spliced narrative must pass the citation
+    /// rules a composer can break
     /// ([`verifier::citation_violation`]: an id outside the clusters, or a
     /// shortened one). A draft that breaks one costs the retry; if the retry
     /// breaks one too, that draft is returned and stage 6 rejects it, so the
@@ -974,7 +975,8 @@ where
     ///
     /// After validation each placeholder is replaced, in one pass over the
     /// model's text, by that cluster's stored `summary`, so every summary
-    /// reaches the narrative byte-for-byte by construction. Callers receive
+    /// reaches the narrative byte-for-byte by construction, with a space
+    /// between it and any text the model wrote right against it. Callers receive
     /// clean Markdown ready for downstream use. Stage 5 does NOT touch the
     /// database; persistence happens in Stage 6.
     ///
@@ -1007,14 +1009,11 @@ where
             .iter()
             .flat_map(|c| c.member_claim_ids.iter().copied())
             .collect();
-        let sources = std::iter::once(query)
-            .chain(clusters.iter().map(|c| c.summary.as_str()))
-            .map(str::to_string)
-            .collect();
-        let sourced = sourced_addresses(sources).await?;
+        let sources = compose_sources(query, clusters);
+        let sourced = sourced_addresses(sources.iter().map(|t| t.to_string()).collect()).await?;
         let finish = |json: &serde_json::Value| {
-            splice_compose_placeholders(answer_text(json, "narrative")?, clusters)
-                .map(|spliced| strip_unsourced_links(&spliced, &sourced))
+            let written = strip_unsourced_links(answer_text(json, "narrative")?, &sourced);
+            splice_compose_placeholders(&written, clusters)
         };
         // The latest draft whose only fault is a citation.
         let miscited = std::sync::Mutex::new(None);
@@ -1044,6 +1043,14 @@ where
     }
 }
 
+/// The texts a composed narrative is written from: the query and the clusters'
+/// summaries.
+fn compose_sources<'a>(query: &'a str, clusters: &'a [Cluster]) -> Vec<&'a str> {
+    std::iter::once(query)
+        .chain(clusters.iter().map(|c| c.summary.as_str()))
+        .collect()
+}
+
 /// The placeholder [`build_compose_prompt`] assigns to the cluster at 1-based
 /// position `n` of the compose slice.
 fn compose_placeholder(n: usize) -> String {
@@ -1057,7 +1064,8 @@ fn compose_placeholder(n: usize) -> String {
 /// for that cluster, and one naming no cluster (`0`, or past the last) is a
 /// violation with the nil id. On success each placeholder is replaced by its
 /// cluster's `summary` in a single pass over `narrative`, so placeholder-like
-/// text inside a summary is never substituted again.
+/// text inside a summary is never substituted again. A space goes between a
+/// summary and text right against it, so the two cannot form a link together.
 fn splice_compose_placeholders(
     narrative: &str,
     clusters: &[Cluster],
@@ -1085,8 +1093,14 @@ fn splice_compose_placeholders(
         }
         seen[i] = true;
         out.push_str(&narrative[last..whole.start()]);
+        if out.ends_with(|c: char| !c.is_ascii_whitespace()) {
+            out.push(' ');
+        }
         out.push_str(&clusters[i].summary);
         last = whole.end();
+        if narrative[last..].starts_with(|c: char| !c.is_ascii_whitespace()) {
+            out.push(' ');
+        }
     }
     if let Some(i) = seen.iter().position(|s| !s) {
         return Err(SynthesisError::ComposeAnchorViolation {
@@ -2350,7 +2364,7 @@ mod tests {
             .stage5_compose(Uuid::new_v4(), "q", &[c1, c2])
             .await
             .expect("each placeholder once in the model's text");
-        assert_eq!(narrative, "Mentions {{CLUSTER_2}} literally.|S-two.");
+        assert_eq!(narrative, "Mentions {{CLUSTER_2}} literally. | S-two.");
         assert_eq!(p.llm_client.calls(), 1);
     }
 
@@ -2622,6 +2636,22 @@ mod tests {
             .await
             .expect("composes");
         assert_eq!(narrative, "x At https://ok.test/d.");
+    }
+
+    /// A stored summary reaches the narrative as it is, and what the model
+    /// wrote around it cannot make a link of it.
+    #[tokio::test]
+    async fn stage5_compose_cleans_only_the_text_around_the_summaries() {
+        for (reply, summary, want) in [
+            ("{{CLUSTER_1}}", "a//b [c](d)", "a//b [c](d)"),
+            ("[a]{{CLUSTER_1}}", "(/\\x.test/i) b", "[a] (/\\x.test/i) b"),
+            ("//{{CLUSTER_1}}@x.test/", "x.y", "// x.y @ x.test/"),
+        ] {
+            let c = compose_cluster(summary);
+            let mut p = scripted_pipeline(vec![composed(reply)], 20);
+            let narrative = p.stage5_compose(Uuid::new_v4(), "q", &[c]).await;
+            assert_eq!(narrative.expect("composes"), want);
+        }
     }
 
     /// 24 claims of two topics whose ids alternate, no edges: the plan is
