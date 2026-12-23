@@ -1204,6 +1204,10 @@ mod tests {
                 "\\ newcommand{\\a}{b} \\ csname a\\endcsname",
             ),
             (
+                "\\expandafter\\a \\futurelet\\a \\nolinkurl{a}",
+                "\\ expandafter\\a \\ futurelet\\a \\ nolinkurl{a}",
+            ),
+            (
                 "\\newenvironment{a} \\Newextarrow{a} \\newtagform{a}",
                 "\\ newenvironment{a} \\ Newextarrow{a} \\ newtagform{a}",
             ),
@@ -1211,6 +1215,12 @@ mod tests {
                 "\\newcolumntype{a} \\newtheorem{a} \\newif\\ifa",
                 "\\ newcolumntype{a} \\ newtheorem{a} \\ newif\\ifa",
             ),
+            ("/\\x\u{3002}test a", "/ \\x\u{3002}test a"),
+            ("/\\x\u{ff0e}test a", "/ \\x\u{ff0e}test a"),
+            ("/\\x\u{ff61}test a", "/ \\x\u{ff61}test a"),
+            ("java\u{b}script:x", "java\u{b}script: x"),
+            ("{<sub>=a}", "{<sub> =a}"),
+            ("{\"a\n \t\nb=c", "{\"a\n \t\nb=c"),
             ("\\\\href{a} \\Url{b}", "\\\\ href{a} \\ Url{b}"),
             ("\\begin{stylek=\"a\"}", "\\ begin{style k=\"a\"}"),
             ("\\begin{href} \\^^68ref", "\\ begin{href} \\^ ^68ref"),
