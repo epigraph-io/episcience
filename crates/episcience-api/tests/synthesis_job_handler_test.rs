@@ -178,6 +178,7 @@ async fn run_owned(
         resolve_pool,
         principal,
         synthesis_id: payload.synthesis_id,
+        claim: None,
     });
     handler.run(&session, payload, principal).await
 }

@@ -37,6 +37,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
             "episcience_queue_claim",
             "episcience_queue_defer",
             "episcience_queue_finish",
+            "episcience_queue_hold",
             "episcience_queue_renew",
             "episcience_queue_retry",
         ]

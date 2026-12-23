@@ -333,7 +333,9 @@ impl SynthesisJobHandler {
     }
 
     /// Mark the synthesis failed and publish `synthesis.failed` (public
-    /// syntheses only), in one stage transaction; best effort. An authority
+    /// syntheses only), in one stage transaction that holds the job's claim
+    /// ([`StageSession::begin_claimed`]: a run that lost it writes nothing);
+    /// best effort. An authority
     /// refusal writes nothing (the principal may not write the row). An
     /// unavailable model is not a failure of the synthesis: its row goes back
     /// to `pending`, with no event.
@@ -358,7 +360,7 @@ impl SynthesisJobHandler {
         {
             let reason = e.to_string();
             let written = async {
-                let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+                let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
                 SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -376,7 +378,7 @@ impl SynthesisJobHandler {
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
         let failure_reason = e.to_string();
         let written = async {
-            let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+            let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
             SynthesisRepository::mark_failed(&mut *tx, synthesis_id, &failure_reason)
                 .await
                 .map_err(|e| e.to_string())?;

@@ -108,6 +108,9 @@ pub struct OwnerSession {
     pub principal: Uuid,
     /// The synthesis whose owner group must stay writable.
     pub synthesis_id: Uuid,
+    /// The token of the claim this session runs its job under; `None` for work
+    /// outside a job (the owner worklist).
+    pub claim: Option<Uuid>,
 }
 
 /// Where a stage's writes go: the worker's acting principal. See the module
@@ -223,6 +226,27 @@ impl StageSession {
                 }
             }
         }
+    }
+
+    /// [`Self::begin`], holding the job's claim until the transaction ends: the
+    /// job row is locked, so no other claim can start meanwhile. For a write
+    /// about the job's outcome, which only the current claim may make.
+    ///
+    /// # Errors
+    /// As [`Self::begin`]; [`SessionError::Db`] also when the job is no longer
+    /// running under this session's claim.
+    pub async fn begin_claimed(&self) -> Result<StageTx<'_>, SessionError> {
+        let Self::Owner(o) = self;
+        let mut tx = self.begin().await?;
+        if let Some(claim) = o.claim {
+            sqlx::query("SELECT public.episcience_queue_hold($1, $2)")
+                .bind(o.synthesis_id)
+                .bind(claim)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| SessionError::Db(e.to_string()))?;
+        }
+        Ok(tx)
     }
 }
 

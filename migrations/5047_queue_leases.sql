@@ -12,6 +12,7 @@ SET LOCAL lock_timeout = '5s';
 --   episcience_queue_finish(job, token, state, err)  running -> complete | failed
 --   episcience_queue_retry(job, token, delay, err)   running -> queued, later
 --   episcience_queue_defer(job, token, delay, err)   the same, attempt returned
+--   episcience_queue_hold(job, token)                lock the job, if still claimed
 --
 -- WHY:
 --   * A job cut off mid-run stayed `running` for good. A running job past its
@@ -28,6 +29,8 @@ SET LOCAL lock_timeout = '5s';
 --   * The claim and the finish write a synthesis that another session may hold
 --     locked. They wait one second for a lock, not without end: the claim then
 --     leaves that job to a later claim, and the finish is called again.
+--   * episcience_queue_hold lets a run that is about to record its own failure
+--     check, inside that transaction, that the job is still its own.
 --
 -- EFFECT: no row changes. A job that is `running` with no lease (claimed before
 -- this migration) counts its lease from started_at. The earlier signatures are
@@ -293,3 +296,28 @@ END $fn$;
 ALTER FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text) OWNER TO epigraph_maintenance;
 REVOKE ALL ON FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text) TO episcience_queue;
+
+-- For a run that records its own failure: the job row stays locked until the
+-- caller's transaction ends, so no other claim can start in between.
+CREATE FUNCTION public.episcience_queue_hold(p_job uuid, p_token uuid)
+RETURNS void
+LANGUAGE plpgsql VOLATILE SECURITY DEFINER
+SET search_path = public, pg_temp AS $fn$
+BEGIN
+    IF p_job IS NULL OR p_token IS NULL THEN
+        RAISE EXCEPTION 'episcience queue: hold takes a job and its claim token' USING ERRCODE = '22023';
+    END IF;
+    PERFORM 1
+       FROM synthesis_jobs j
+      WHERE j.id = p_job
+        AND j.claim_token = p_token
+        AND j.state = 'running'
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'episcience queue: job % is not running under this claim', p_job USING ERRCODE = 'QC001';
+    END IF;
+END $fn$;
+
+ALTER FUNCTION public.episcience_queue_hold(uuid, uuid) OWNER TO epigraph_maintenance;
+REVOKE ALL ON FUNCTION public.episcience_queue_hold(uuid, uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.episcience_queue_hold(uuid, uuid) TO episcience_queue;

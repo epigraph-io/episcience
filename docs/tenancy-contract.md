@@ -252,6 +252,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
 | `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
+| `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
@@ -276,7 +277,8 @@ parity), or may write no group; each stage's writes run in their own
 transaction stamped as that principal, after re-resolving it and checking the
 synthesis' owner group is still writable; an authority refusal ends the job
 `failed: authority` and is never retried. The queue moves only through the
-5037 and 5047 definers, and no job row is created for an existing synthesis: the
+5037 and 5047 definers, the write that records a run's failure holds the job's
+claim (`episcience_queue_hold`), and no job row is created for an existing synthesis: the
 stage-6 retries and the staleness rechecks come from the owner worklist, each
 item stamped as its own principal. Kernel PROV edges (the five planned
 predicate / target shapes only) and their events are written in process on

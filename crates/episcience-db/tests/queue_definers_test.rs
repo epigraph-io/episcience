@@ -409,6 +409,7 @@ async fn a_job_past_its_lease_is_claimed_again_and_the_old_claim_is_refused() {
         "episcience_queue_finish($1, $2, 'failed', 'late')",
         "episcience_queue_retry($1, $2, interval '0', 'late')",
         "episcience_queue_defer($1, $2, interval '0', 'late')",
+        "episcience_queue_hold($1, $2)",
     ] {
         let r = sqlx::query(&format!("SELECT public.{call}"))
             .bind(s)
@@ -419,6 +420,16 @@ async fn a_job_past_its_lease_is_claimed_again_and_the_old_claim_is_refused() {
     }
     assert_eq!(job_state(a, s).await, ("running".to_string(), 2, None));
     assert_eq!(synthesis_end(a, s).await.0, "running");
+    // The holder's transaction keeps the job from every other claim.
+    let mut held = w.begin().await.unwrap();
+    sqlx::query("SELECT public.episcience_queue_hold($1, $2)")
+        .bind(s)
+        .bind(new)
+        .execute(&mut *held)
+        .await
+        .expect("still this claim's");
+    assert_locked(a, s).await;
+    held.rollback().await.unwrap();
     finish(&w, s, new, "complete", None).await;
     assert_eq!(job_state(a, s).await.0, "complete");
 
@@ -429,6 +440,15 @@ async fn a_job_past_its_lease_is_claimed_again_and_the_old_claim_is_refused() {
     set_job(a, legacy, "started_at = now() - interval '11 minutes'").await;
     let (job, attempts, _) = claim_next(&w).await.expect("the old running job");
     assert_eq!((job, attempts), (legacy, 2));
+}
+
+/// Nobody else can lock the job row now.
+async fn assert_locked(a: &PgPool, id: Uuid) {
+    let r = sqlx::query("SELECT 1 FROM synthesis_jobs WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(id)
+        .execute(a)
+        .await;
+    assert_eq!(err(&r).0, "55P03", "the job row is locked");
 }
 
 /// A job cut off on its LAST attempt is not run again: the next claim call
@@ -753,7 +773,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
     let db = TestDb::fresh().await;
     let a = &db.admin;
     // (signature, which of app / worker / maint may execute it)
-    let expected: [(&str, [bool; 3]); 11] = [
+    let expected: [(&str, [bool; 3]); 12] = [
         (
             "episcience_members_all_public(text,uuid)",
             [true, true, false],
@@ -778,6 +798,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
             "episcience_queue_defer(uuid,uuid,interval,text)",
             [false, true, false],
         ),
+        ("episcience_queue_hold(uuid,uuid)", [false, true, false]),
         (
             "episcience_owner_worklist(text,integer)",
             [false, true, false],

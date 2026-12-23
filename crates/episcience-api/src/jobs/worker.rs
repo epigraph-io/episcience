@@ -462,12 +462,13 @@ impl Worker {
         Ok(viewer)
     }
 
-    fn session(&self, principal: Uuid, synthesis_id: Uuid) -> StageSession {
+    fn session(&self, principal: Uuid, synthesis_id: Uuid, claim: Option<Uuid>) -> StageSession {
         StageSession::Owner(OwnerSession {
             scoped: self.scoped.clone(),
             resolve_pool: self.resolve_pool.clone(),
             principal,
             synthesis_id,
+            claim,
         })
     }
 
@@ -708,7 +709,7 @@ impl Worker {
                 .await;
         }
 
-        let session = self.session(job.principal_id, job.synthesis_id);
+        let session = self.session(job.principal_id, job.synthesis_id, Some(job.claim_token));
         // Dropping the run rolls its open stage back and kills its model call.
         let ran = tokio::select! {
             biased;
@@ -838,7 +839,7 @@ impl Worker {
         principal: Uuid,
     ) -> Result<u64, String> {
         self.authorize(principal).await.map_err(|r| r.reason())?;
-        let session = self.session(principal, synthesis_id);
+        let session = self.session(principal, synthesis_id, None);
         let mut tx = session.begin().await.map_err(|e| e.to_string())?;
         let outcome = publish::stage6_write_edges_conn(&mut tx, synthesis_id, Some(principal))
             .await
@@ -864,7 +865,7 @@ impl Worker {
     /// Returns whether the synthesis was marked stale.
     async fn recheck_staleness(&self, synthesis_id: Uuid, principal: Uuid) -> Result<bool, String> {
         let viewer = self.authorize(principal).await.map_err(|r| r.reason())?;
-        let session = self.session(principal, synthesis_id);
+        let session = self.session(principal, synthesis_id, None);
         let snapshot = {
             let mut tx = session.begin().await.map_err(|e| e.to_string())?;
             let s = SynthesisRepository::get_by_id(&mut *tx, synthesis_id)

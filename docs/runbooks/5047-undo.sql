@@ -33,6 +33,7 @@ DROP FUNCTION public.episcience_queue_renew(uuid, uuid, interval);
 DROP FUNCTION public.episcience_queue_finish(uuid, uuid, text, text);
 DROP FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text);
 DROP FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text);
+DROP FUNCTION public.episcience_queue_hold(uuid, uuid);
 
 DROP INDEX public.synthesis_jobs_principal_claimed_idx;
 ALTER TABLE public.synthesis_jobs

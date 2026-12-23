@@ -2071,6 +2071,7 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
         resolve_pool: w.resolve_pool.clone(),
         principal: h1.agent,
         synthesis_id: s,
+        claim: None,
     });
     match session.begin().await {
         Err(SessionError::Db(_)) => {}
@@ -2972,6 +2973,57 @@ async fn a_finish_that_times_out_on_a_lock_is_called_again() {
     assert_eq!(calls.len(), 2, "the first call timed out");
     assert_eq!(job(a, s).await.0, "failed");
     assert_eq!(status(a, s).await.0, "failed");
+}
+
+/// A run whose job another claim took meanwhile, and whose model call then
+/// fails: nothing is written to the synthesis the other claim is running, and
+/// no event is published, whatever attempt the job is on and whether the model
+/// failed or was unavailable. Kills: the claim check before the failure is
+/// recorded, or before the row goes back to `pending`.
+#[tokio::test]
+async fn a_run_that_lost_its_claim_records_no_failure() {
+    let unavailable: Arc<dyn LlmProvider> = Arc::new(UnavailableLlm {
+        limit: true,
+        calls: Mutex::new(0),
+        up: std::sync::atomic::AtomicBool::new(false),
+        inner: Arc::new(DownLlm),
+    });
+    for (llm, attempts) in [
+        (Arc::new(DownLlm) as Arc<dyn LlmProvider>, 2),
+        (Arc::new(DownLlm), 3),
+        (unavailable, 2),
+    ] {
+        let what = format!("{} on attempt {attempts}", llm.name());
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        let (llm, entered, open) = gate(llm);
+        let w = worker(&db, llm).await;
+        let run = tokio::spawn(async move { w.run_once().await });
+        tokio::time::timeout(WAIT, entered)
+            .await
+            .expect("the run reaches the model")
+            .expect("gate");
+        // What the claim does when it hands the job to another worker.
+        sqlx::query(
+            "UPDATE synthesis_jobs SET claim_token = gen_random_uuid(), attempts = $2 WHERE id = $1",
+        )
+        .bind(s)
+        .bind(attempts)
+        .execute(a)
+        .await
+        .unwrap();
+        open.send(()).expect("open the gate");
+        let ran = tokio::time::timeout(WAIT, run)
+            .await
+            .expect("run_once ends")
+            .expect("task");
+        assert_eq!(ran.unwrap(), JobOutcome::Lost(s), "{what}");
+        assert_eq!(status(a, s).await.0, "running", "{what}");
+        assert_eq!(events(a, s).await, Vec::<String>::new(), "{what}");
+        assert_eq!(job(a, s).await.0, "running", "{what}");
+    }
 }
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database
