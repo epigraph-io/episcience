@@ -78,6 +78,9 @@ base64 = { workspace = true }
 # Private (0700) per-call working directory for the `claude -p` child
 # (clients/claude_cli.rs). Already in the lockfile as a dev-dependency.
 tempfile = "3"
+# The worker's user id, for the check of the directory it is made in
+# (clients/workdir.rs). Already in the lockfile through tempfile.
+rustix = { version = "1", features = ["process"] }
 # Leaked tool-call markup check on `structured_output` (clients/claude_cli.rs).
 # Already in the lockfile as a dev-dependency.
 regex.workspace = true

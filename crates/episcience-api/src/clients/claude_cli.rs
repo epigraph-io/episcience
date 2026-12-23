@@ -63,6 +63,7 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
+use crate::clients::workdir::{safe_workdir, WORKDIR_VAR};
 use crate::providers::model_or_default;
 
 /// Default wall-clock cap for a single `claude -p` call. Compose prompts carry
@@ -129,7 +130,9 @@ impl ClaudeCliProvider {
     ///   [`DEFAULT_LLM_MODEL`](crate::providers::DEFAULT_LLM_MODEL))
     /// - `EPISCIENCE_CLAUDE_TIMEOUT_SECS` — per-call timeout (default 180)
     /// - `EPISCIENCE_CLAUDE_WORKDIR` — an existing directory for the per-call
-    ///   working directories (default: the system's temporary directory)
+    ///   working directories (default: the system's temporary directory). Each
+    ///   call checks that it is safe ([`crate::clients::workdir`]), as the
+    ///   worker does at its start
     ///
     /// An empty value counts as unset.
     pub fn from_env() -> Self {
@@ -149,9 +152,7 @@ impl ClaudeCliProvider {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(DEFAULT_TIMEOUT_SECS),
             ),
-            workdir: var("EPISCIENCE_CLAUDE_WORKDIR")
-                .filter(|s| !s.is_empty())
-                .map(Into::into),
+            workdir: var(WORKDIR_VAR).filter(|s| !s.is_empty()).map(Into::into),
         }
     }
 
@@ -635,7 +636,10 @@ impl ClaudeCliProvider {
         #[cfg(unix)]
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let workdir = match &self.workdir {
-            Some(dir) => builder.tempdir_in(dir),
+            // Its state can have changed since the worker started.
+            Some(dir) => builder.tempdir_in(
+                safe_workdir(dir).map_err(|message| LlmError::RequestFailed { message })?,
+            ),
             None => builder.tempdir(),
         }
         .map_err(|e| LlmError::RequestFailed {
@@ -2080,12 +2084,18 @@ mod tests {
         assert_eq!(v, serde_json::json!([300_000]));
     }
 
-    /// `EPISCIENCE_CLAUDE_WORKDIR` holds the per-call directory; a directory
-    /// that is not there fails the call instead of falling back to another.
+    /// `EPISCIENCE_CLAUDE_WORKDIR` holds the per-call directory. One that is
+    /// gone, or that others can write to since the worker started, fails the
+    /// call before the CLI runs, with no other directory in its place.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_working_directory_is_made_in_the_configured_one() {
         let base = tempfile::tempdir().expect("base");
+        let chmod = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(base.path(), mode).unwrap();
+        };
+        chmod(0o700);
         let dir = base.path().canonicalize().unwrap().display().to_string();
         let make = |bin: &str, workdir: &str| {
             ClaudeCliProvider::from_lookup(|name| match name {
@@ -2101,7 +2111,26 @@ mod tests {
             .complete_json("q")
             .await
             .expect_err("no such directory");
-        assert!(err.to_string().contains("working directory"), "{err}");
+        assert!(err.to_string().contains(WORKDIR_VAR), "{err}");
+
+        let ran = tempfile::tempdir().expect("marker dir");
+        let (script, marker) = (ran.path().join("fake-claude"), ran.path().join("ran"));
+        write_fake_claude(
+            &script,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\necho '{}'\n",
+                marker.display(),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"[1]"}"#
+            ),
+        );
+        let provider = make(&script.display().to_string(), &dir);
+        chmod(0o777);
+        let err = provider.complete_json("q").await.expect_err("unsafe now");
+        assert!(err.to_string().contains("writable by its group"), "{err}");
+        assert!(!marker.exists(), "the CLI did not run");
+        chmod(0o700);
+        provider.complete_json("q").await.expect("safe again");
+        assert!(marker.exists());
         assert_eq!(make("true", "").workdir, None, "empty counts as unset");
     }
 
@@ -2112,7 +2141,8 @@ mod tests {
     /// `cargo test -p episcience-api --lib real_cli -- --ignored`.
     /// Set `EPISCIENCE_CANARY_DIR` to a directory outside the system's
     /// temporary one: the CLI (2.1.354) loads no memory file below that, so a
-    /// canary there would prove nothing.
+    /// canary there would prove nothing. Only root or the test's user may be
+    /// able to write to it and to every directory above it.
     #[cfg(unix)]
     #[tokio::test]
     #[ignore = "needs the real claude CLI on PATH"]
@@ -2123,6 +2153,10 @@ mod tests {
         let root = base.path();
         std::fs::create_dir_all(root.join("work/.claude/rules")).unwrap();
         std::fs::create_dir(root.join("home")).unwrap();
+        for dir in [root, &root.join("work")] {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+            std::fs::set_permissions(dir, mode).unwrap();
+        }
         for file in [
             "home/CLAUDE.md",
             "work/CLAUDE.md",

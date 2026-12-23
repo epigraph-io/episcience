@@ -18,7 +18,8 @@
 //!   (`V1-engine-takes-pool`, until KE-1). The novelty reads run on the
 //!   stamped stage transaction, not here.
 //!
-//! Boot, in order: the variable refusals; connect; refuse a privileged or
+//! Boot, in order: the variable refusals (`EPISCIENCE_CLAUDE_WORKDIR` among
+//! them, when it names no safe directory); connect; refuse a privileged or
 //! switched session (a role switch, or a superuser, BYPASSRLS or
 //! kernel-maintenance role reachable from the login); the session-GUC probe;
 //! the tenancy contract probe and the schema probe; then the loop.
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epigraph_db::SessionGucMode;
+use episcience_api::clients::workdir;
 use episcience_api::jobs::pools::{self, APPLICATION_NAME};
 use episcience_api::jobs::worker::Worker;
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
@@ -61,6 +63,10 @@ async fn main() {
             "{} is not a valid DSN: {e}",
             episcience_api::config::WORKER_DATABASE_URL_VAR
         ));
+    }
+    if let Err(e) = workdir::check_at_start(episcience_api::config::env_value(workdir::WORKDIR_VAR))
+    {
+        refuse(e);
     }
 
     tracing::info!("Connecting to PostgreSQL (worker login)...");
