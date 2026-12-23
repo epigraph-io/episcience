@@ -217,11 +217,12 @@ impl LlmProvider for DownLlm {
 }
 
 /// An LLM that can serve no request, reporting a usage limit (`limit`) or an
-/// outage, until `up` hands over to `inner`; it counts the refused calls.
+/// outage, except for the next `serves` calls, which go to `inner`; it counts
+/// the refused calls.
 struct UnavailableLlm {
     limit: bool,
     calls: Mutex<u32>,
-    up: std::sync::atomic::AtomicBool,
+    serves: Mutex<u32>,
     inner: Arc<dyn LlmProvider>,
 }
 
@@ -237,7 +238,13 @@ impl LlmProvider for UnavailableLlm {
         "unavailable"
     }
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
-        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+        let served = {
+            let mut serves = self.serves.lock().unwrap();
+            let served = *serves > 0;
+            *serves = serves.saturating_sub(1);
+            served
+        };
+        if served {
             return self.inner.complete_json(prompt).await;
         }
         *self.calls.lock().unwrap() += 1;
@@ -2132,7 +2139,7 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
     let llm = Arc::new(UnavailableLlm {
         limit: true,
         calls: Mutex::new(0),
-        up: false.into(),
+        serves: Mutex::new(0),
         inner: valid_llm(&db, first),
     });
     let w = worker(&db, llm.clone()).await;
@@ -2170,8 +2177,9 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
 }
 
 /// An outage longer than `max_attempts` tries does not fail the job, and the
-/// job completes once the model answers. Kills: a defer that spends attempts,
-/// and a row that cannot be restarted after one.
+/// job completes once the model answers. The calls the provider turned away
+/// are not charged to its budget. Kills: a defer that spends attempts or
+/// calls, and a row that cannot be restarted after one.
 #[tokio::test]
 async fn a_job_outlasts_an_outage_and_then_completes() {
     let db = TestDb::fresh().await;
@@ -2181,7 +2189,7 @@ async fn a_job_outlasts_an_outage_and_then_completes() {
     let llm = Arc::new(UnavailableLlm {
         limit: false,
         calls: Mutex::new(0),
-        up: false.into(),
+        serves: Mutex::new(0),
         inner: valid_llm(&db, s),
     });
     let mut w = worker(&db, llm.clone()).await;
@@ -2199,11 +2207,36 @@ async fn a_job_outlasts_an_outage_and_then_completes() {
             JobOutcome::Deferred { .. }
         ));
         assert_eq!(job(a, s).await.2, 0, "no attempt used");
+        assert_eq!(calls_recorded(a, s).await, 0, "no call charged");
         due_now().await;
     }
-    llm.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    *llm.serves.lock().unwrap() = 100;
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
     assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// An outage in the middle of an attempt charges the budget the calls the
+/// model served, not the one it turned away. Kills: charging neither (each
+/// deferral would then pay for the same calls again without limit) or both.
+#[tokio::test]
+async fn an_attempt_cut_short_by_an_outage_is_charged_the_calls_it_was_served() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let llm = Arc::new(UnavailableLlm {
+        limit: false,
+        calls: Mutex::new(0),
+        serves: Mutex::new(1),
+        inner: valid_llm(&db, s),
+    });
+    let w = worker(&db, llm.clone()).await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Deferred { .. }
+    ));
+    assert_eq!(*llm.calls.lock().unwrap(), 1);
+    assert_eq!(calls_recorded(a, s).await, 1);
 }
 
 /// A refused prompt ends the job at once: `failed` after ONE attempt and ONE
@@ -2261,8 +2294,11 @@ async fn told(a: &PgPool, id: Uuid) -> (String, Option<String>, Vec<String>) {
     (status, reason, events(a, id).await)
 }
 
-/// Fails its first call, then hands over to `inner`; it counts every call.
+/// Fails its first call (a transport error, or with `invalid` an answer the
+/// stage refuses and asks for again), then hands over to `inner`; it counts
+/// every call.
 struct FirstCallFailsLlm {
+    invalid: bool,
     calls: Mutex<u32>,
     inner: Arc<dyn LlmProvider>,
 }
@@ -2284,6 +2320,9 @@ impl LlmProvider for FirstCallFailsLlm {
             *calls += 1;
             *calls
         };
+        if n == 1 && self.invalid {
+            return Ok(serde_json::json!({}));
+        }
         if n == 1 {
             return Err(LlmError::RequestFailed {
                 message: "test: a dropped connection".into(),
@@ -2307,6 +2346,7 @@ async fn a_job_that_fails_once_then_succeeds_announces_no_failure() {
     let w = worker(
         &db,
         Arc::new(FirstCallFailsLlm {
+            invalid: false,
             calls: Mutex::new(0),
             inner: valid_llm(&db, s),
         }),
@@ -2337,6 +2377,73 @@ async fn a_job_that_fails_once_then_succeeds_announces_no_failure() {
         1,
         "{announced:?}"
     );
+}
+
+/// The model calls recorded on synthesis `id`.
+async fn calls_recorded(a: &PgPool, id: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT llm_call_count FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(a)
+        .await
+        .expect("synthesis row")
+}
+
+/// The call budget covers every attempt and reaching it is final. `k`
+/// clusters need `k + 1` calls. Attempt 1 spends one call and fails; what is
+/// left of a budget of `k + 1` cannot finish attempt 2, which stops with NO
+/// further call, without a retry and with the first attempt's call still on
+/// the row. One more call in the budget and the same job completes with every
+/// call counted. A budget spent inside one attempt is final too. Kills: a
+/// count that restarts with each attempt (or that an attempt without calls
+/// resets), a budget failure that is retried, and a check off by one.
+#[tokio::test]
+async fn the_call_budget_covers_every_attempt_and_is_final() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let add = || enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public);
+    let measured = add().await;
+    let w = worker(&db, valid_llm(&db, measured)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(measured));
+    let one_run = u32::try_from(calls_recorded(a, measured).await).unwrap();
+    assert!(one_run >= 2, "a narration and the compose: {one_run}");
+
+    for (invalid, budget, completes, attempts, calls) in [
+        (false, one_run, false, 2, 1),
+        (false, one_run + 1, true, 2, one_run + 1),
+        (true, one_run, false, 1, one_run),
+    ] {
+        let case = format!("invalid={invalid} budget={budget}");
+        let s = add().await;
+        let llm = Arc::new(FirstCallFailsLlm {
+            invalid,
+            calls: Mutex::new(0),
+            inner: valid_llm(&db, s),
+        });
+        let mut w = worker(&db, llm.clone()).await;
+        w.handler.cost_budget = budget;
+        if attempts == 2 {
+            let first = w.run_once().await.unwrap();
+            assert!(matches!(first, JobOutcome::Retried { .. }), "{case}");
+            assert_eq!(calls_recorded(a, s).await, 1, "{case}");
+        }
+        match w.run_once().await.unwrap() {
+            JobOutcome::Completed(id) if completes => assert_eq!(id, s),
+            JobOutcome::Failed { reason, .. } if !completes => {
+                assert!(reason.contains("LLM call budget exceeded"), "{reason}");
+                assert_eq!(told(a, s).await.0, "failed", "{case}");
+            }
+            other => panic!("{case}: got {other:?}"),
+        }
+        assert_eq!(job(a, s).await.2, attempts, "{case}");
+        assert_eq!(*llm.calls.lock().unwrap(), calls, "{case}: calls made");
+        assert_eq!(
+            u32::try_from(calls_recorded(a, s).await).unwrap(),
+            calls,
+            "{case}: calls recorded"
+        );
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle, "{case}");
+    }
 }
 
 /// Set one field of synthesis `id`'s queued payload.

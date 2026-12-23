@@ -520,11 +520,12 @@ impl SynthesisRepository {
     /// Record the LLM that ran synthesis `id`: the provider's `name()`, the
     /// model the attempt's own calls ran on (the worker passes its
     /// per-attempt `ArcLlm::model_name()`, never a process-wide value), and
-    /// the calls the run made. Per ATTEMPT, not cumulative: a job retry
-    /// starts a fresh pipeline whose counter is 0.
+    /// the calls made for the synthesis so far. The count is CUMULATIVE over
+    /// the job's attempts (the worker starts each pipeline's counter from this
+    /// column, which is how the call budget covers all of them); the provider
+    /// and model are the latest attempt's.
     /// The worker records every attempt that built its pipeline, after
-    /// stage 6 and on a failure (one that made no model call records 0), so
-    /// the row names the latest attempt.
+    /// stage 6 and on a failure.
     ///
     /// Conditional, like [`Self::mark_failed`]: a row that is `complete`,
     /// `rejected` or `deleted` keeps its columns, so a job still running

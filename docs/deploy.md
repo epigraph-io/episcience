@@ -113,7 +113,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
-| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
+| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). The budget is the most model calls one synthesis may make over all its attempts (default 20); reaching it fails the synthesis without a retry. A refinement child has its own. |
 
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.

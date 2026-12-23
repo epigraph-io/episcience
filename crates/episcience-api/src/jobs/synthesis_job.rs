@@ -440,7 +440,8 @@ async fn retry_follows(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, 
 
 /// Record on the synthesis row, in its own stage transaction, the LLM that
 /// ran this attempt: the provider's name, the model THIS attempt's calls ran
-/// on ([`ArcLlm`]'s per-attempt `model_name`) and the calls `pipeline` made
+/// on ([`ArcLlm`]'s per-attempt `model_name`) and `pipeline`'s call count,
+/// which started from the earlier attempts' calls
 /// ([`SynthesisRepository::record_llm_usage`]). `false` when
 /// the UPDATE matched no row (the row is deleted, complete or rejected,
 /// absent, or not visible to the acting principal), and so nothing was
@@ -589,7 +590,10 @@ pub async fn check_public_workflow(
 /// them again and gets the same refusal. So does a panic
 /// ([`SynthesisError::Panicked`]): a re-run repeats the model calls up to the
 /// same defect. So does input that can never run
-/// ([`SynthesisError::InvalidRequest`]).
+/// ([`SynthesisError::InvalidRequest`]), and an exhausted call budget
+/// ([`SynthesisError::CostBudgetExceeded`],
+/// [`SynthesisError::BudgetTooSmall`]): it covers every attempt, so a re-run
+/// has no calls left either.
 ///
 /// Most other synthesis errors are transient (LLM transport, malformed JSON,
 /// DB blip, edge-service hiccup) so they map to `ProcessingFailed`, which the
@@ -600,6 +604,8 @@ fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
         SynthesisError::Refused(_)
         | SynthesisError::Panicked
+        | SynthesisError::CostBudgetExceeded { .. }
+        | SynthesisError::BudgetTooSmall { .. }
         | SynthesisError::InvalidRequest(_) => JobError::PermanentFailure {
             message: e.to_string(),
         },
@@ -633,6 +639,17 @@ async fn check_runnable(
             .map_err(SynthesisError::InvalidRequest)?;
     }
     Ok(())
+}
+
+/// The model calls earlier attempts of synthesis `id` made, as recorded on its
+/// row: the call budget covers them all.
+async fn calls_spent(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<u32, StageError> {
+    let spent: i32 = sqlx::query_scalar("SELECT llm_call_count FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| db_err(format!("read llm_call_count: {e}")))?;
+    Ok(u32::try_from(spent).unwrap_or(0))
 }
 
 /// Resolve `syntheses.skill_name` for `id` into a concrete skill. Unknown
@@ -783,8 +800,8 @@ impl SynthesisJobHandler {
         //    row already complete or rejected (a redelivery after the
         //    completing or reject-and-refine commit) is not re-run: the job
         //    finishes `Ok`, reporting it, so a rejected row is never refined
-        //    twice.
-        let skill = {
+        //    twice. The row also has the calls earlier attempts made.
+        let (skill, spent) = {
             let mut tx = session.begin().await?;
             match SynthesisRepository::mark_running(&mut tx, synthesis_id)
                 .await
@@ -819,8 +836,9 @@ impl SynthesisJobHandler {
             let skill = resolve_skill_for_row(&mut *tx, synthesis_id)
                 .await
                 .map_err(|e| db_err(format!("{e:?}")))?;
+            let spent = calls_spent(&mut tx, synthesis_id).await?;
             tx.commit().await.map_err(db_err)?;
-            skill
+            (skill, spent)
         };
 
         // 2. Precompute the query embedding for Stage 2 traversal pruning.
@@ -854,10 +872,18 @@ impl SynthesisJobHandler {
             self.cost_budget,
         )
         .with_skill(skill);
+        // The budget covers every attempt. Set before anything can fail: the
+        // count is recorded on a failure too, and must not fall back to 0.
+        pipeline.llm_call_count = spent;
 
         let result = self
             .run_on_pipeline(session, payload, acting, &mut pipeline, started)
             .await;
+        // The call the provider turned away (one per `Unavailable`) did no
+        // work and is not counted; those it served before that are.
+        if let Err(StageError::Synth(SynthesisError::Unavailable { .. })) = &result {
+            pipeline.llm_call_count = pipeline.llm_call_count.saturating_sub(1);
+        }
         // A failed attempt records the LLM that ran too, as far as it got
         // (best effort: the failure itself is what the caller reports). Not
         // after an authority refusal: the principal may not write the row.
@@ -966,6 +992,20 @@ impl SynthesisJobHandler {
             let mut tx = begin_live(session, synthesis_id).await?;
             pipeline::stage3_persist(&mut tx, synthesis_id, &clusters).await?;
             tx.commit().await.map_err(db_err)?;
+        }
+
+        // Stage 4 makes at least one call per cluster and stage 5 at least
+        // one: when the budget cannot cover them, stop before paying for any.
+        let needed = u32::try_from(clusters.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1);
+        let (limit, spent) = (pipeline.cost_budget, pipeline.llm_call_count);
+        if spent.saturating_add(needed) > limit {
+            return Err(StageError::Synth(SynthesisError::BudgetTooSmall {
+                limit,
+                spent,
+                needed,
+            }));
         }
 
         // 7. Stage 4 — Narrate: read every cluster's member text in one

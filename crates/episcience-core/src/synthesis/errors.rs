@@ -17,6 +17,12 @@ pub enum SynthesisError {
     ComposeAnchorViolation { cluster_id: Uuid },
     #[error("LLM call budget exceeded: limit {limit}")]
     CostBudgetExceeded { limit: u32 },
+    /// The calls left of the budget cannot finish this attempt, so it stops
+    /// before the first of them.
+    #[error(
+        "LLM call budget exceeded: limit {limit}, {spent} calls already made and at least {needed} more needed"
+    )]
+    BudgetTooSmall { limit: u32, spent: u32, needed: u32 },
     #[error("LLM error: {0}")]
     Llm(String),
     /// The job's own input can never run (a query over

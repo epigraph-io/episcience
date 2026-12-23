@@ -1069,17 +1069,16 @@ async fn uncited_narration_fails_the_job_at_stage_4_without_compose_or_refinemen
     cleanup(&pool, synthesis_id).await;
 }
 
-/// The LLM usage on the row is PER ATTEMPT, on the failure path as on the
-/// success path: a first attempt that fails at Stage 4 records its own
-/// provider and its 2 calls; the queue's retry (a fresh run of the same row,
-/// here with another provider) overwrites them with the retry's provider and
-/// exactly the calls the retry made, never the sum of both attempts.
+/// The LLM usage on the row covers every attempt: a first attempt that fails
+/// at Stage 4 records its own provider and its 2 calls; the queue's retry (a
+/// fresh run of the same row, here with another provider) records its own
+/// provider and the calls of BOTH attempts, which the call budget counts.
 ///
 /// Kills: recording usage on success only (attempt 1 would leave the
-/// create-time values); a cumulative count across attempts; a failure-path
-/// record that a later attempt does not replace.
+/// create-time values); a count that restarts with each attempt; a
+/// failure-path provider that a later attempt does not replace.
 #[tokio::test]
-async fn llm_usage_is_recorded_per_attempt_across_a_failed_attempt_and_its_retry() {
+async fn llm_usage_covers_a_failed_attempt_and_its_retry() {
     let pool = connect().await;
     let synthesis_id = Uuid::now_v7();
     let query = "origami";
@@ -1137,9 +1136,8 @@ async fn llm_usage_is_recorded_per_attempt_across_a_failed_attempt_and_its_retry
         .await
         .expect("status");
     assert_eq!(status, "complete");
-    // `assert_records_the_llm_that_ran` compares against exactly the retry's
-    // own count, so `first_calls + second.calls()` fails it.
-    assert_records_the_llm_that_ran(&pool, synthesis_id, "live-stage5", second.calls()).await;
+    let calls = first_calls + second.calls();
+    assert_records_the_llm_that_ran(&pool, synthesis_id, "live-stage5", calls).await;
 
     cleanup(&pool, synthesis_id).await;
 }
