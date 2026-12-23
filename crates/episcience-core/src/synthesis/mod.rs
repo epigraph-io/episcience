@@ -196,6 +196,32 @@ pub struct Synthesis {
     pub autonomy_level: Option<String>,
 }
 
+/// A [`Synthesis`] as a list shows it: everything but the narrative and the
+/// subgraph snapshot, which can be large. Read those with the single-row get.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SynthesisSummary {
+    pub id: Uuid,
+    pub query: String,
+    pub agent_id: Uuid,
+    pub status: SynthesisStatus,
+    pub parent_synthesis_id: Option<Uuid>,
+    pub narrative_format: Option<String>,
+    pub clustering_method: String,
+    pub llm_provider: String,
+    pub llm_model: String,
+    pub llm_call_count: i32,
+    pub prereq_synthesis_ids: Option<Vec<Uuid>>,
+    pub created_at: DateTime<Utc>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub stale_since: Option<DateTime<Utc>>,
+    pub stale_reason: Option<String>,
+    pub content_hash: Vec<u8>,
+    pub visibility: Visibility,
+    pub owner_group_id: Option<Uuid>,
+    pub failure_reason: Option<String>,
+    pub autonomy_level: Option<String>,
+}
+
 /// A recorded staleness event for a synthesis.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StalenessEvent {

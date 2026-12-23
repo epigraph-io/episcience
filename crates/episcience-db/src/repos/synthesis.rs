@@ -1,5 +1,7 @@
 use epigraph_db::Viewer;
-use episcience_core::synthesis::{SubgraphSnapshot, Synthesis, SynthesisStatus, Visibility};
+use episcience_core::synthesis::{
+    SubgraphSnapshot, Synthesis, SynthesisStatus, SynthesisSummary, Visibility,
+};
 use episcience_core::Ownership;
 use sqlx::postgres::PgQueryResult;
 use sqlx::Row;
@@ -264,7 +266,9 @@ impl SynthesisRepository {
     ///
     /// `include_stale = false` (the default for the REST/MCP surface) hides
     /// rows whose `stale_since IS NOT NULL`. `skill_name = Some(..)` filters
-    /// to syntheses produced by the named skill.
+    /// to syntheses produced by the named skill. The narrative and the
+    /// snapshot are not read. The caller bounds `limit` and `offset`
+    /// (Postgres refuses a negative one).
     pub async fn list_readable_by<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
@@ -272,9 +276,14 @@ impl SynthesisRepository {
         offset: i64,
         include_stale: bool,
         skill_name: Option<&str>,
-    ) -> Result<Vec<Synthesis>, DbError> {
+    ) -> Result<Vec<SynthesisSummary>, DbError> {
         let sql = viewer.splice(
-            "SELECT s.* FROM syntheses s
+            "SELECT s.id, s.query, s.agent_id, s.status, s.parent_synthesis_id,
+                    s.narrative_format, s.clustering_method, s.llm_provider, s.llm_model,
+                    s.llm_call_count, s.prereq_synthesis_ids, s.created_at, s.completed_at,
+                    s.stale_since, s.stale_reason, s.content_hash, s.visibility,
+                    s.owner_group_id, s.failure_reason, s.autonomy_level
+               FROM syntheses s
               WHERE s.status != 'deleted'
                 AND ($3 OR s.stale_since IS NULL)
                 AND ($4::text IS NULL OR s.skill_name = $4)
@@ -292,7 +301,7 @@ impl SynthesisRepository {
             q = q.bind(groups);
         }
         let rows = q.fetch_all(executor).await?;
-        rows.iter().map(row_to_synthesis).collect()
+        rows.iter().map(row_to_summary).collect()
     }
 
     /// Set the status of a synthesis `viewer` may edit. `NotFound` when the
@@ -617,7 +626,9 @@ impl SynthesisRepository {
     }
 }
 
-fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
+fn status_and_visibility(
+    row: &sqlx::postgres::PgRow,
+) -> Result<(SynthesisStatus, Visibility), DbError> {
     let status = row
         .get::<String, _>("status")
         .parse::<SynthesisStatus>()
@@ -626,6 +637,37 @@ fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
         .get::<String, _>("visibility")
         .parse::<Visibility>()
         .map_err(|e| DbError::Serialization(format!("invalid visibility: {e}")))?;
+    Ok((status, visibility))
+}
+
+fn row_to_summary(row: &sqlx::postgres::PgRow) -> Result<SynthesisSummary, DbError> {
+    let (status, visibility) = status_and_visibility(row)?;
+    Ok(SynthesisSummary {
+        id: row.get("id"),
+        query: row.get("query"),
+        agent_id: row.get("agent_id"),
+        status,
+        parent_synthesis_id: row.get("parent_synthesis_id"),
+        narrative_format: row.get("narrative_format"),
+        clustering_method: row.get("clustering_method"),
+        llm_provider: row.get("llm_provider"),
+        llm_model: row.get("llm_model"),
+        llm_call_count: row.get("llm_call_count"),
+        prereq_synthesis_ids: row.get("prereq_synthesis_ids"),
+        created_at: row.get("created_at"),
+        completed_at: row.get("completed_at"),
+        stale_since: row.get("stale_since"),
+        stale_reason: row.get("stale_reason"),
+        content_hash: row.get("content_hash"),
+        visibility,
+        owner_group_id: row.get("owner_group_id"),
+        failure_reason: row.get("failure_reason"),
+        autonomy_level: row.get("autonomy_level"),
+    })
+}
+
+fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
+    let (status, visibility) = status_and_visibility(row)?;
 
     let snap_json: serde_json::Value = row.get("subgraph_snapshot");
     let subgraph_snapshot: SubgraphSnapshot = serde_json::from_value(snap_json.clone())

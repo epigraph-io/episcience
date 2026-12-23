@@ -520,3 +520,58 @@ async fn list_syntheses_filters_by_skill_name() {
     cleanup_synthesis(&pool, id_cr).await;
     cleanup_synthesis(&pool, id_baseline).await;
 }
+
+/// The MCP list and search are bounded like the REST ones, and the list
+/// carries no narrative or snapshot. Kills: a limit or offset passed on as
+/// given on this surface.
+#[tokio::test]
+async fn mcp_lists_are_bounded_and_return_summaries() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let agent = testdb::principal(&pool, "agent").await.agent;
+    let (server, mock) = build_server(pool.clone()).await;
+    let query = "bounded mcp list";
+    for _ in 0..2 {
+        let id = Uuid::now_v7();
+        seed_synthesis_with_embedding(&pool, &mock, id, agent, Visibility::Group, query).await;
+    }
+    let listed = server
+        .list_syntheses(
+            Parameters(ListSynthesesArgs {
+                limit: Some(-1),
+                offset: Some(-1),
+                include_stale: None,
+                skill_name: None,
+            }),
+            as_caller(&server, agent).await,
+        )
+        .await
+        .expect("a negative limit and offset are clamped");
+    let listed = body_json(&listed);
+    let rows = listed.as_array().expect("array");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["query"], query);
+    for absent in ["narrative", "subgraph_snapshot"] {
+        assert!(rows[0].get(absent).is_none(), "{absent} is not in a list");
+    }
+
+    for (limit, want) in [(0, 1), (usize::MAX, 2)] {
+        let hits = server
+            .recall_synthesis(
+                Parameters(RecallSynthesisArgs {
+                    query: query.into(),
+                    limit: Some(limit),
+                    min_score: None,
+                    include_stale: None,
+                }),
+                as_caller(&server, agent).await,
+            )
+            .await
+            .expect("an out-of-range limit is clamped");
+        assert_eq!(
+            body_json(&hits).as_array().expect("array").len(),
+            want,
+            "{limit}"
+        );
+    }
+}
