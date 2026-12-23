@@ -680,6 +680,10 @@ async fn the_5045_undo_refuses_links_and_run_reapplies_it() {
     const UNDO: &str = include_str!("../../../docs/runbooks/5045-undo.sql");
     let w = world().await;
     let a = &w.db.admin;
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5046-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5046 is undone first");
     let b = blob(a, w.writer.agent, "public", w.team).await;
     let c = public_claim(a, w.owner.agent, w.team).await;
     link_as(&w, &w.writer, &new_link(b, c, w.writer.agent))

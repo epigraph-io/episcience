@@ -251,6 +251,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
 | `episcience_queue_claim`, `_finish`, `_retry` | 5037 | `episcience_queue` | take the next due job (`SKIP LOCKED`); `running -> complete / failed`; `running -> queued` later, within the attempt limit; never a second job row |
+| `episcience_queue_defer` | 5046 | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
@@ -274,7 +275,7 @@ parity), or may write no group; each stage's writes run in their own
 transaction stamped as that principal, after re-resolving it and checking the
 synthesis' owner group is still writable; an authority refusal ends the job
 `failed: authority` and is never retried. The queue moves only through the
-5037 definers, and no job row is created for an existing synthesis: the
+5037 and 5046 definers, and no job row is created for an existing synthesis: the
 stage-6 retries and the staleness rechecks come from the owner worklist, each
 item stamped as its own principal. Kernel PROV edges (the five planned
 predicate / target shapes only) and their events are written in process on
@@ -302,7 +303,7 @@ countersignature of the same claim carries), listing every finding.
 writer left out (rows written before 5037, by the previous binary while it
 still runs, or in an `e1e-undo` window); it runs as the migration owner
 because the hash is computed outside SQL.
-5036 to 5045 set a transaction-local lock timeout: on a busy table they give
+5036 to 5046 set a transaction-local lock timeout: on a busy table they give
 up (nothing applied) instead of queueing the service behind them; re-run. Ratchets R1-R5
 (`crates/episcience-db/tests/{tenancy_coverage,owner_scoped_writes,policy_arms,privilege_matrix,definers}.rs`)
 pin the same model from the tests' side; a future EpiScience table must be

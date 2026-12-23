@@ -1,4 +1,4 @@
-//! The definers of migration 5037, called on the REAL logins they are
+//! The definers of migrations 5037 and 5046, called on the REAL logins they are
 //! granted to: the worker login (`episcience_worker`, member of
 //! `episcience_queue`), the application login (`episcience_app`, member of
 //! `episcience_rw`) and the maintenance login (`episcience_maint`, member of
@@ -120,7 +120,7 @@ async fn public_claim(a: &PgPool, author: &Principal) -> Uuid {
 
 /// T-J0 (R-M2): on the worker login, `episcience_queue_claim` returns the one
 /// DUE queued job (with the job's principal, one more attempt) and marks it
-/// running; `retry` puts it back (never a second row); `finish` ends it; each
+/// running; `defer` returns the attempt; `retry` puts it back (never a second row); `finish` ends it; each
 /// refuses a job that is not running, an unknown state, and a retry past the
 /// attempt limit. Two workers claiming at once get different jobs without
 /// waiting. Kills: `synthesis_jobs_bypass_update` dropped (the claim then
@@ -178,6 +178,45 @@ async fn the_queue_claims_retries_and_finishes_jobs_on_the_worker_login() {
         .await
         .unwrap();
     assert_eq!(again, vec![(due, due, h1.agent, 2)], "claimed again");
+
+    // Defer: back to queued, later, with the attempt of that claim returned.
+    sqlx::query("SELECT public.episcience_queue_defer($1, interval '1 hour', 'usage limit')")
+        .bind(due)
+        .execute(&mut *w)
+        .await
+        .expect("defer a running job");
+    assert_eq!(
+        job_state(a, due).await,
+        ("queued".to_string(), 1, Some("usage limit".to_string()))
+    );
+    let r = sqlx::query("SELECT public.episcience_queue_defer($1, interval '0', NULL)")
+        .bind(due)
+        .execute(&mut *w)
+        .await;
+    assert_eq!(err(&r).0, "55000", "a queued job cannot be deferred");
+    let early: Vec<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(claim)
+        .bind("w1")
+        .fetch_all(&mut *w)
+        .await
+        .unwrap();
+    assert!(early.is_empty(), "not due before the delay: {early:?}");
+    sqlx::query(
+        "UPDATE synthesis_jobs SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(due)
+    .execute(a)
+    .await
+    .unwrap();
+    let again: Vec<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(claim)
+        .bind("w1")
+        .fetch_all(&mut *w)
+        .await
+        .unwrap();
+    assert_eq!(
+        again,
+        vec![(due, due, h1.agent, 2)],
+        "the same attempt again"
+    );
 
     for (job, state, want) in [
         (due, "queued", "22023"),

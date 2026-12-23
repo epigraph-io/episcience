@@ -31,6 +31,11 @@ const REGISTER: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/episcience-db/src/repos/synthesis.rs",
+        "mark_waiting",
+        "conditional on `running`: a synthesis deleted while its job ran stays deleted",
+    ),
+    (
+        "crates/episcience-db/src/repos/synthesis.rs",
         "mark_stale",
         "idempotent (`WHERE stale_since IS NULL`): an already-stale row keeps its first reason",
     ),

@@ -98,6 +98,10 @@ reason every object an EpiScience migration creates or references is
   blob's pair. (5044 is reserved for another change.) No existing row changes.
   Undo (operator request only; refuses while a link exists; the step before
   `5043-undo.sql`): `docs/runbooks/5045-undo.sql`.
+- `5046_queue_defer.sql` — the queue definer `episcience_queue_defer`: a
+  running job back to the queue with its attempt returned, for a usage limit or
+  a model outage. No existing row changes. Undo (operator request only; the
+  step before `5045-undo.sql`): `docs/runbooks/5046-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.

@@ -25,8 +25,12 @@
 //!    refused for authority ends the job `failed: authority: …` and is never
 //!    retried; a failure the handler reports as not retryable
 //!    (`JobError::should_retry` is false: an invalid payload, or the model
-//!    refusing the prompt) ends the job `failed` with its reason at once; any
-//!    other failure is retried until the row's `max_attempts`, then `failed`;
+//!    refusing the prompt) ends the job `failed` with its reason at once; a
+//!    model that can serve no request now (a usage limit, an outage) sends the
+//!    job back with its attempt returned, and no job is claimed until the pause
+//!    ends ([`ModelPause`]), so an outage does not fail the queue job by job;
+//!    any other failure is retried until the row's `max_attempts`, then
+//!    `failed`;
 //! 5. `complete`.
 
 use std::collections::{HashMap, HashSet};
@@ -71,6 +75,14 @@ pub const QUEUE_CALL_TRIES: u32 = 4;
 /// each further try).
 const QUEUE_CALL_FIRST_PAUSE: Duration = Duration::from_millis(500);
 
+/// The pause after the first job in a row that found the model unavailable;
+/// it doubles with each further one, up to [`MODEL_PAUSE_MAX`].
+pub const MODEL_PAUSE_FIRST: Duration = Duration::from_secs(60);
+
+/// The longest pause between two tries of an unavailable model (a longer
+/// retry time given by the provider wins).
+pub const MODEL_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
+
 /// The arguments of a queue-definer call after the job id.
 #[derive(Clone, Copy)]
 enum QueueArgs<'a> {
@@ -78,10 +90,8 @@ enum QueueArgs<'a> {
         state: &'a str,
         error: Option<&'a str>,
     },
-    Retry {
-        delay_secs: f64,
-        error: &'a str,
-    },
+    /// `retry` and `defer`: the delay, and why.
+    Retry { delay_secs: f64, error: &'a str },
 }
 
 /// The failure reason for an expired job.
@@ -114,6 +124,12 @@ pub enum JobOutcome {
     Failed { job: Uuid, reason: String },
     /// The job went back to the queue with this error.
     Retried { job: Uuid, reason: String },
+    /// The model was unavailable: the job went back to the queue with its
+    /// attempt returned, and claiming is paused.
+    Deferred { job: Uuid, reason: String },
+    /// Claiming is paused until the model is worth trying again; no job was
+    /// claimed.
+    Paused,
 }
 
 /// What one worklist period did (counts, for the log and the tests).
@@ -247,6 +263,65 @@ fn is_persistent(skips: u32) -> bool {
     skips > 0 && skips % WORKLIST_PERSISTENT_SKIPS == 0
 }
 
+/// The pause of job claiming while the model is unavailable, shared by every
+/// clone of a [`Worker`]. In memory only: a restarted worker tries at once.
+#[derive(Clone, Default)]
+pub struct ModelPause {
+    inner: Arc<Mutex<PauseState>>,
+}
+
+#[derive(Default)]
+struct PauseState {
+    until: Option<std::time::Instant>,
+    /// Jobs in a row that found the model unavailable.
+    in_a_row: u32,
+}
+
+impl ModelPause {
+    fn active(&self) -> bool {
+        let st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+
+    /// Start (or lengthen) the pause; returns its length.
+    fn start(&self, first: Duration, retry_after: Option<Duration>) -> Duration {
+        let mut st = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let backoff = first
+            .saturating_mul(1u32 << st.in_a_row.min(16))
+            .min(MODEL_PAUSE_MAX);
+        st.in_a_row = st.in_a_row.saturating_add(1);
+        let pause = backoff.max(retry_after.unwrap_or_default());
+        st.until = Some(std::time::Instant::now() + pause);
+        pause
+    }
+
+    /// A job completed: the model answers again.
+    fn clear(&self) {
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = PauseState::default();
+    }
+}
+
+/// How long a job that met an unavailable model waits. After a usage limit,
+/// the pause. After an outage, at least a quarter of the job's age as well:
+/// should the provider's error depend on this one job's prompt, the job is
+/// re-run a few dozen times before [`JOB_MAX_AGE`] ends it, not once a pause.
+fn deferred_delay(pause: Duration, is_limit: bool, age: chrono::Duration) -> Duration {
+    if is_limit {
+        pause
+    } else {
+        pause.max(age.to_std().unwrap_or_default() / 4)
+    }
+}
+
 /// A refusal to act as a job's principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -289,10 +364,14 @@ pub struct Worker {
     pub retry_delay: Duration,
     /// The worklist's per-item backoff (shared by clones).
     pub backoff: WorklistBackoff,
+    /// The pause while the model is unavailable (shared by clones).
+    pub model_pause: ModelPause,
+    /// The first such pause ([`MODEL_PAUSE_FIRST`]; tests shorten it).
+    pub model_pause_first: Duration,
 }
 
 impl Worker {
-    /// A worker with an empty worklist backoff.
+    /// A worker with an empty worklist backoff and no pause.
     #[must_use]
     pub fn new(
         name: String,
@@ -308,6 +387,8 @@ impl Worker {
             handler,
             retry_delay,
             backoff: WorklistBackoff::default(),
+            model_pause: ModelPause::default(),
+            model_pause_first: MODEL_PAUSE_FIRST,
         }
     }
 
@@ -438,13 +519,52 @@ impl Worker {
         }
     }
 
+    /// Send a job that met an unavailable model back to the queue with its
+    /// attempt returned, and pause claiming. Should the defer definer be
+    /// refused, the job is retried as an ordinary failure instead.
+    async fn defer(
+        &self,
+        job: &ClaimedJob,
+        reason: String,
+        retry_after: Option<Duration>,
+    ) -> Result<JobOutcome, sqlx::Error> {
+        let pause = self.model_pause.start(self.model_pause_first, retry_after);
+        let delay = deferred_delay(pause, retry_after.is_some(), Utc::now() - job.created_at);
+        tracing::warn!(
+            job = %job.job_id, %reason, pause_secs = pause.as_secs(), delay_secs = delay.as_secs(),
+            "the model is unavailable; job put back and claiming paused"
+        );
+        let deferred = self
+            .queue_call(
+                "SELECT public.episcience_queue_defer($1, make_interval(secs => $2::double precision), $3)",
+                job.job_id,
+                QueueArgs::Retry {
+                    delay_secs: delay.as_secs_f64(),
+                    error: &reason,
+                },
+            )
+            .await;
+        match deferred {
+            Ok(()) => Ok(JobOutcome::Deferred {
+                job: job.job_id,
+                reason,
+            }),
+            Err(e) if is_transient_sqlx(&e) => Err(e),
+            Err(e) => {
+                tracing::error!(job = %job.job_id, error = %e, "defer refused; retrying the job instead");
+                self.retry_or_fail(job, reason).await
+            }
+        }
+    }
+
     async fn failed(&self, job: Uuid, reason: String) -> Result<JobOutcome, sqlx::Error> {
         self.finish(job, "failed", Some(&reason)).await?;
         tracing::warn!(%job, %reason, "synthesis job failed");
         Ok(JobOutcome::Failed { job, reason })
     }
 
-    /// Claim the next due job and run it to one of its ends.
+    /// Claim the next due job and run it to one of its ends; claim nothing
+    /// while the model is unavailable ([`ModelPause`]).
     ///
     /// # Errors
     /// A database failure on a queue definer (the claim, or a finish or retry
@@ -452,6 +572,9 @@ impl Worker {
     /// job then stays `running` until an operator acts, which is what the
     /// definers' state machine reports.
     pub async fn run_once(&self) -> Result<JobOutcome, sqlx::Error> {
+        if self.model_pause.active() {
+            return Ok(JobOutcome::Paused);
+        }
         let claimed: Option<ClaimedJob> = sqlx::query_as(
             "SELECT job_id, synthesis_id, principal_id, job_type, payload, attempts, created_at \
                FROM public.episcience_queue_claim($1)",
@@ -496,10 +619,15 @@ impl Worker {
         let session = self.session(job.principal_id, job.synthesis_id);
         match self.handler.run(&session, payload, job.principal_id).await {
             Ok(_) => {
+                self.model_pause.clear();
                 self.finish(job.job_id, "complete", None).await?;
                 Ok(JobOutcome::Completed(job.job_id))
             }
             Err(RunError::Authority(m)) => self.failed(job.job_id, format!("authority: {m}")).await,
+            Err(RunError::Unavailable {
+                reason,
+                retry_after,
+            }) => self.defer(&job, reason, retry_after).await,
             Err(RunError::Failed(e)) => {
                 let reason = e.to_string();
                 // Not retryable (an invalid payload, a refusal): a re-run
@@ -703,7 +831,7 @@ impl Worker {
                 last_worklist = Some(std::time::Instant::now());
             }
             let pause = match self.run_once().await {
-                Ok(JobOutcome::Idle) => true,
+                Ok(JobOutcome::Idle | JobOutcome::Paused) => true,
                 Ok(o) => {
                     tracing::info!(?o, "synthesis job");
                     false
@@ -776,6 +904,47 @@ mod tests {
         assert_eq!(b.skipped(kind, id, p), 1, "the count starts again");
         assert!(b.held(kind, p + 1).contains(&id), "held one period");
         assert!(!b.held(kind, p + 2).contains(&id), "and only one");
+    }
+
+    /// The pause doubles from the first value to the cap, a longer retry time
+    /// from the provider wins, and a completed job starts it over. Kills: a
+    /// constant pause, one that grows past the cap, an ignored retry time.
+    #[test]
+    fn the_model_pause_doubles_up_to_the_cap_and_a_success_resets_it() {
+        let p = ModelPause::default();
+        assert!(!p.active());
+        let secs: Vec<u64> = (0..7)
+            .map(|_| p.start(MODEL_PAUSE_FIRST, None).as_secs())
+            .collect();
+        assert_eq!(secs, vec![60, 120, 240, 480, 900, 900, 900]);
+        let told = Duration::from_secs(3600);
+        assert_eq!(p.start(MODEL_PAUSE_FIRST, Some(told)), told);
+        assert!(p.active());
+        p.clear();
+        assert!(!p.active());
+        assert_eq!(p.start(MODEL_PAUSE_FIRST, None), MODEL_PAUSE_FIRST);
+    }
+
+    /// A limit delays the job by the pause alone; an outage by a quarter of
+    /// the job's age when that is longer, so a job whose own prompt causes the
+    /// error ends after a few dozen runs. Kills: the age rule dropped, or
+    /// applied to a limit.
+    #[test]
+    fn an_outage_delays_an_old_job_longer_and_a_limit_does_not() {
+        let min = |m: u64| Duration::from_secs(m * 60);
+        let old = chrono::Duration::hours(4);
+        assert_eq!(deferred_delay(min(1), true, old), min(1));
+        assert_eq!(deferred_delay(min(1), false, old), min(60));
+        assert_eq!(
+            deferred_delay(min(15), false, chrono::Duration::zero()),
+            min(15)
+        );
+        let (mut age, mut runs) = (chrono::Duration::zero(), 0);
+        while age <= JOB_MAX_AGE {
+            age += chrono::Duration::from_std(deferred_delay(min(1), false, age)).unwrap();
+            runs += 1;
+        }
+        assert!(runs < 40, "{runs} runs in a day");
     }
 
     /// The ERROR fires on every 5th consecutive skip only. Kills: logging

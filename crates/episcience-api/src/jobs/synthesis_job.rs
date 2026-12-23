@@ -263,6 +263,14 @@ pub enum RunError {
     /// The worker retries it when [`JobError::should_retry`] says so (a
     /// refusal is `PermanentFailure`, never retried).
     Failed(JobError),
+    /// The model could not serve any request (a usage limit, with its retry
+    /// time, or an outage). The synthesis row is back to `pending` (best
+    /// effort) and no `synthesis.failed` is published: the worker puts the job
+    /// back without using an attempt.
+    Unavailable {
+        reason: String,
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 impl std::fmt::Display for RunError {
@@ -270,6 +278,7 @@ impl std::fmt::Display for RunError {
         match self {
             Self::Authority(m) => write!(f, "authority: {m}"),
             Self::Failed(e) => write!(f, "{e}"),
+            Self::Unavailable { reason, .. } => write!(f, "{reason}"),
         }
     }
 }
@@ -325,7 +334,9 @@ impl SynthesisJobHandler {
 
     /// Mark the synthesis failed and publish `synthesis.failed` (public
     /// syntheses only), in one stage transaction; best effort. An authority
-    /// refusal writes nothing (the principal may not write the row).
+    /// refusal writes nothing (the principal may not write the row). An
+    /// unavailable model is not a failure of the synthesis: its row goes back
+    /// to `pending`, with no event.
     async fn fail(
         &self,
         session: &StageSession,
@@ -341,6 +352,27 @@ impl SynthesisJobHandler {
             }
             StageError::Synth(e) => e,
         };
+        if let SynthesisError::Unavailable {
+            retry_after_secs, ..
+        } = &e
+        {
+            let reason = e.to_string();
+            let written = async {
+                let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+                SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                tx.commit().await
+            }
+            .await;
+            if let Err(db_e) = written {
+                tracing::warn!(%synthesis_id, error = %db_e, "failed to put the synthesis back to pending");
+            }
+            return RunError::Unavailable {
+                reason,
+                retry_after: retry_after_secs.map(std::time::Duration::from_secs),
+            };
+        }
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
         let failure_reason = e.to_string();
         let written = async {
@@ -603,6 +635,8 @@ impl SynthesisJobHandler {
     /// [`RunError::Authority`] when a stage transaction is refused for
     /// authority or the synthesis is no longer live (terminal, nothing
     /// written for that stage);
+    /// [`RunError::Unavailable`] when the model could serve no request (the
+    /// row goes back to `pending`, best effort);
     /// [`RunError::Failed`] otherwise (the row is marked failed, best effort).
     /// A panic in a stage is a failure like any other: its open transaction
     /// rolls back, the row is marked failed and the job ends without a retry,
