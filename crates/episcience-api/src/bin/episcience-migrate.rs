@@ -167,7 +167,7 @@ async fn real_main() -> i32 {
             println!(
                 "episcience-migrate: verify OK (ledger complete and consistent; kernel ledger \
                  isolated; tenancy contract v1 holds; tenancy catalog matches the model; \
-                 countersignature links whole)"
+                 countersignature links whole; derived rows in their parents' pair)"
             );
         }),
     };

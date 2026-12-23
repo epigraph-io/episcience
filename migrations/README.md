@@ -108,6 +108,14 @@ reason every object an EpiScience migration creates or references is
   status keeps the 5032 rule. No row changes. Undo (operator request only;
   refuses while a deleted synthesis carries its text; a step before
   `5046-undo.sql`): `docs/runbooks/5048-undo.sql`.
+- `5050_derived_rows_follow_parent.sql` — the insert guards of 5035 read the
+  parent whose pair they copy `FOR SHARE`, so an insert and a change of its
+  parent wait for each other; `episcience_derived_pair_mismatches()` (INVOKER)
+  counts the derived rows whose pair is not their parent's; the narrowing sweep
+  also narrows those left public under a group parent, and `verify` refuses
+  while any row differs. No row changes in the migration. (5047 to 5049 are
+  reserved for other changes.) Undo (operator request only; the step before
+  `5048-undo.sql`): `docs/runbooks/5050-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -186,7 +194,8 @@ episcience-migrate status
 # contract v1 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
-# tenancy table, no sentinel-owned row. Non-zero exit = do not deploy.
+# tenancy table, no sentinel-owned row, every derived row in its parent's
+# pair. Non-zero exit = do not deploy.
 episcience-migrate verify
 ```
 

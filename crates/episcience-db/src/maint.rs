@@ -41,7 +41,8 @@ pub async fn backfill_reverse(
     )
 }
 
-/// `episcience_maint_sweep_narrowed()` (5037): rows narrowed by this call.
+/// `episcience_maint_sweep_narrowed()` (5037, 5050): rows narrowed by this
+/// call, derived rows left public under a group parent included.
 pub async fn sweep_narrowed(conn: &mut PgConnection) -> Result<i32, DbError> {
     Ok(
         sqlx::query_scalar("SELECT public.episcience_maint_sweep_narrowed()")

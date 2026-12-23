@@ -407,6 +407,38 @@ pub async fn sentinel_findings(conn: &mut PgConnection) -> Result<Vec<String>, s
     Ok(out)
 }
 
+/// Every derived row carries its parent's ownership pair (5050's
+/// `episcience_derived_pair_mismatches`): one finding per child table and
+/// parent that has rows in another pair. The helper counts what the session can
+/// see, so a session that does not see every row is itself a finding.
+pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    let sees_every_row: bool =
+        sqlx::query_scalar("SELECT public.episcience_session_is_privileged()")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !sees_every_row {
+        return Ok(vec![
+            "derived rows: this session does not see every row (connect as the migration owner)"
+                .into(),
+        ]);
+    }
+    let rows: Vec<(String, String, uuid::Uuid, String, i64, i64)> = sqlx::query_as(
+        "SELECT child_table, parent_table, parent_id, parent_visibility, n_rows, n_public
+           FROM public.episcience_derived_pair_mismatches()",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(child, parent, id, visibility, n, public)| {
+            format!(
+                "derived rows: {n} {child} rows ({public} public) differ from the pair of \
+                 their {visibility} parent {parent} {id}"
+            )
+        })
+        .collect())
+}
+
 /// The two bypass arms every policy expression opens with, as Postgres 16
 /// renders them (`pg_get_expr`).
 pub const BYPASS_ARMS: &str = "(( SELECT epigraph_bypass() AS epigraph_bypass) OR ( SELECT epigraph_definer_bypass() AS epigraph_definer_bypass)";

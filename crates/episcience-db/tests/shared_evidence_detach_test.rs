@@ -33,6 +33,7 @@ const UNDO_5043: &str = include_str!("../../../docs/runbooks/5043-undo.sql");
 const UNDO_5045: &str = include_str!("../../../docs/runbooks/5045-undo.sql");
 const UNDO_5046: &str = include_str!("../../../docs/runbooks/5046-undo.sql");
 const UNDO_5048: &str = include_str!("../../../docs/runbooks/5048-undo.sql");
+const UNDO_5050: &str = include_str!("../../../docs/runbooks/5050-undo.sql");
 
 fn db_err(r: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> String {
     match r {
@@ -97,9 +98,14 @@ fn head_version() -> i64 {
 
 /// Undoes every EpiScience migration above 5040 with its own runbook, newest
 /// first: the documented order, since the 5040 undo refuses while any later
-/// version is recorded. A migration added after 5048 puts its runbook first
+/// version is recorded. A migration added after 5050 puts its runbook first
 /// here; the final assertion fails until it does.
 async fn undo_later_versions(db: &TestDb) {
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5050).execute(&db.admin).await),
+        "",
+        "5050-undo"
+    );
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5048).execute(&db.admin).await),
         "",
