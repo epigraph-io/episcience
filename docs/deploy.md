@@ -140,9 +140,10 @@ SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed
 until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
 A job cut off on its third and last attempt ends `failed` with its synthesis.
 
-**Turns and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the caller whose
-last turn is longest ago. The job of a synthesis with prerequisites waits until theirs have ended; one still
-waiting 24 hours after it was created ends `failed: expired`.
+**Turns, limits and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the
+caller whose last turn is longest ago. A caller may have 50 jobs open (queued or running); a request over that is
+refused (409, or the MCP tool's error) until one ends. The job of a synthesis with prerequisites waits until
+theirs have ended; one still waiting 24 hours after it was created ends `failed: expired`.
 
 ### `episcience-maint` (names only)
 
