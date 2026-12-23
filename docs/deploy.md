@@ -113,7 +113,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
-| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). The budget is the most model calls one synthesis may make over all its attempts (default 20); reaching it fails the synthesis without a retry. A refinement child has its own. |
+| `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). The budget is the most model calls one attempt at a synthesis may make (default 20); all its attempts together may make twice that (40). Reaching either limit fails the synthesis without a retry. An attempt cut short by an outage, a usage limit or a transient error is retried only while the calls left cover a whole attempt (one per cluster and one for the narrative, so 13 for 12 clusters). A refinement child has its own limits, so a request with all three refinements makes at most 160 calls. |
 
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.

@@ -22,6 +22,17 @@ pub enum RowLiveness {
     Rejected,
 }
 
+/// What [`SynthesisRepository::charge_llm_call`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallCharge {
+    /// The call is on the row: make it.
+    Charged,
+    /// The synthesis has made every call it may.
+    AtCeiling,
+    /// The row is not live, so nothing was charged.
+    NotLive(RowLiveness),
+}
+
 impl RowLiveness {
     fn of_status(status: &str) -> Self {
         match status {
@@ -517,13 +528,58 @@ impl SynthesisRepository {
         expect_rows(res, 1, "synthesis", id)
     }
 
-    /// Record the LLM that ran synthesis `id`: the provider's `name()`, the
+    /// Charge synthesis `id` one model call, before it is made, so that a run
+    /// cut off at any point leaves its calls on the row. The addition and the
+    /// `ceiling` check are one statement: two workers on one synthesis lose no
+    /// call and cannot pass the ceiling together.
+    ///
+    /// # Errors
+    /// [`DbError::NotFound`] when the row is absent; a database failure.
+    pub async fn charge_llm_call(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        ceiling: u32,
+    ) -> Result<CallCharge, DbError> {
+        let res = sqlx::query(
+            "UPDATE syntheses SET llm_call_count = llm_call_count + 1
+             WHERE id = $1
+               AND llm_call_count < $2
+               AND status NOT IN ('complete', 'deleted', 'rejected')",
+        )
+        .bind(id)
+        .bind(i32::try_from(ceiling).unwrap_or(i32::MAX))
+        .execute(&mut *conn)
+        .await?;
+        if res.rows_affected() == 1 {
+            return Ok(CallCharge::Charged);
+        }
+        Ok(match Self::lock_live(conn, id).await? {
+            RowLiveness::Live => CallCharge::AtCeiling,
+            seen => CallCharge::NotLive(seen),
+        })
+    }
+
+    /// Take back one [`Self::charge_llm_call`]: the provider turned the call
+    /// away, so nothing was paid for. Returns whether a row was written.
+    pub async fn refund_llm_call<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "UPDATE syntheses SET llm_call_count = llm_call_count - 1
+             WHERE id = $1 AND llm_call_count > 0",
+        )
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Record the LLM that ran synthesis `id`: the provider's `name()` and the
     /// model the attempt's own calls ran on (the worker passes its
-    /// per-attempt `ArcLlm::model_name()`, never a process-wide value), and
-    /// the calls made for the synthesis so far. The count is CUMULATIVE over
-    /// the job's attempts (the worker starts each pipeline's counter from this
-    /// column, which is how the call budget covers all of them); the provider
-    /// and model are the latest attempt's.
+    /// per-attempt `ArcLlm::model_name()`, never a process-wide value). They
+    /// are the latest attempt's; the number of calls is kept by
+    /// [`Self::charge_llm_call`].
     /// The worker records every attempt that built its pipeline, after
     /// stage 6 and on a failure.
     ///
@@ -540,19 +596,16 @@ impl SynthesisRepository {
         id: Uuid,
         provider: &str,
         model: &str,
-        call_count: u32,
     ) -> Result<bool, DbError> {
-        let calls = i32::try_from(call_count).unwrap_or(i32::MAX);
         let res = sqlx::query(
             "UPDATE syntheses
-             SET llm_provider = $2, llm_model = $3, llm_call_count = $4
+             SET llm_provider = $2, llm_model = $3
              WHERE id = $1
                AND status NOT IN ('complete', 'deleted', 'rejected')",
         )
         .bind(id)
         .bind(provider)
         .bind(model)
-        .bind(calls)
         .execute(executor)
         .await?;
         Ok(res.rows_affected() == 1)

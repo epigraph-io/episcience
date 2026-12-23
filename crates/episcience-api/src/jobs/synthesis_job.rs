@@ -55,7 +55,7 @@ use episcience_core::synthesis::skill::SynthesisSkill;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};
 use episcience_core::synthesis::verifier::VerificationOutcome;
 use episcience_core::synthesis::{check_query_len, MAX_QUERY_BYTES, MAX_STORED_QUERY_BYTES};
-use episcience_db::repos::synthesis::RowLiveness;
+use episcience_db::repos::synthesis::{CallCharge, RowLiveness};
 use episcience_db::synthesis::{pipeline, publish};
 use episcience_db::{SynthesisPipeline, SynthesisRepository};
 use futures_util::FutureExt;
@@ -121,9 +121,57 @@ pub struct SynthesisJobPayload {
 /// whose calls reported a model (none made, all failed, or a provider that
 /// does not report per call) names the provider's own `model_name()`: the
 /// configured model, or `claude -p`'s `--model` selector.
+///
+/// With a [`CallMeter`] every call is charged to the synthesis before it is
+/// made; one that may not be made never reaches the provider, and
+/// [`Self::take_stop`] says why.
 pub struct ArcLlm {
     inner: Arc<dyn LlmProvider>,
     attempt_model: std::sync::Mutex<Option<&'static str>>,
+    meter: Option<CallMeter>,
+    stop: std::sync::Mutex<Option<StageError>>,
+}
+
+/// Charges model calls to a synthesis' row, each in its own transaction
+/// stamped as the acting principal.
+struct CallMeter {
+    session: StageSession,
+    synthesis_id: Uuid,
+    /// The most calls all attempts may make ([`call_ceiling`]).
+    ceiling: u32,
+}
+
+impl CallMeter {
+    /// Charge one call, or say why it may not be made.
+    async fn charge(&self) -> Result<(), StageError> {
+        let mut tx = self.session.begin().await?;
+        let charge = SynthesisRepository::charge_llm_call(&mut tx, self.synthesis_id, self.ceiling)
+            .await
+            .map_err(|e| db_err(format!("charge a model call: {e}")))?;
+        match charge {
+            CallCharge::Charged => tx.commit().await.map_err(db_err),
+            CallCharge::AtCeiling => Err(StageError::Synth(SynthesisError::CostBudgetExceeded {
+                limit: self.ceiling,
+            })),
+            CallCharge::NotLive(seen) => Err(no_longer_live(self.synthesis_id, seen.as_str())),
+        }
+    }
+
+    /// Take back the charge of a call the provider turned away. Best effort:
+    /// a charge that stays only brings the ceiling closer.
+    async fn refund(&self) {
+        let refunded = async {
+            let mut tx = self.session.begin().await.map_err(|e| e.to_string())?;
+            let written = SynthesisRepository::refund_llm_call(&mut *tx, self.synthesis_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            tx.commit().await.map(|()| written)
+        }
+        .await;
+        if refunded != Ok(true) {
+            tracing::warn!(synthesis_id = %self.synthesis_id, ?refunded, "a turned-away model call stays charged");
+        }
+    }
 }
 
 impl ArcLlm {
@@ -133,15 +181,50 @@ impl ArcLlm {
         Self {
             inner,
             attempt_model: std::sync::Mutex::new(None),
+            meter: None,
+            stop: std::sync::Mutex::new(None),
         }
     }
 
-    /// Run one forwarded call, keeping the model it reported (if any).
+    fn metered(inner: Arc<dyn LlmProvider>, meter: CallMeter) -> Self {
+        Self {
+            meter: Some(meter),
+            ..Self::new(inner)
+        }
+    }
+
+    /// Why the last call was not made, when the meter stopped it. The provider
+    /// trait can only report a failed request.
+    fn take_stop(&self) -> Option<StageError> {
+        self.stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Charge and run one forwarded call, keeping the model it reported (if
+    /// any).
     async fn call<T>(
         &self,
         call: impl std::future::Future<Output = Result<T, LlmError>>,
     ) -> Result<T, LlmError> {
+        if let Some(meter) = &self.meter {
+            if let Err(e) = meter.charge().await {
+                *self
+                    .stop
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e);
+                return Err(LlmError::RequestFailed {
+                    message: "the call was not made: it could not be charged".into(),
+                });
+            }
+        }
         let (out, model) = call_model::capture(call).await;
+        if let (Some(meter), Err(LlmError::RateLimited { .. } | LlmError::NotAvailable(_))) =
+            (&self.meter, &out)
+        {
+            meter.refund().await;
+        }
         if let Some(model) = model {
             *self
                 .attempt_model
@@ -245,6 +328,8 @@ pub struct SynthesisJobHandler {
     pub embedder: Arc<dyn EmbeddingService>,
     pub llm: Arc<dyn LlmProvider>,
     pub edge_provider: Arc<dyn EdgeProvider + Send + Sync>,
+    /// The most model calls one attempt may make; [`call_limit`] derives the
+    /// ceiling over all attempts of a synthesis from it.
     pub cost_budget: u32,
     /// Stored alongside the embedding for audit; written to
     /// `synthesis_embeddings.embedding_model`.
@@ -488,8 +573,7 @@ async fn retry_follows(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, 
 
 /// Record on the synthesis row, in its own stage transaction, the LLM that
 /// ran this attempt: the provider's name, the model THIS attempt's calls ran
-/// on ([`ArcLlm`]'s per-attempt `model_name`) and `pipeline`'s call count,
-/// which started from the earlier attempts' calls
+/// on ([`ArcLlm`]'s per-attempt `model_name`)
 /// ([`SynthesisRepository::record_llm_usage`]). `false` when
 /// the UPDATE matched no row (the row is deleted, complete or rejected,
 /// absent, or not visible to the acting principal), and so nothing was
@@ -505,7 +589,6 @@ async fn record_llm_usage(
         synthesis_id,
         pipeline.llm_client.name(),
         pipeline.llm_client.model_name(),
-        pipeline.llm_call_count,
     )
     .await
     .map_err(|e| db_err(format!("record llm usage: {e}")))?;
@@ -656,8 +739,8 @@ pub async fn check_public_workflow(
 /// same defect. So does input that can never run
 /// ([`SynthesisError::InvalidRequest`]), and an exhausted call budget
 /// ([`SynthesisError::CostBudgetExceeded`],
-/// [`SynthesisError::BudgetTooSmall`]): it covers every attempt, so a re-run
-/// has no calls left either.
+/// [`SynthesisError::BudgetTooSmall`]): the work does not fit one attempt, or
+/// the synthesis has no calls left for another ([`call_limit`]).
 ///
 /// Most other synthesis errors are transient (LLM transport, malformed JSON,
 /// DB blip, edge-service hiccup) so they map to `ProcessingFailed`, which the
@@ -706,8 +789,26 @@ async fn check_runnable(
     Ok(())
 }
 
+/// How often the calls of one attempt may be spent over all attempts of a
+/// synthesis, so that an attempt an outage cut short can be made up for.
+const ATTEMPTS_PAID_FOR: u32 = 2;
+
+/// The call count at which an attempt that starts with `spent` calls on its
+/// row must stop: its own `per_attempt` calls, or the synthesis' ceiling over
+/// all attempts, whichever comes first.
+fn call_limit(spent: u32, per_attempt: u32) -> u32 {
+    spent
+        .saturating_add(per_attempt)
+        .min(call_ceiling(per_attempt))
+}
+
+/// The most calls all attempts of a synthesis may make.
+fn call_ceiling(per_attempt: u32) -> u32 {
+    per_attempt.saturating_mul(ATTEMPTS_PAID_FOR)
+}
+
 /// The model calls earlier attempts of synthesis `id` made, as recorded on its
-/// row: the call budget covers them all.
+/// row.
 async fn calls_spent(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<u32, StageError> {
     let spent: i32 = sqlx::query_scalar("SELECT llm_call_count FROM syntheses WHERE id = $1")
         .bind(id)
@@ -966,14 +1067,20 @@ impl SynthesisJobHandler {
         let mut pipeline: SynthesisPipeline<ArcLlm, ArcEdgeProvider> = SynthesisPipeline::new(
             self.pool.clone(),
             self.embedder.clone(),
-            ArcLlm::new(self.llm.clone()),
+            ArcLlm::metered(
+                self.llm.clone(),
+                CallMeter {
+                    session: session.clone(),
+                    synthesis_id,
+                    ceiling: call_ceiling(self.cost_budget),
+                },
+            ),
             ArcEdgeProvider(self.edge_provider.clone()),
             query_embedding,
-            self.cost_budget,
+            call_limit(spent, self.cost_budget),
         )
         .with_skill(skill);
-        // The budget covers every attempt. Set before anything can fail: the
-        // count is recorded on a failure too, and must not fall back to 0.
+        // The count goes on from the earlier attempts'.
         pipeline.llm_call_count = spent;
 
         let result = self
@@ -986,11 +1093,12 @@ impl SynthesisJobHandler {
                 started,
             )
             .await;
-        // The call the provider turned away (one per `Unavailable`) did no
-        // work and is not counted; those it served before that are.
-        if let Err(StageError::Synth(SynthesisError::Unavailable { .. })) = &result {
-            pipeline.llm_call_count = pipeline.llm_call_count.saturating_sub(1);
-        }
+        // A call the meter stopped came back as a failed request: report what
+        // stopped it.
+        let result = match pipeline.llm_client.take_stop() {
+            Some(stop) => Err(stop),
+            None => result,
+        };
         // A failed attempt records the LLM that ran too, as far as it got
         // (best effort: the failure itself is what the caller reports). Not
         // after an authority refusal: the principal may not write the row.
@@ -1105,7 +1213,7 @@ impl SynthesisJobHandler {
         }
 
         // Stage 4 makes at least one call per cluster and stage 5 at least
-        // one: when the budget cannot cover them, stop before paying for any.
+        // one: when the calls left cannot cover them, stop before paying for any.
         let needed = u32::try_from(clusters.len())
             .unwrap_or(u32::MAX)
             .saturating_add(1);
