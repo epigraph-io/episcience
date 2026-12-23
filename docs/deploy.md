@@ -111,6 +111,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
 | `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. |
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
+| `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (default: the system's temporary directory). Use one that, with every directory above it, only root or the worker's user can write, for example a systemd `RuntimeDirectory=`. |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
 | `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
