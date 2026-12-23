@@ -127,13 +127,14 @@ async fn main() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(20);
+    let embedder = episcience_api::providers::embedder_from_env();
     let handler = SynthesisJobHandler::new(
         engine_pool,
-        episcience_api::providers::embedder_from_env(),
+        embedder.service,
         episcience_api::providers::llm_from_env(),
         Arc::new(EmptyEdgeProvider),
         cost_budget,
-        episcience_api::providers::embedding_model_from_env(),
+        embedder.model,
         true,
     );
     let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "host".into());
