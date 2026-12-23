@@ -20,6 +20,8 @@ use epigraph_db::{ScopedPool, ScopedPoolOptions, SessionGucMode};
 use epigraph_embeddings::errors::EmbeddingError;
 use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
 use epigraph_interfaces::{LlmError, LlmProvider};
+use episcience_api::clients::call_model::report_not_served;
+use episcience_api::clients::claude_cli::ClaudeCliProvider;
 use episcience_api::jobs::worker::{JobOutcome, Refusal, Worker, REASON_EXPIRED, REASON_OPERATED};
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
 use episcience_api::jobs::{OwnerSession, SessionError, StageSession};
@@ -129,9 +131,13 @@ const OUTSIDE_CITATION: Uuid = Uuid::from_u128(0x0bad0bad_0bad_4bad_8bad_0bad0ba
 /// accepts them; it refuses an uncited or abbreviated member), whose compose
 /// places every placeholder the prompt names once (stage 5 accepts) and ALSO
 /// cites `OUTSIDE_CITATION` between them, so the verifier REJECTS the
-/// narrative (a hallucinated citation).
+/// narrative (a hallucinated citation), unless `accepts` leaves that one out.
+#[derive(Default)]
 struct RejectLlm {
+    accepts: bool,
     calls: Mutex<u32>,
+    /// Every compose prompt, in order.
+    composes: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for RejectLlm {
@@ -174,6 +180,7 @@ impl LlmProvider for RejectLlm {
                 "summary": format!("Summary citing {}", cites.join(" ")),
             }));
         }
+        self.composes.lock().unwrap().push(prompt.to_string());
         // Compose: every placeholder the prompt names, once each (the
         // guidance's literal `{{CLUSTER_N}}` is not a numbered one).
         let re = regex::Regex::new(r"\{\{CLUSTER_(\d+)\}\}").expect("static regex");
@@ -186,7 +193,10 @@ impl LlmProvider for RejectLlm {
                 message: "RejectLlm: no placeholders in the compose prompt".into(),
             });
         }
-        let mut body = format!("Narrative. See also [{OUTSIDE_CITATION}].\n\n");
+        let mut body = String::from("Narrative.\n\n");
+        if !self.accepts {
+            body.push_str(&format!("See also [{OUTSIDE_CITATION}].\n\n"));
+        }
         for n in named {
             body.push_str(&format!("{{{{CLUSTER_{n}}}}}\n\n"));
         }
@@ -217,11 +227,12 @@ impl LlmProvider for DownLlm {
 }
 
 /// An LLM that can serve no request, reporting a usage limit (`limit`) or an
-/// outage, until `up` hands over to `inner`; it counts the refused calls.
+/// outage, except for the next `serves` calls, which go to `inner`; it counts
+/// the refused calls.
 struct UnavailableLlm {
     limit: bool,
     calls: Mutex<u32>,
-    up: std::sync::atomic::AtomicBool,
+    serves: Mutex<u32>,
     inner: Arc<dyn LlmProvider>,
 }
 
@@ -237,10 +248,17 @@ impl LlmProvider for UnavailableLlm {
         "unavailable"
     }
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
-        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+        let served = {
+            let mut serves = self.serves.lock().unwrap();
+            let served = *serves > 0;
+            *serves = serves.saturating_sub(1);
+            served
+        };
+        if served {
             return self.inner.complete_json(prompt).await;
         }
         *self.calls.lock().unwrap() += 1;
+        report_not_served();
         Err(if self.limit {
             LlmError::RateLimited {
                 retry_after_secs: 60,
@@ -2186,7 +2204,10 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
 
 /// A transient failure goes back to the queue through the retry definer
 /// (never a new job row) until `max_attempts`, then ends `failed`. Kills:
-/// finishing on the first transient failure, and retrying forever.
+/// finishing on the first transient failure, and retrying forever. The
+/// synthesis is `pending`, unannounced, while a retry follows, and failed and
+/// announced ONCE by the last attempt. Kills: announcing every attempt, and a
+/// last attempt mistaken for one with a retry left.
 #[tokio::test]
 async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
     let db = TestDb::fresh().await;
@@ -2201,11 +2222,20 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
         }
         let (state, _, attempts, rows) = job(a, s).await;
         assert_eq!((state.as_str(), attempts, rows), ("queued", attempt, 1));
+        assert_eq!(told(a, s).await, ("pending".into(), None, vec![]));
     }
     assert!(matches!(
         w.run_once().await.unwrap(),
         JobOutcome::Failed { .. }
     ));
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!(
+        (row.as_str(), announced.len()),
+        ("failed", 1),
+        "{announced:?}"
+    );
+    assert_eq!(announced[0], "synthesis.failed");
+    assert!(reason.unwrap_or_default().contains("the model is down"));
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 3, 1));
     let err = err.unwrap_or_default();
@@ -2229,7 +2259,7 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
     let llm = Arc::new(UnavailableLlm {
         limit: true,
         calls: Mutex::new(0),
-        up: false.into(),
+        serves: Mutex::new(0),
         inner: valid_llm(&db, first),
     });
     let w = worker(&db, llm.clone()).await;
@@ -2267,8 +2297,9 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
 }
 
 /// An outage longer than `max_attempts` tries does not fail the job, and the
-/// job completes once the model answers. Kills: a defer that spends attempts,
-/// and a row that cannot be restarted after one.
+/// job completes once the model answers. The calls the provider turned away
+/// are not charged to its budget. Kills: a defer that spends attempts or
+/// calls, and a row that cannot be restarted after one.
 #[tokio::test]
 async fn a_job_outlasts_an_outage_and_then_completes() {
     let db = TestDb::fresh().await;
@@ -2278,7 +2309,7 @@ async fn a_job_outlasts_an_outage_and_then_completes() {
     let llm = Arc::new(UnavailableLlm {
         limit: false,
         calls: Mutex::new(0),
-        up: false.into(),
+        serves: Mutex::new(0),
         inner: valid_llm(&db, s),
     });
     let mut w = worker(&db, llm.clone()).await;
@@ -2296,11 +2327,36 @@ async fn a_job_outlasts_an_outage_and_then_completes() {
             JobOutcome::Deferred { .. }
         ));
         assert_eq!(job(a, s).await.2, 0, "no attempt used");
+        assert_eq!(calls_recorded(a, s).await, 0, "no call charged");
         due_now().await;
     }
-    llm.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    *llm.serves.lock().unwrap() = 100;
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
     assert_eq!(status(a, s).await.0, "complete");
+}
+
+/// An outage in the middle of an attempt charges the budget the calls the
+/// model served, not the one it turned away. Kills: charging neither (each
+/// deferral would then pay for the same calls again without limit) or both.
+#[tokio::test]
+async fn an_attempt_cut_short_by_an_outage_is_charged_the_calls_it_was_served() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let llm = Arc::new(UnavailableLlm {
+        limit: false,
+        calls: Mutex::new(0),
+        serves: Mutex::new(1),
+        inner: valid_llm(&db, s),
+    });
+    let w = worker(&db, llm.clone()).await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Deferred { .. }
+    ));
+    assert_eq!(*llm.calls.lock().unwrap(), 1);
+    assert_eq!(calls_recorded(a, s).await, 1);
 }
 
 /// A refused prompt ends the job at once: `failed` after ONE attempt and ONE
@@ -2346,6 +2402,693 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
 }
 
+/// What a caller is told about synthesis `id`: its status, its failure reason
+/// and its published events.
+async fn told(a: &PgPool, id: Uuid) -> (String, Option<String>, Vec<String>) {
+    let (status, reason) =
+        sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("synthesis row");
+    (status, reason, events(a, id).await)
+}
+
+/// Fails its first call (a transport error), then hands over to `inner`; it
+/// counts every call.
+struct FirstCallFailsLlm {
+    calls: Mutex<u32>,
+    inner: Arc<dyn LlmProvider>,
+}
+
+#[async_trait]
+impl LlmProvider for FirstCallFailsLlm {
+    fn name(&self) -> &str {
+        "first-call-fails"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "first-call-fails"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if n == 1 {
+            return Err(LlmError::RequestFailed {
+                message: "test: a dropped connection".into(),
+            });
+        }
+        self.inner.complete_json(prompt).await
+    }
+}
+
+/// A job that fails once and then succeeds never told anyone it failed: no
+/// `synthesis.failed`, no reason left on the row (one an earlier release
+/// recorded is cleared), one `synthesis.complete`. Kills: publishing or
+/// marking a failure on an attempt that is retried, and a restart that keeps
+/// the old reason.
+#[tokio::test]
+async fn a_job_that_fails_once_then_succeeds_announces_no_failure() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let w = worker(
+        &db,
+        Arc::new(FirstCallFailsLlm {
+            calls: Mutex::new(0),
+            inner: valid_llm(&db, s),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Retried { .. }
+    ));
+    assert_eq!(told(a, s).await, ("pending".into(), None, vec![]));
+    sqlx::query("UPDATE syntheses SET status = 'failed', failure_reason = 'old' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!((row.as_str(), reason), ("complete", None));
+    assert!(
+        !announced.iter().any(|e| e == "synthesis.failed"),
+        "{announced:?}"
+    );
+    assert_eq!(
+        announced
+            .iter()
+            .filter(|e| *e == "synthesis.complete")
+            .count(),
+        1,
+        "{announced:?}"
+    );
+}
+
+/// The model calls recorded on synthesis `id`.
+async fn calls_recorded(a: &PgPool, id: Uuid) -> i32 {
+    sqlx::query_scalar("SELECT llm_call_count FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(a)
+        .await
+        .expect("synthesis row")
+}
+
+/// Answers one call per letter of `script`: `S` a valid answer, `I` one the
+/// stage refuses and asks for again, `D` a dropped connection, `O` an outage
+/// (turned away, so not counted in `paid`). After the last letter: `S`.
+struct ScriptedLlm {
+    script: Mutex<std::collections::VecDeque<char>>,
+    paid: Mutex<u32>,
+    inner: RejectLlm,
+}
+
+#[async_trait]
+impl LlmProvider for ScriptedLlm {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "scripted"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        let step = self.script.lock().unwrap().pop_front().unwrap_or('S');
+        if step == 'O' {
+            report_not_served();
+            return Err(LlmError::NotAvailable("test: overloaded".into()));
+        }
+        *self.paid.lock().unwrap() += 1;
+        match step {
+            'S' => self.inner.complete_json(prompt).await,
+            'I' => Ok(serde_json::json!({})),
+            'D' => Err(LlmError::RequestFailed {
+                message: "test: a dropped connection".into(),
+            }),
+            other => panic!("unknown step {other}"),
+        }
+    }
+}
+
+/// The call limits, at the default of 20 per attempt and 40 over all, on a
+/// synthesis of 12 clusters (12 narrations and the compose: 13 calls). An
+/// attempt cut short is made up for by later ones while the calls left cover
+/// 13; when they do not, the next attempt stops without a call. Reaching
+/// either limit is final. Kills: one limit over all attempts, no ceiling, no
+/// limit per attempt, a limit failure that is retried, an attempt started that
+/// cannot finish, and each of these off by one.
+#[tokio::test]
+async fn a_cut_off_attempt_is_retried_until_the_call_ceiling() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    for n in 0..12 {
+        support::claim(
+            a,
+            h1.agent,
+            &format!("origami fold number {n}"),
+            0.8,
+            epigraph_core::TenancyDecl::public(h1.personal_group),
+        )
+        .await;
+    }
+    let cut_12 = format!("{}O", "S".repeat(12));
+    let cut_13 = format!("IS{}O", "S".repeat(11));
+    let cut_14 = format!("ISIS{}O", "S".repeat(10));
+    let drop_13 = format!("{}D", "S".repeat(12));
+    let twice_each = "IS".repeat(20);
+    // (what the model answers, the calls each attempt leaves on the row,
+    // whether the synthesis completes)
+    let cases: [(String, &[u32], bool); 9] = [
+        (cut_12.clone(), &[12, 25], true),
+        (cut_12.repeat(2), &[12, 24, 37], true),
+        (cut_12.repeat(3), &[12, 24, 36, 36], false),
+        (format!("{cut_13}{cut_14}"), &[13, 27, 40], true),
+        (cut_14.repeat(2), &[14, 28, 28], false),
+        (drop_13, &[13, 26], true),
+        (twice_each.clone(), &[20], false),
+        (format!("{cut_12}{twice_each}"), &[12, 32], false),
+        (
+            format!("{}{twice_each}", cut_12.repeat(2)),
+            &[12, 24, 40],
+            false,
+        ),
+    ];
+    for (script, after_each, completes) in cases {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        let llm = Arc::new(ScriptedLlm {
+            script: Mutex::new(script.chars().collect()),
+            paid: Mutex::new(0),
+            inner: RejectLlm {
+                accepts: true,
+                ..RejectLlm::default()
+            },
+        });
+        let mut w = worker(&db, llm.clone()).await;
+        w.model_pause_first = Duration::ZERO;
+        assert_eq!(w.handler.cost_budget, 20);
+        for (n, calls) in after_each.iter().enumerate() {
+            let case = format!("{script}, attempt {}", n + 1);
+            let outcome = w.run_once().await.unwrap();
+            assert_eq!(*llm.paid.lock().unwrap(), *calls, "{case}: {outcome:?}");
+            assert_eq!(
+                u32::try_from(calls_recorded(a, s).await).unwrap(),
+                *calls,
+                "{case}"
+            );
+            let last = n + 1 == after_each.len();
+            match outcome {
+                JobOutcome::Completed(id) if last && completes => assert_eq!(id, s),
+                JobOutcome::Failed { reason, .. } if last && !completes => {
+                    assert!(reason.contains("LLM call budget exceeded"), "{reason}");
+                }
+                JobOutcome::Deferred { .. } | JobOutcome::Retried { .. } if !last => {
+                    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+                        .bind(s)
+                        .execute(a)
+                        .await
+                        .unwrap();
+                }
+                other => panic!("{case}: got {other:?}"),
+            }
+        }
+        let (row, _, announced) = told(a, s).await;
+        let end = if completes { "complete" } else { "failed" };
+        assert_eq!(row, end, "{script}");
+        let failures = announced.iter().filter(|e| *e == "synthesis.failed");
+        assert_eq!(failures.count(), usize::from(!completes), "{script}");
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle, "{script}");
+    }
+}
+
+/// A `claude -p` run that was served and then met an outage counts, although
+/// its job waits the outage out like any other: the ceiling stops such a job
+/// after 40 runs. One that was served nothing does not count. The stand-in
+/// binary prints the figures the real one reports in each case. Kills: a call
+/// taken back for its error alone, and one never taken back.
+#[tokio::test]
+async fn a_served_call_that_ends_in_an_outage_counts_toward_the_ceiling() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let served = serde_json::json!({
+        "total_cost_usd": 0.0088,
+        "usage": {"input_tokens": 900, "output_tokens": 700},
+        "modelUsage": {"claude-sonnet-5-6": {"outputTokens": 700}},
+    });
+    let refused = serde_json::json!({
+        "total_cost_usd": 0,
+        "usage": {"input_tokens": 0, "output_tokens": 0},
+        "modelUsage": {},
+    });
+    for (figures, counts) in [(served, true), (refused, false)] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path().display().to_string();
+        let mut envelope = serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": 529, "terminal_reason": "api_error",
+            "result": "API Error: 529 stand-in",
+        });
+        envelope
+            .as_object_mut()
+            .unwrap()
+            .extend(figures.as_object().unwrap().clone());
+        std::fs::write(dir.path().join("envelope"), envelope.to_string()).unwrap();
+        // Copied into place by a child process, so that no test forking
+        // meanwhile holds the script open for writing.
+        std::fs::write(
+            dir.path().join("src"),
+            format!("#!/bin/sh\necho run >> '{d}/runs'\ncat '{d}/envelope'\nexit 1\n"),
+        )
+        .unwrap();
+        let installed = std::process::Command::new("install")
+            .args(["-m", "0700", &format!("{d}/src"), &format!("{d}/claude")])
+            .status()
+            .unwrap();
+        assert!(installed.success());
+        let llm = ClaudeCliProvider::from_lookup(|name| {
+            (name == "EPISCIENCE_CLAUDE_BIN").then(|| format!("{d}/claude"))
+        });
+        let mut w = worker(&db, Arc::new(llm)).await;
+        w.model_pause_first = Duration::ZERO;
+        let mut end = None;
+        for _ in 0..45 {
+            match w.run_once().await.unwrap() {
+                JobOutcome::Deferred { .. } => {
+                    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+                        .bind(s)
+                        .execute(a)
+                        .await
+                        .unwrap();
+                }
+                other => {
+                    end = Some(other);
+                    break;
+                }
+            }
+        }
+        let runs = std::fs::read_to_string(dir.path().join("runs")).unwrap();
+        let runs = i32::try_from(runs.lines().count()).unwrap();
+        let recorded = calls_recorded(a, s).await;
+        if counts {
+            assert_eq!(recorded, runs, "every served run is on the row");
+            assert!((30..=40).contains(&runs), "stopped by the ceiling: {runs}");
+            match end {
+                Some(JobOutcome::Failed { reason, .. }) => {
+                    assert!(reason.contains("LLM call budget exceeded"), "{reason}");
+                }
+                other => panic!("expected a final failure, got {other:?}"),
+            }
+        } else {
+            assert_eq!((runs, recorded), (45, 0), "{end:?}");
+            assert_eq!(job(a, s).await.0, "queued", "still waiting");
+        }
+    }
+}
+
+/// Put synthesis `id`'s running job back on the queue, as an operator does
+/// when its worker is gone.
+async fn requeue(a: &PgPool, id: Uuid) {
+    sqlx::query("UPDATE synthesis_jobs SET state = 'retry' WHERE id = $1")
+        .bind(id)
+        .execute(a)
+        .await
+        .expect("requeue");
+}
+
+/// A run cut off in the middle (its process killed, say) leaves its calls on
+/// the row, the one in flight included, and the next attempt adds to them.
+/// Kills: a count written only when an attempt ends.
+#[tokio::test]
+async fn a_run_cut_off_in_the_middle_leaves_its_calls_on_the_row() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let (llm, entered, _open) = gate(valid_llm(&db, s));
+    let w = worker(&db, llm).await;
+    let run = tokio::spawn(async move { w.run_once().await });
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    run.abort();
+    assert!(run.await.unwrap_err().is_cancelled());
+    assert_eq!(calls_recorded(a, s).await, 1);
+
+    let other = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let w = worker(&db, valid_llm(&db, other)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(other));
+    let one_run = calls_recorded(a, other).await;
+    requeue(a, s).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    assert_eq!(calls_recorded(a, s).await, 1 + one_run);
+}
+
+/// Two workers on one synthesis each add their calls: neither writes over the
+/// other's, and the ceiling stops the one that would pass it before its call.
+/// Kills: a count written as an absolute value, and a ceiling checked only
+/// against the count an attempt started from.
+#[tokio::test]
+async fn two_workers_on_one_synthesis_share_its_call_count() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let (llm, entered, open) = gate(valid_llm(&db, s));
+    let mut slow = worker(&db, llm).await;
+    // One attempt needs 3 calls (two narrations and the compose), so the
+    // ceiling is 6.
+    slow.handler.cost_budget = 3;
+    let run = tokio::spawn(async move { slow.run_once().await });
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    requeue(a, s).await;
+    let mut quick = worker(
+        &db,
+        Arc::new(ScriptedLlm {
+            script: Mutex::new("SSD".chars().collect()),
+            paid: Mutex::new(0),
+            inner: RejectLlm {
+                accepts: true,
+                ..RejectLlm::default()
+            },
+        }),
+    )
+    .await;
+    quick.handler.cost_budget = 3;
+    assert!(matches!(
+        quick.run_once().await.unwrap(),
+        JobOutcome::Retried { .. }
+    ));
+    assert_eq!(calls_recorded(a, s).await, 4, "1 of `slow`, 3 of `quick`");
+    // Others spend the rest while `slow` waits for its first answer.
+    sqlx::query("UPDATE syntheses SET llm_call_count = 6 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    open.send(()).unwrap();
+    // `slow` lost its claim when the job was queued again, so its failure is
+    // not the synthesis': the next attempt meets the ceiling and records it.
+    assert_eq!(run.await.unwrap().unwrap(), JobOutcome::Lost(s));
+    assert_eq!(calls_recorded(a, s).await, 6, "the ceiling holds");
+    let (row, _, announced) = told(a, s).await;
+    assert_eq!((row.as_str(), announced), ("pending", vec![]));
+    assert!(matches!(
+        quick.run_once().await.unwrap(),
+        JobOutcome::Failed { .. }
+    ));
+    assert_eq!(calls_recorded(a, s).await, 6);
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!(row, "failed");
+    assert_eq!(announced, vec!["synthesis.failed"]);
+    assert!(reason
+        .unwrap()
+        .contains("LLM call budget exceeded: limit 6"));
+}
+
+/// Set one field of synthesis `id`'s queued payload.
+async fn set_payload(a: &PgPool, id: Uuid, field: &str, value: serde_json::Value) {
+    let n = sqlx::query(
+        "UPDATE synthesis_jobs SET payload = jsonb_set(payload, ARRAY[$2::text], $3) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(field)
+    .bind(value)
+    .execute(a)
+    .await
+    .expect("set the payload field")
+    .rows_affected();
+    assert_eq!(n, 1);
+}
+
+/// A workflow row owned `(owner, visibility)`.
+async fn workflow(a: &PgPool, owner: Uuid, visibility: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
+         VALUES ($1, $2, 'a goal', $4, $3)",
+    )
+    .bind(id)
+    .bind(format!("wf-{id}"))
+    .bind(owner)
+    .bind(visibility)
+    .execute(a)
+    .await
+    .expect("seed a workflow");
+    id
+}
+
+/// A queued job that can never run to the end costs NO model call and is not
+/// retried: a query over the limit (whatever the row's visibility), and a
+/// public synthesis whose workflow does not exist, or is a group's that its
+/// principal can read but not write (its edge to either would be refused only
+/// at publishing, after every call). What the public row and its event say does
+/// not depend on whether the workflow is missing, unreadable or not writable.
+/// Kills: the submission's messages published, any check missing from the worker,
+/// a workflow check that tests read access only, one placed after stage 4, and
+/// one that is retried.
+#[tokio::test]
+async fn a_job_that_can_never_run_fails_before_any_model_call() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let oversize = "q".repeat(episcience_core::synthesis::MAX_STORED_QUERY_BYTES + 1);
+    let admin = support::principal(a, "t-admin").await;
+    let team = support::team_group(a, &admin, &[(h1.agent, "reader")]).await;
+    let read_only = workflow(a, team, "group").await;
+    let unreadable = workflow(a, admin.personal_group, "group").await;
+    let mut refusals = Vec::new();
+    for (visibility, field, value, says) in [
+        (
+            Visibility::Group,
+            "query",
+            serde_json::json!(oversize),
+            "the limit is",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(Uuid::now_v7()),
+            "a public synthesis cannot be linked to workflow_run_id",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(unreadable),
+            "a public synthesis cannot be linked to workflow_run_id",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(read_only),
+            "a public synthesis cannot be linked to workflow_run_id",
+        ),
+    ] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
+        set_payload(a, s, field, value.clone()).await;
+        let llm = Arc::new(RefusingLlm::default());
+        let w = worker(&db, llm.clone()).await;
+        match w.run_once().await.unwrap() {
+            JobOutcome::Failed { job, reason } => {
+                assert_eq!(job, s);
+                assert!(reason.contains(says), "{reason}");
+            }
+            other => panic!("{field}: expected a final failure, got {other:?}"),
+        }
+        assert_eq!(*llm.calls.lock().unwrap(), 0, "{field}: no model call");
+        assert_eq!(job(a, s).await.2, 1, "{field}: one attempt");
+        assert_eq!(status(a, s).await.0, "failed");
+        if field == "workflow_run_id" {
+            let (_, reason, _) = told(a, s).await;
+            let event: String = sqlx::query_scalar(
+                "SELECT payload->>'failure_reason' FROM events
+                 WHERE event_type = 'synthesis.failed' AND payload->>'synthesis_id' = $1",
+            )
+            .bind(s.to_string())
+            .fetch_one(a)
+            .await
+            .unwrap();
+            let id = value.as_str().unwrap();
+            refusals.push([reason.unwrap(), event].map(|said| said.replace(id, "ID")));
+        }
+    }
+    assert_eq!(refusals.len(), 3);
+    assert!(
+        refusals
+            .iter()
+            .flatten()
+            .all(|said| *said == refusals[0][0]),
+        "the row and the event say the same whatever the workflow is: {refusals:#?}"
+    );
+}
+
+/// The workflow check refuses only what publishing would: a public synthesis
+/// naming a public workflow, or one of a group its principal writes to,
+/// publishes its edge to it, and a group synthesis (whose edges are deferred)
+/// completes whatever it names. Kills: a check that ignores the visibility, or
+/// that refuses every workflow id or every group's.
+#[tokio::test]
+async fn a_synthesis_whose_workflow_does_not_block_it_completes() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let admin = support::principal(a, "t-admin").await;
+    let team = support::team_group(a, &admin, &[(h1.agent, "writer")]).await;
+    let other = support::principal(a, "other").await;
+    for (visibility, named, edges) in [
+        (
+            Visibility::Public,
+            workflow(a, other.personal_group, "public").await,
+            1_i64,
+        ),
+        (Visibility::Public, workflow(a, team, "group").await, 1),
+        (Visibility::Group, Uuid::now_v7(), 0),
+    ] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
+        set_payload(a, s, "workflow_run_id", serde_json::json!(named)).await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+        let written: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 AND target_type = 'workflow'",
+        )
+        .bind(s)
+        .bind(named)
+        .fetch_one(a)
+        .await
+        .unwrap();
+        assert_eq!(written, edges);
+    }
+}
+
+/// `{"max_hops": 1}` takes effect: the run's recorded traversal config has it,
+/// with every other field from the row's skill. Kills: dropping a partial
+/// config, and filling its gaps from the schema default.
+#[tokio::test]
+async fn a_partial_traversal_config_is_applied_over_the_skills() {
+    use episcience_core::synthesis::skills::load_by_name;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE syntheses SET skill_name = 'literature' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    set_payload(a, s, "traversal_config", serde_json::json!({"max_hops": 1})).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let mut want = load_by_name("literature")
+        .and_then(|k| k.traversal_config())
+        .expect("the skill has a config");
+    assert_ne!(want.max_hops, 1);
+    want.max_hops = 1;
+    assert_eq!(
+        recorded_config(a, s).await,
+        serde_json::to_value(want).unwrap()
+    );
+}
+
+/// A refinement does not repeat its parent's run: its traversal config is the
+/// request's thawed by its temperature, and its compose prompt says what the
+/// verifier rejected. The second step starts from the request again, so the
+/// steps do not compound. The original run is told nothing and thaws nothing.
+/// Kills: a temperature stored but not applied, one applied to the parent's
+/// thawed config, and a rejection reason that does not reach the retry.
+#[tokio::test]
+async fn a_refinement_runs_with_other_settings_and_the_rejection_reason() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let asked = serde_json::json!({"max_hops": 1, "relevance_prune": 0.5});
+    set_payload(a, s, "traversal_config", asked).await;
+    let llm = Arc::new(RejectLlm::default());
+    let w = worker(&db, llm.clone()).await;
+    let mut id = s;
+    let mut ran = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(id));
+        let config = recorded_config(a, id).await;
+        ran.push((
+            config["max_hops"].as_u64().unwrap(),
+            (config["relevance_prune"].as_f64().unwrap() * 100.0).round(),
+        ));
+        id = sqlx::query_scalar("SELECT id FROM syntheses WHERE parent_synthesis_id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("the refinement");
+    }
+    assert_eq!(ran, [(1, 50.0), (2, 40.0), (3, 32.0)]);
+    let composes = llm.composes.lock().unwrap();
+    assert_eq!(composes.len(), 3);
+    let told = |p: &String| p.contains("rejected") && p.contains(&OUTSIDE_CITATION.to_string());
+    assert!(!told(&composes[0]), "{}", composes[0]);
+    assert!(told(&composes[1]) && told(&composes[2]), "{}", composes[1]);
+}
+
+/// A config queued before submission checked it runs with every field that can
+/// be used, not with the defaults. Kills: one bad or unknown field replacing
+/// the whole config.
+#[tokio::test]
+async fn a_queued_config_with_one_unusable_field_keeps_the_others() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let config = |hops: u64| {
+        serde_json::json!({
+            "max_hops": hops, "edge_types": ["Supports"], "follow_via_paper": false,
+            "relevance_prune": 0.5, "max_subgraph_size": 50,
+        })
+    };
+    let mut unknown = config(3);
+    unknown["note"] = serde_json::json!("x");
+    for (queued, runs) in [(config(12), config(10)), (unknown, config(3))] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+        set_payload(a, s, "traversal_config", queued).await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+        assert_eq!(recorded_config(a, s).await, runs);
+    }
+}
+
+/// A job whose stored query is over the submission limit, but not too long to
+/// run, completes. Kills: the submission limit applied to stored queries.
+#[tokio::test]
+async fn a_stored_query_over_the_submission_limit_still_runs() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    // The stub embedder sends recall to its `ILIKE` text search, where the
+    // padding matches anything.
+    let padding = "%".repeat(episcience_core::synthesis::MAX_QUERY_BYTES);
+    let query = serde_json::json!(format!("origami{padding}"));
+    set_payload(a, s, "query", query).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+}
+
+/// The traversal config the run of synthesis `id` recorded in its snapshot.
+async fn recorded_config(a: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT subgraph_snapshot->'traversal_config' FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(a)
+        .await
+        .expect("the recorded traversal config")
+}
+
 /// A panic in a stage ends that job, not the worker: `failed` after one
 /// attempt and one model call, the synthesis row `failed` with a reason that
 /// does not quote the panic message, and the same worker goes on to run the
@@ -2389,6 +3132,101 @@ async fn a_panicking_stage_fails_the_job_and_the_worker_goes_on() {
         assert_eq!(*llm.calls.lock().unwrap(), n, "one model call per job");
     }
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+}
+
+/// [`TestEmbedder`], but its second `generate` (the novelty stage's, after the
+/// completion has been committed) panics.
+#[derive(Debug, Default)]
+struct PanicsOnSecondEmbed(Mutex<u32>);
+
+#[async_trait]
+impl EmbeddingService for PanicsOnSecondEmbed {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let n = {
+            let mut calls = self.0.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        assert!(n < 2, "test: a panic after completion");
+        TestEmbedder.generate(text).await
+    }
+    async fn batch_generate(&self, t: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        TestEmbedder.batch_generate(t).await
+    }
+    fn dimension(&self) -> usize {
+        TestEmbedder.dimension()
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TestEmbedder.token_usage()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        TestEmbedder.health_check().await
+    }
+    async fn generate_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        TestEmbedder.generate_query(text).await
+    }
+}
+
+/// A panic after the synthesis completed leaves it complete and announces no
+/// failure. Kills: publishing `synthesis.failed` for a row that was not marked
+/// failed.
+#[tokio::test]
+async fn a_panic_after_completion_announces_no_failure() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    // This skill's novelty backend embeds the whole narrative.
+    sqlx::query("UPDATE syntheses SET skill_name = 'literature' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let mut w = worker(&db, valid_llm(&db, s)).await;
+    w.handler.embedder = Arc::new(PanicsOnSecondEmbed::default());
+    match w.run_once().await.unwrap() {
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains("panicked"), "{reason}"),
+        other => panic!("the panic must have happened: got {other:?}"),
+    }
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!((row.as_str(), reason), ("complete", None));
+    assert!(announced.iter().any(|e| e == "synthesis.complete"));
+    assert!(
+        !announced.iter().any(|e| e == "synthesis.failed"),
+        "{announced:?}"
+    );
+}
+
+/// A job that met an outage but can be neither deferred nor retried ends, and
+/// its synthesis with it: `failed` with the reason and one event, not left
+/// `pending`. Kills: ending the job alone.
+#[tokio::test]
+async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    for sql in [
+        "ALTER FUNCTION public.episcience_queue_defer RENAME TO episcience_queue_defer_gone",
+        "UPDATE synthesis_jobs SET max_attempts = 1",
+    ] {
+        sqlx::query(sql).execute(a).await.unwrap();
+    }
+    let llm = Arc::new(UnavailableLlm {
+        limit: false,
+        calls: Mutex::new(0),
+        serves: Mutex::new(0),
+        inner: valid_llm(&db, s),
+    });
+    match worker(&db, llm).await.run_once().await.unwrap() {
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains("overloaded"), "{reason}"),
+        other => panic!("nothing can follow this attempt: got {other:?}"),
+    }
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!(row, "failed");
+    assert!(reason.unwrap().contains("overloaded"));
+    assert_eq!(announced, vec!["synthesis.failed"]);
 }
 
 /// A worker whose RESOLVE_POOL (the pool every queue-definer call uses) runs
@@ -3075,55 +3913,130 @@ async fn a_finish_that_times_out_on_a_lock_is_called_again() {
     assert_eq!(status(a, s).await.0, "failed");
 }
 
-/// A run whose job another claim took meanwhile, and whose model call then
-/// fails: nothing is written to the synthesis the other claim is running, and
-/// no event is published, whatever attempt the job is on and whether the model
-/// failed or was unavailable. Kills: the claim check before the failure is
-/// recorded, or before the row goes back to `pending`.
+/// A run that no longer has its job's claim, and whose model call then fails:
+/// it writes nothing to the synthesis and publishes nothing, on the retry route
+/// (a failed call) and on the defer route (an outage), also when the defer
+/// itself is refused and the job falls back to a retry. The job may be running
+/// under another claim, on any attempt, or queued again; that job goes on.
+/// Kills: the claim check before the failure is recorded or before the row goes
+/// back to `pending`; a lost claim taken for a job with no attempts left.
 #[tokio::test]
 async fn a_run_that_lost_its_claim_records_no_failure() {
-    let unavailable: Arc<dyn LlmProvider> = Arc::new(UnavailableLlm {
-        limit: true,
-        calls: Mutex::new(0),
-        up: std::sync::atomic::AtomicBool::new(false),
-        inner: Arc::new(DownLlm),
-    });
-    for (llm, attempts) in [
-        (Arc::new(DownLlm) as Arc<dyn LlmProvider>, 2),
-        (Arc::new(DownLlm), 3),
-        (unavailable, 2),
-    ] {
-        let what = format!("{} on attempt {attempts}", llm.name());
-        let db = TestDb::fresh().await;
-        let a = &db.admin;
-        let h1 = support::principal(a, "h1").await;
-        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
-        let (llm, entered, open) = gate(llm);
-        let w = worker(&db, llm).await;
-        let run = tokio::spawn(async move { w.run_once().await });
-        tokio::time::timeout(WAIT, entered)
-            .await
-            .expect("the run reaches the model")
-            .expect("gate");
-        // What the claim does when it hands the job to another worker.
-        sqlx::query(
-            "UPDATE synthesis_jobs SET claim_token = gen_random_uuid(), attempts = $2 WHERE id = $1",
-        )
-        .bind(s)
-        .bind(attempts)
-        .execute(a)
+    let running =
+        |attempts: &str| format!("claim_token = gen_random_uuid(), attempts = {attempts}");
+    let queued = "state = 'queued', claim_token = NULL, lease_expires_at = NULL, \
+                  started_at = NULL, scheduled_at = now() + interval '1 hour'";
+    for (outage, defer_refused) in [(false, false), (true, false), (true, true)] {
+        for (taken, job_is, row_is) in [
+            (running("2"), "running", "running"),
+            (running("max_attempts"), "running", "running"),
+            (queued.to_string(), "queued", "pending"),
+        ] {
+            let what = format!("outage {outage}, defer refused {defer_refused}, {taken}");
+            let db = TestDb::fresh().await;
+            let a = &db.admin;
+            let h1 = support::principal(a, "h1").await;
+            let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+            if defer_refused {
+                sqlx::query(
+                    "ALTER FUNCTION public.episcience_queue_defer \
+                     RENAME TO episcience_queue_defer_gone",
+                )
+                .execute(a)
+                .await
+                .unwrap();
+            }
+            let llm: Arc<dyn LlmProvider> = if outage {
+                Arc::new(UnavailableLlm {
+                    limit: false,
+                    calls: Mutex::new(0),
+                    serves: Mutex::new(0),
+                    inner: Arc::new(DownLlm),
+                })
+            } else {
+                Arc::new(DownLlm)
+            };
+            let (llm, entered, open) = gate(llm);
+            let w = worker(&db, llm).await;
+            let run = tokio::spawn(async move { w.run_once().await });
+            tokio::time::timeout(WAIT, entered)
+                .await
+                .expect("the run reaches the model")
+                .expect("gate");
+            for sql in [
+                format!("UPDATE synthesis_jobs SET {taken} WHERE id = $1"),
+                format!("UPDATE syntheses SET status = '{row_is}' WHERE id = $1"),
+            ] {
+                sqlx::query(&sql).bind(s).execute(a).await.unwrap();
+            }
+            open.send(()).expect("open the gate");
+            let ran = tokio::time::timeout(WAIT, run)
+                .await
+                .expect("run_once ends")
+                .expect("task");
+            assert_eq!(ran.unwrap(), JobOutcome::Lost(s), "{what}");
+            assert_eq!(status(a, s).await.0, row_is, "{what}");
+            assert_eq!(events(a, s).await, Vec::<String>::new(), "{what}");
+            assert_eq!(job(a, s).await.0, job_is, "{what}");
+        }
+    }
+}
+
+/// The claim is lost after the queue refused the retry and before the worker
+/// records that no attempt follows: the job is another claim's by then, on its
+/// last attempt, and nothing is written to its synthesis or published. Kills:
+/// the claim check of `no_attempt_follows` removed.
+#[tokio::test]
+async fn a_claim_lost_after_a_refused_retry_records_no_failure() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    // The definer's refusal of a job with no attempts left, held back until
+    // the advisory lock is free.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION public.episcience_queue_retry(\
+             p_job uuid, p_token uuid, p_delay interval, p_error text) \
+         RETURNS void LANGUAGE plpgsql VOLATILE SECURITY DEFINER \
+         SET search_path = public, pg_temp AS $fn$ BEGIN \
+             PERFORM pg_advisory_xact_lock(97); \
+             RAISE EXCEPTION 'no attempts left' USING ERRCODE = '55000'; \
+         END $fn$",
+    )
+    .execute(a)
+    .await
+    .unwrap();
+    let mut refusal = a.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(97)")
+        .execute(&mut *refusal)
         .await
         .unwrap();
-        open.send(()).expect("open the gate");
-        let ran = tokio::time::timeout(WAIT, run)
-            .await
-            .expect("run_once ends")
-            .expect("task");
-        assert_eq!(ran.unwrap(), JobOutcome::Lost(s), "{what}");
-        assert_eq!(status(a, s).await.0, "running", "{what}");
-        assert_eq!(events(a, s).await, Vec::<String>::new(), "{what}");
-        assert_eq!(job(a, s).await.0, "running", "{what}");
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    let run = tokio::spawn(async move { w.run_once().await });
+    tokio::time::timeout(WAIT, async {
+        while waiting_calls(a, "episcience_queue_retry").await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the run asks for a retry");
+    assert_eq!(status(a, s).await.0, "pending", "waiting for the retry");
+    for sql in [
+        "UPDATE synthesis_jobs SET claim_token = gen_random_uuid(), attempts = max_attempts \
+          WHERE id = $1",
+        "UPDATE syntheses SET status = 'running' WHERE id = $1",
+    ] {
+        sqlx::query(sql).bind(s).execute(a).await.unwrap();
     }
+    refusal.rollback().await.unwrap();
+    let ran = tokio::time::timeout(WAIT, run)
+        .await
+        .expect("run_once ends")
+        .expect("task");
+    assert_eq!(ran.unwrap(), JobOutcome::Lost(s));
+    assert_eq!(status(a, s).await.0, "running");
+    assert_eq!(events(a, s).await, Vec::<String>::new());
+    assert_eq!(job(a, s).await.0, "running");
 }
 
 /// `synthesis.failed` payloads of synthesis `id`, with the actor.
@@ -3482,13 +4395,7 @@ async fn a_rejected_synthesis_spawns_its_refinement_on_the_worker_login() {
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
     let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
-    let w = worker(
-        &db,
-        Arc::new(RejectLlm {
-            calls: Mutex::new(0),
-        }),
-    )
-    .await;
+    let w = worker(&db, Arc::new(RejectLlm::default())).await;
 
     assert_eq!(w.run_once().await.expect("run"), JobOutcome::Completed(s));
     assert_eq!(status(a, s).await.0, "rejected");

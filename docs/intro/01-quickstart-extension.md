@@ -202,7 +202,7 @@ Open Claude Code and ask:
 
 > Use `mcp__epigraph__synthesize` with `query="Verification that episcience is installed"` and `wait_for_completion=true`.
 
-The synthesize tool takes a natural-language `query` (not a `content` + `source_claims` shape) — the worker discovers source claims by embedding the query and searching the kernel. With `wait_for_completion=true`, the call blocks until the synthesis reaches a terminal state (cap: 600s). Against a fresh, near-empty kernel the worker will write a synthesis row with a short narrative even when no claims match — the mock LLM is deterministic.
+The synthesize tool takes a natural-language `query` (not a `content` + `source_claims` shape) — the worker discovers source claims by embedding the query and searching the kernel. With `wait_for_completion=true`, the call blocks until the synthesis reaches a terminal state or the wait expires (at most 240 s); an expired wait returns the id with the current `status` (`pending` or `running`), and `get_synthesis` follows it up. Against a fresh, near-empty kernel the worker will write a synthesis row with a short narrative even when no claims match — the mock LLM is deterministic.
 
 You should see a JSON response with a `synthesis_id` and `status: "complete"` (plus a `narrative` field). Then:
 

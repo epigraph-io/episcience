@@ -257,7 +257,7 @@ id          | status    | depth_delta
 | --- | --- |
 | Parent in `rejected` but no child appears | Either refinement is disabled in this build (check the job handler) or the parent was already at the ceiling (manual insert with `depth_delta = 3`). |
 | Child appears but stuck in `pending` indefinitely | The new job did not get enqueued. Check `synthesis_jobs` for a queued row with the child id; restart the API server if absent. |
-| Chain converges to `complete` immediately on a thaw despite the original failure | The annealed traversal pulled in different cluster members, so the new cluster is what the LLM gets to cite. This is the intended outcome — refinement is supposed to vary the input, not just retry on the same one. |
+| Chain converges to `complete` immediately on a thaw despite the original failure | The child's prompts named the parent's rejection reason (and, once the worker has a real edge provider, the annealed traversal can pull in different cluster members). This is the intended outcome — refinement is supposed to vary the input, not just retry on the same one. |
 | `allow_soft_verifier: true` but the chain still rejects with the same `UncitedMember` reason | The default rubric does not honour `allow_soft_verifier` today (concept §10) — it is a forward-compatible signal. Only skill-specific rubrics that opt in will downgrade. |
 
 ---

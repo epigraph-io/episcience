@@ -66,11 +66,11 @@ The W3C Provenance Ontology — a standard vocabulary for describing how things 
 
 ## refinement chain
 
-A parent → child sequence of synthesis rows produced by simulated-annealing recovery from a verifier reject. Each child inherits the parent's `skill_name`, carries an annealed [refinement temperature](#refinement-temperature), and is linked back via a `synthesis_provo_edges` row of predicate `REFINES`. The parent stays in `rejected`; the child is the live attempt. Maximum chain length is 4 (root + three refinements at `depth_delta` 1, 2, 3). [see 02-concepts-science.md §10 (Refinement chains)](02-concepts-science.md#10--refinement-chains)
+A parent → child sequence of synthesis rows produced by simulated-annealing recovery from a verifier reject. Each child inherits the parent's `skill_name`, carries an annealed [refinement temperature](#refinement-temperature), is told why its parent was rejected, and is linked back via a `synthesis_provo_edges` row of predicate `REFINES`. The parent stays in `rejected`; the child is the live attempt. Maximum chain length is 4 (root + three refinements at `depth_delta` 1, 2, 3). [see 02-concepts-science.md §10 (Refinement chains)](02-concepts-science.md#10--refinement-chains)
 
 ## refinement temperature
 
-The simulated-annealing knob carried on each synthesis row as `refinement_temperature JSONB`. Three fields: `depth_delta: u8` (hops added on top of the parent's traversal config, bounded at 3), `relevance_prune_relax: f32` (multiplier on `relevance_prune`, floored at 0.4), and `allow_soft_verifier: bool` (true after the first reject; forward-compatible signal for skill rubrics that may downgrade strict checks). The `anneal()` method advances one step; `at_ceiling()` returns true at `depth_delta >= 3`. Default JSON: `{"depth_delta":0,"relevance_prune_relax":1.0,"allow_soft_verifier":false}`. [see 02-concepts-science.md §10 (Refinement chains)](02-concepts-science.md#10--refinement-chains)
+The simulated-annealing knob carried on each synthesis row as `refinement_temperature JSONB`. Three fields: `depth_delta: u8` (hops added on top of the request's traversal config, bounded at 3), `relevance_prune_relax: f32` (multiplier on `relevance_prune`, floored at 0.4), and `allow_soft_verifier: bool` (true after the first reject; forward-compatible signal for skill rubrics that may downgrade strict checks). The `anneal()` method advances one step; `at_ceiling()` returns true at `depth_delta >= 3`. Default JSON: `{"depth_delta":0,"relevance_prune_relax":1.0,"allow_soft_verifier":false}`. [see 02-concepts-science.md §10 (Refinement chains)](02-concepts-science.md#10--refinement-chains)
 
 ## REFINES edge
 

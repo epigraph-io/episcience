@@ -240,9 +240,13 @@ async fn mark_failed_sets_status_and_never_clobbers_a_terminal_state() {
     let pool = db.admin.clone();
     let h1 = principal(&pool, "h1").await;
     let id = pending_synthesis(&pool, &h1, Visibility::Group).await;
-    SynthesisRepository::mark_failed(&pool, id, "timeout")
+    assert!(SynthesisRepository::mark_failed(&pool, id, "timeout")
         .await
-        .unwrap();
+        .unwrap());
+    // Already failed: the first reason stays, and there is nothing to announce.
+    assert!(!SynthesisRepository::mark_failed(&pool, id, "again")
+        .await
+        .unwrap());
     let s = SynthesisRepository::get_by_id(&pool, id).await.unwrap();
     assert!(matches!(s.status, SynthesisStatus::Failed));
     assert_eq!(s.failure_reason.as_deref(), Some("timeout"));
@@ -252,9 +256,11 @@ async fn mark_failed_sets_status_and_never_clobbers_a_terminal_state() {
     SynthesisRepository::save_narrative(&pool, complete_id, "done", &[0u8; 32])
         .await
         .unwrap();
-    SynthesisRepository::mark_failed(&pool, complete_id, "should be ignored")
-        .await
-        .unwrap();
+    assert!(
+        !SynthesisRepository::mark_failed(&pool, complete_id, "should be ignored")
+            .await
+            .unwrap()
+    );
     let still = SynthesisRepository::get_by_id(&pool, complete_id)
         .await
         .unwrap();
@@ -524,7 +530,7 @@ async fn row_state(pool: &sqlx::PgPool, id: Uuid) -> RowState {
 }
 
 /// `record_llm_usage` writes a live row only, and says whether it did: true
-/// on a running row (its three columns now name the attempt), false on a
+/// on a running row (its columns now name the attempt), false on a
 /// complete, deleted or rejected row (every part of the guard; the row is
 /// left exactly as it was) and on an absent id. Kills: the guard narrowed to
 /// `status <> 'deleted'` (the complete row is overwritten), missing
@@ -537,14 +543,14 @@ async fn record_llm_usage_writes_only_a_live_row() {
     let rows = status_rows(&pool, &h1).await;
 
     assert!(
-        SynthesisRepository::record_llm_usage(&pool, rows.running, "p", "m", 4)
+        SynthesisRepository::record_llm_usage(&pool, rows.running, "p", "m")
             .await
             .unwrap()
     );
-    let (status, _, _, provider, model, calls) = row_state(&pool, rows.running).await;
+    let (status, _, _, provider, model, _) = row_state(&pool, rows.running).await;
     assert_eq!(
-        (status.as_str(), provider.as_str(), model.as_str(), calls),
-        ("running", "p", "m", 4)
+        (status.as_str(), provider.as_str(), model.as_str()),
+        ("running", "p", "m")
     );
 
     for (what, id) in [
@@ -554,7 +560,7 @@ async fn record_llm_usage_writes_only_a_live_row() {
     ] {
         let before = row_state(&pool, id).await;
         assert!(
-            !SynthesisRepository::record_llm_usage(&pool, id, "p", "m", 4)
+            !SynthesisRepository::record_llm_usage(&pool, id, "p", "m")
                 .await
                 .unwrap(),
             "{what}: nothing recorded"
@@ -562,11 +568,55 @@ async fn record_llm_usage_writes_only_a_live_row() {
         assert_eq!(row_state(&pool, id).await, before, "{what}: row untouched");
     }
     assert!(
-        !SynthesisRepository::record_llm_usage(&pool, rows.absent, "p", "m", 4)
+        !SynthesisRepository::record_llm_usage(&pool, rows.absent, "p", "m")
             .await
             .unwrap(),
         "absent: false, not an error (the worker's 0-row stop)"
     );
+}
+
+/// Each charge adds one call to a live row up to the ceiling, also when many
+/// run at once; a refund takes one back, never below 0; a row that is not live
+/// is left as it was. Kills: a count read before it is written, a ceiling off
+/// by one or missing, and a missing status guard.
+#[tokio::test]
+async fn a_model_call_is_charged_to_a_live_row_up_to_the_ceiling() {
+    use episcience_db::repos::synthesis::CallCharge;
+    let db = TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let h1 = principal(&pool, "h1").await;
+    let rows = status_rows(&pool, &h1).await;
+    let charge = |id| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            SynthesisRepository::charge_llm_call(&mut conn, id, 5)
+                .await
+                .unwrap()
+        }
+    };
+    let mut all = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        all.spawn(charge(rows.running));
+    }
+    let got = all.join_all().await;
+    let charged = got.iter().filter(|c| **c == CallCharge::Charged).count();
+    let refused = got.iter().filter(|c| **c == CallCharge::AtCeiling).count();
+    assert_eq!((charged, refused), (5, 3));
+    assert_eq!(row_state(&pool, rows.running).await.5, 5);
+    for left in [Some(4), Some(3), Some(2), Some(1), Some(0), None] {
+        let refunded = SynthesisRepository::refund_llm_call(&pool, rows.running)
+            .await
+            .unwrap();
+        assert_eq!(refunded, left.is_some());
+        assert_eq!(row_state(&pool, rows.running).await.5, left.unwrap_or(0));
+    }
+    for id in [rows.complete, rows.deleted, rows.rejected] {
+        let before = row_state(&pool, id).await;
+        let got = charge(id).await;
+        assert!(matches!(got, CallCharge::NotLive(_)), "{got:?}");
+        assert_eq!(row_state(&pool, id).await, before);
+    }
 }
 
 /// `mark_running` moves a pending or failed row (a retry) to `running`, and

@@ -434,9 +434,9 @@ impl HostCheck {
 /// ends it. rmcp 3.x defaults to 5 minutes (0.15 had no timer), and the timer
 /// is re-armed only by an inbound request or a message from the handler: a
 /// `synthesize` call with `wait_for_completion` polls for up to
-/// `synthesize::POLL_TIMEOUT_CAP_SECS` (600 s) without either, so under the
-/// default it would end its own session and the caller would never get the
-/// result. One hour, the kernel's `SESSION_KEEP_ALIVE`, outlasts it and still
+/// `synthesize::POLL_TIMEOUT_CAP_SECS` (240 s) without either, close enough to
+/// the default to end its own session before the caller gets the result.
+/// One hour, the kernel's `SESSION_KEEP_ALIVE`, outlasts it and still
 /// bounds abandoned sessions (each one opened behind the bearer layer).
 pub const SESSION_KEEP_ALIVE: Duration = Duration::from_secs(60 * 60);
 

@@ -6,9 +6,10 @@
 //! synthesis reaches a terminal state.
 //!
 //! v1 limitations:
-//!  - Polling timeout is clamped to 600s; most MCP clients have shorter call
-//!    timeouts than that. For long-running syntheses prefer the no-wait form
-//!    and use `get_synthesis` to follow up.
+//!  - Polling timeout is clamped to 240 s ([`POLL_TIMEOUT_CAP_SECS`]); a wait
+//!    that expires returns the id and the synthesis' status at that moment.
+//!    For long-running syntheses prefer the no-wait form and use
+//!    `get_synthesis` to follow up.
 //!  - The synthesis is authored by the authenticated caller and owned by a
 //!    GROUP: `owner_group_id` if the caller may write it, else the caller's
 //!    default group (a refinement of a non-public parent: the parent's
@@ -25,6 +26,7 @@ use episcience_core::Ownership;
 use episcience_db::{SynthesisJobsRepository, SynthesisRepository};
 
 use crate::auth::tenancy::{child_ownership, root_ownership, RequestedVisibility};
+use crate::jobs::synthesis_job::check_submission;
 use crate::mcp::errors::{from_api, internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::{from_refusal, EpiscienceServer};
 use crate::middleware::AuthContext;
@@ -32,23 +34,25 @@ use crate::middleware::AuthContext;
 /// Polling cadence for `wait_for_completion`. The same 2 s rhythm the manual
 /// `curl` smoke loop uses — fast enough that a small synthesis returns
 /// promptly, slow enough that we don't hammer the DB.
-const POLL_INTERVAL_SECS: u64 = 2;
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Hard ceiling on `timeout_seconds`. The MCP transport itself often has a
-/// shorter timeout than this; the cap is a safety net, not a SLA.
-pub(crate) const POLL_TIMEOUT_CAP_SECS: u64 = 600;
+/// Hard ceiling on `timeout_seconds`, and its default. A gateway in front of
+/// the server gives a tool call up at 300 s, and the caller of a call it gave
+/// up on never learns the synthesis id: the wait must end well before that.
+pub(crate) const POLL_TIMEOUT_CAP_SECS: u64 = 240;
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SynthesizeArgs {
     /// Natural-language query for synthesis (e.g. "consensus on DNA origami
     /// thermal stability").
-    #[schemars(description = "Natural-language query for synthesis")]
+    #[schemars(description = "Natural-language query for synthesis (at most 16384 bytes)")]
     pub query: String,
 
-    /// Optional traversal config override. If omitted the worker uses
-    /// pipeline defaults.
+    /// Optional traversal config override: any subset of `TraversalConfig`'s
+    /// fields. An omitted field (or config) keeps the pipeline default; an
+    /// unknown field or an invalid value is refused.
     #[schemars(
-        description = "Optional traversal config (TraversalConfig JSON); omit for pipeline defaults"
+        description = "Optional traversal config: any of max_hops, edge_types, follow_via_paper, relevance_prune, max_subgraph_size; an omitted field keeps the pipeline default"
     )]
     #[serde(default)]
     pub traversal_config: Option<serde_json::Value>,
@@ -76,9 +80,11 @@ pub struct SynthesizeArgs {
     #[serde(default)]
     pub wait_for_completion: bool,
 
-    /// Polling timeout in seconds. Clamped to 600s. Only consulted when
+    /// Polling timeout in seconds. Clamped to 240 s. Only consulted when
     /// `wait_for_completion=true`.
-    #[schemars(description = "Polling timeout (s) when wait_for_completion=true. Clamp: 600.")]
+    #[schemars(
+        description = "Polling timeout (s) when wait_for_completion=true. Clamp: 240. When it expires the result has the id and the current status (pending, running)."
+    )]
     #[serde(default = "default_timeout")]
     pub timeout_seconds: u64,
 
@@ -100,7 +106,7 @@ pub struct SynthesizeArgs {
     pub owner_group_id: Option<Uuid>,
 }
 
-fn default_timeout() -> u64 {
+pub(crate) fn default_timeout() -> u64 {
     POLL_TIMEOUT_CAP_SECS
 }
 
@@ -237,14 +243,16 @@ pub(crate) struct EnqueueSpec<'a> {
 /// `synthesis_jobs` row on the caller's stamped transaction `tx`, so either
 /// both land or neither (the worker never sees an orphaned synthesis row
 /// without a job). Mirrors `routes/syntheses.rs::enqueue_synthesis`. The row
-/// is authored by, and the job acts as, the authenticated caller. Returns the
-/// new synthesis id; the caller commits.
+/// is authored by, and the job acts as, the authenticated caller. An oversize
+/// query or an invalid `traversal_config` is refused as invalid params.
+/// Returns the new synthesis id; the caller commits.
 pub(crate) async fn enqueue(
     tx: &mut PgConnection,
     server: &EpiscienceServer,
     auth: &AuthContext,
     spec: EnqueueSpec<'_>,
 ) -> Result<Uuid, McpError> {
+    check_submission(spec.query, spec.traversal_config.as_ref()).map_err(invalid_params)?;
     let id = Uuid::now_v7();
     let mut payload = serde_json::json!({
         "synthesis_id": id,
@@ -282,25 +290,38 @@ pub(crate) async fn enqueue(
     Ok(id)
 }
 
+/// How long a caller that asked for `timeout_seconds` waits.
+fn poll_timeout(timeout_seconds: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(timeout_seconds.min(POLL_TIMEOUT_CAP_SECS))
+}
+
 /// Poll synthesis `id` until it reaches a terminal state or
-/// `timeout_seconds` (clamped to 600 s) elapses. Returns the status the
-/// caller reports (`"queued"` on a timeout: the synthesis is still in the
-/// queue and `get_synthesis` follows it up) and the narrative of a
-/// `complete` row.
+/// `timeout_seconds` ([`poll_timeout`]) elapses, reads and pauses included.
+/// Returns the status the caller reports and the narrative of a `complete`
+/// row. On a timeout that is the status last read (`pending`, `running`,
+/// `verifying`; `"queued"` if no read answered): the job goes on and
+/// `get_synthesis` follows it up.
 pub(crate) async fn poll_until_terminal(
     server: &EpiscienceServer,
     viewer: &epigraph_db::Viewer,
     id: Uuid,
     timeout_seconds: u64,
 ) -> (String, Option<String>) {
-    let timeout = std::time::Duration::from_secs(timeout_seconds.min(POLL_TIMEOUT_CAP_SECS));
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = tokio::time::Instant::now() + poll_timeout(timeout_seconds);
+    let mut last_seen = "queued";
     loop {
-        // A fresh stamped read per poll: no session is held across the
-        // sleep (up to the 600 s cap).
-        let polled = match server.db.read_as(viewer).await {
-            Ok(mut conn) => SynthesisRepository::get_readable(&mut *conn, id, viewer).await,
-            Err(e) => Err(episcience_db::errors::DbError::Constraint(e.to_string())),
+        // A fresh stamped read per poll: no session is held across the sleep.
+        // Bounded by the deadline too, but every caller gets one read of at
+        // least a poll interval, so a short wait still reports the status.
+        let read = async {
+            match server.db.read_as(viewer).await {
+                Ok(mut conn) => SynthesisRepository::get_readable(&mut *conn, id, viewer).await,
+                Err(e) => Err(episcience_db::errors::DbError::Constraint(e.to_string())),
+            }
+        };
+        let read_until = deadline.max(tokio::time::Instant::now() + POLL_INTERVAL);
+        let Ok(polled) = tokio::time::timeout_at(read_until, read).await else {
+            return (last_seen.to_string(), None);
         };
         match polled {
             Ok(synth) => match synth.status {
@@ -311,11 +332,10 @@ pub(crate) async fn poll_until_terminal(
                 SynthesisStatus::Rejected => return ("rejected".to_string(), None),
                 // Not returned by `get_readable`; kept for the match.
                 SynthesisStatus::Deleted => return ("deleted".to_string(), None),
-                SynthesisStatus::Pending
-                | SynthesisStatus::Running
-                | SynthesisStatus::Verifying => {
-                    // Still in flight — fall through to sleep.
-                }
+                // Still in flight: fall through to sleep.
+                SynthesisStatus::Pending => last_seen = "pending",
+                SynthesisStatus::Running => last_seen = "running",
+                SynthesisStatus::Verifying => last_seen = "verifying",
             },
             // The caller's own committed row reads as missing once it is
             // soft-deleted: terminal.
@@ -327,11 +347,27 @@ pub(crate) async fn poll_until_terminal(
                 // try again.
             }
         }
-        if std::time::Instant::now() >= deadline {
-            // Timeout — the synthesis is still in the queue; the caller can
-            // poll via `get_synthesis`.
-            return ("queued".to_string(), None);
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return (last_seen.to_string(), None);
         }
-        tokio::time::sleep(std::time::Duration::from_secs(POLL_INTERVAL_SECS)).await;
+        tokio::time::sleep_until(deadline.min(now + POLL_INTERVAL)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kills: a cap at or near the 300 s a gateway allows a call (the caller
+    /// would lose the id), a wait taken from the caller unclamped, and a tool
+    /// whose default is not the cap.
+    #[test]
+    fn a_wait_ends_well_before_a_gateway_gives_the_call_up() {
+        assert!(poll_timeout(u64::MAX).as_secs() <= 270);
+        assert_eq!(poll_timeout(600), poll_timeout(u64::MAX));
+        assert_eq!(poll_timeout(5).as_secs(), 5);
+        let args: SynthesizeArgs = serde_json::from_str(r#"{"query": "q"}"#).unwrap();
+        assert_eq!(args.timeout_seconds, POLL_TIMEOUT_CAP_SECS);
     }
 }

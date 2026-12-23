@@ -6,11 +6,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use epigraph_interfaces::{LlmError, LlmProvider};
 
+use super::call_model;
+
 /// `inner` with each call cut off after `limit`. The kernel's `AnthropicClient`
 /// at the pinned rev has no HTTP timeout, and the worker runs one job at a
 /// time, so a connection that stalls without closing would hold the worker for
 /// good. A call cut off is [`LlmError::RequestFailed`], which the worker
 /// retries within the job's attempts.
+///
+/// `inner` makes one API request per call and reports a 429 as
+/// [`LlmError::RateLimited`]: the request was turned away, so nothing was
+/// served for the call.
 pub struct TimeLimited<P> {
     inner: P,
     limit: Duration,
@@ -26,13 +32,17 @@ impl<P> TimeLimited<P> {
         &self,
         call: impl Future<Output = Result<T, LlmError>>,
     ) -> Result<T, LlmError> {
-        tokio::time::timeout(self.limit, call)
+        let out = tokio::time::timeout(self.limit, call)
             .await
             .unwrap_or_else(|_| {
                 Err(LlmError::RequestFailed {
                     message: format!("no answer after {}s", self.limit.as_secs()),
                 })
-            })
+            });
+        if matches!(out, Err(LlmError::RateLimited { .. })) {
+            call_model::report_not_served();
+        }
+        out
     }
 }
 
@@ -93,6 +103,42 @@ mod tests {
                     message: e.to_string(),
                 })?;
             Ok(serde_json::json!({}))
+        }
+    }
+
+    /// Answers every call with the error `0` makes.
+    struct Fails(fn() -> LlmError);
+
+    #[async_trait]
+    impl LlmProvider for Fails {
+        fn name(&self) -> &str {
+            "fails"
+        }
+        fn model_name(&self) -> &str {
+            "fails"
+        }
+        fn is_active(&self) -> bool {
+            true
+        }
+        async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+            Err((self.0)())
+        }
+    }
+
+    /// A 429 is reported as not served; a request that failed any other way
+    /// may have been. Kills: no report, and one for every failure.
+    #[tokio::test]
+    async fn only_a_rate_limit_is_reported_as_not_served() {
+        let limited: fn() -> LlmError = || LlmError::RateLimited {
+            retry_after_secs: 60,
+        };
+        let failed: fn() -> LlmError = || LlmError::RequestFailed {
+            message: "dropped".into(),
+        };
+        for (error, not_served) in [(limited, true), (failed, false)] {
+            let p = TimeLimited::new(Fails(error), Duration::from_secs(10));
+            let (_, said) = call_model::capture(p.complete_json("q")).await;
+            assert_eq!(said.not_served, not_served);
         }
     }
 

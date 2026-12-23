@@ -10,6 +10,10 @@
 //! and the synthesis attempt's wrapper (`jobs::ArcLlm`) runs each call inside
 //! [`capture`] and keeps the model with the attempt.
 //!
+//! The same channel carries one more fact about a call that failed: that the
+//! provider served nothing for it ([`report_not_served`]). The error alone
+//! cannot say so, since one provider call may cover several API requests.
+//!
 //! The channel is a tokio task-local scoped to the one call's future, so two
 //! attempts whose calls run at the same time, on one task (`join!`) or on
 //! many, each see only their own call's model. A provider that awaits its
@@ -21,26 +25,51 @@ use std::cell::Cell;
 use std::future::Future;
 
 tokio::task_local! {
-    static CALL_MODEL: Cell<Option<&'static str>>;
+    static CALL: Cell<Reported>;
 }
 
-/// Run `call`, one provider call, and return its output together with the
-/// model the provider [`report`]ed for it (`None` when it reported none: a
-/// provider that does not report, a failed call, or an answer whose model
-/// the provider could not tell). The last report within the call wins.
-pub async fn capture<F: Future>(call: F) -> (F::Output, Option<&'static str>) {
-    CALL_MODEL
-        .scope(Cell::new(None), async move {
-            let out = call.await;
-            (out, CALL_MODEL.with(Cell::get))
-        })
-        .await
+/// What the provider reported about one call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// The model that produced the answer. `None` when the provider named
+    /// none: a provider that does not report, a failed call, or an answer
+    /// whose model it could not tell.
+    pub model: Option<&'static str>,
+    /// The provider showed that it served nothing for the call.
+    pub not_served: bool,
+}
+
+/// Run `call`, one provider call, and return its output together with what
+/// the provider reported about it. The last [`report`] within the call wins.
+pub async fn capture<F: Future>(call: F) -> (F::Output, Reported) {
+    CALL.scope(Cell::default(), async move {
+        let out = call.await;
+        (out, CALL.with(Cell::get))
+    })
+    .await
 }
 
 /// Name the model that produced the answer of the call in progress. A no-op
 /// outside [`capture`] (a caller that does not record a per-call model).
 pub fn report(model: &'static str) {
-    let _ = CALL_MODEL.try_with(|slot| slot.set(Some(model)));
+    let _ = CALL.try_with(|slot| {
+        slot.set(Reported {
+            model: Some(model),
+            ..slot.get()
+        });
+    });
+}
+
+/// Say that the provider served nothing for the call in progress, so it need
+/// not count against a call limit. Only where the provider's answer shows it:
+/// without this report the call counts. A no-op outside [`capture`].
+pub fn report_not_served() {
+    let _ = CALL.try_with(|slot| {
+        slot.set(Reported {
+            not_served: true,
+            ..slot.get()
+        });
+    });
 }
 
 #[cfg(test)]
@@ -59,6 +88,7 @@ mod tests {
         let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
         let slow = async move {
             report("slow-model");
+            report_not_served();
             gate_rx.await.expect("gate");
             1
         };
@@ -68,9 +98,10 @@ mod tests {
             2
         };
         let ((a, ma), (b, mb)) = tokio::join!(capture(slow), capture(fast));
-        assert_eq!((a, ma), (1, Some("slow-model")));
-        assert_eq!((b, mb), (2, Some("fast-model")));
+        let said = |model, not_served| Reported { model, not_served };
+        assert_eq!((a, ma), (1, said(Some("slow-model"), true)));
+        assert_eq!((b, mb), (2, said(Some("fast-model"), false)));
         let (c, mc) = capture(async { 3 }).await;
-        assert_eq!((c, mc), (3, None));
+        assert_eq!((c, mc), (3, said(None, false)));
     }
 }

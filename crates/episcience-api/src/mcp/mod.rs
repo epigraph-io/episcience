@@ -204,7 +204,7 @@ impl EpiscienceServer {
     // ── Synthesize (Task 3.7) ────────────────────────────────────────────────
 
     #[tool(
-        description = "Synthesize a Markdown narrative from EpiGraph claims matching the query. Enqueues a synthesis job owned by the authenticated caller and returns the new id; if wait_for_completion is true, polls until the job reaches a terminal state (timeout clamped to 600s)."
+        description = "Synthesize a Markdown narrative from EpiGraph claims matching the query. Enqueues a synthesis job owned by the authenticated caller and returns the new id; if wait_for_completion is true, polls until the job reaches a terminal state or the timeout (at most 240 s) expires, then returns the id with the current status; follow up with get_synthesis."
     )]
     pub async fn synthesize(
         &self,
