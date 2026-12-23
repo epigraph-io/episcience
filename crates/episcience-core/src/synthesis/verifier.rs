@@ -128,8 +128,8 @@ pub fn default_citation_rubric(ctx: &VerificationContext<'_>) -> VerificationOut
 /// their groups too.
 ///
 /// A token that one of `sources` has is that source's own, and no violation,
-/// unless it is cited, in brackets with no other words, as a full dashed id or
-/// the start of a member's.
+/// unless it is cited: a full dashed id anywhere in brackets, or the start of a
+/// member's in brackets with no other words.
 ///
 /// Left alone, being as likely something else: a bare hex token that begins no
 /// member id (a commit, a checksum), groups joined by no dash at all, a token
@@ -177,11 +177,13 @@ pub fn citation_violation(
     };
     // A line break (`<br>`) inside an id does not hide it either.
     let plain = text.replace(['*', '`', '\u{b}'], "").replace("~~", "");
+    let brackets: Vec<_> = bracket.find_iter(&plain).map(|m| m.range()).collect();
     if let Some(reason) = full.captures_iter(&plain).find_map(|c| {
-        let whole = &c[0];
+        let whole = c.get(0).expect("group 0");
         let id = Uuid::parse_str(&[&c[1], &c[2], &c[3], &c[4], &c[5]].concat()).ok()?;
-        // In brackets, the loop below still finds one that a source has.
-        if !whole.contains('-') || sourced(&id.to_string()) {
+        let at = brackets.partition_point(|b| b.end <= whole.start());
+        let cited = brackets.get(at).is_some_and(|b| b.start < whole.start());
+        if !whole.as_str().contains('-') || !cited && sourced(&id.to_string()) {
             return None;
         }
         hallucinated(id)
@@ -566,6 +568,9 @@ mod tests {
         for extra in [
             format!("[{OUTSIDE}]"),
             format!("[see {OUTSIDE}, x]"),
+            format!("[{}]", OUTSIDE.replace("7425", "**7425**")),
+            format!("[{}]", OUTSIDE.replacen('-', ".", 2)),
+            format!("[as {OUTSIDE} says]"),
             format!("[{MEMBER}; {}]", OUTSIDE.replace('-', "&ndash;")),
             "[0190a3c4]".into(),
             "[1a2b3c4]".into(),
