@@ -69,7 +69,11 @@ impl Rig {
     }
 
     async fn upload(&self, data: &[u8], filename: &str) -> Uuid {
-        let form = MultipartForm::new()
+        self.upload_to(data, filename, None).await
+    }
+
+    async fn upload_to(&self, data: &[u8], filename: &str, sample: Option<Uuid>) -> Uuid {
+        let mut form = MultipartForm::new()
             .add_part(
                 "file",
                 Part::bytes(data.to_vec())
@@ -79,6 +83,9 @@ impl Rig {
             .add_text("uploader_id", self.who.agent.to_string())
             .add_text("owner_group_id", self.who.personal_group.to_string())
             .add_text("visibility", "group");
+        if let Some(s) = sample {
+            form = form.add_text("sample_id", s.to_string());
+        }
         let resp = self
             .server
             .post("/api/v1/eln/blobs")
@@ -91,6 +98,19 @@ impl Rig {
             .unwrap()
             .parse()
             .unwrap()
+    }
+
+    /// A group sample of the caller's, status `prepared`.
+    async fn sample(&self) -> Uuid {
+        sqlx::query_scalar(
+        "INSERT INTO samples (name, sample_type, prepared_by, content_hash, owner_group_id, visibility) \
+         VALUES ('s', 'chemical', $1, decode(repeat('01', 32), 'hex'), $2, 'group') RETURNING id",
+    )
+    .bind(self.who.agent)
+    .bind(self.who.personal_group)
+    .fetch_one(&self.pool)
+    .await
+    .unwrap()
     }
 
     async fn download(&self, blob: Uuid) -> Response<Body> {
@@ -160,6 +180,44 @@ async fn uploading_the_same_bytes_repairs_a_truncated_stored_file() {
     }
 }
 
+/// While an upload to a sample hashes the file already stored, the sample can be
+/// updated. The stored file is a named pipe, so the hash waits for as long as
+/// the test holds the pipe's other end. Kills: a hash inside the transaction
+/// that inserted the blob (the update waits for the sample's lock).
+#[tokio::test]
+async fn a_sample_can_be_updated_while_an_upload_hashes_the_stored_file() {
+    let r = rig().await;
+    let sample = r.sample().await;
+    let data = format!("stored bytes {}", Uuid::now_v7()).into_bytes();
+    let first = r.upload(&data, "a.bin").await;
+    let path = stored_file(r.blobs.path());
+    std::fs::remove_file(&path).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success(), "mkfifo");
+
+    let changes = async {
+        // Opening the pipe to write returns once the hash has opened it to read.
+        let pipe = path.clone();
+        let held = tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new().write(true).open(pipe).unwrap()
+        })
+        .await
+        .unwrap();
+        let update = sqlx::query("UPDATE samples SET name = 'renamed' WHERE id = $1")
+            .bind(sample)
+            .execute(&r.pool);
+        let updated = tokio::time::timeout(std::time::Duration::from_secs(5), update).await;
+        drop(held);
+        updated
+    };
+    let (again, updated) = tokio::join!(r.upload_to(&data, "a.bin", Some(sample)), changes);
+    let updated = updated.expect("the update waited for the upload's hash");
+    assert_eq!(updated.unwrap().rows_affected(), 1);
+    for blob in [first, again] {
+        assert_eq!(chunks(r.download(blob).await).await.concat(), data);
+    }
+}
+
 /// A 1 MiB download arrives whole, with its length, in chunks of at most
 /// 64 KiB. Kills: a handler that reads the file into one buffer (one 1 MiB
 /// chunk).
@@ -215,15 +273,7 @@ async fn a_download_encodes_its_file_name() {
 #[tokio::test]
 async fn a_status_change_checked_against_an_old_status_is_refused() {
     let r = rig().await;
-    let sample: Uuid = sqlx::query_scalar(
-        "INSERT INTO samples (name, sample_type, prepared_by, content_hash, owner_group_id, visibility) \
-         VALUES ('s', 'chemical', $1, decode(repeat('01', 32), 'hex'), $2, 'group') RETURNING id",
-    )
-    .bind(r.who.agent)
-    .bind(r.who.personal_group)
-    .fetch_one(&r.pool)
-    .await
-    .unwrap();
+    let sample = r.sample().await;
     let db = testdb::app_db_for(&r.pool).await;
     let viewer = testdb::viewer_of(&r.pool, r.who.agent).await;
     let mut first = db.write_as(&viewer).await.unwrap();
