@@ -48,6 +48,8 @@
 #   by the tick test in the api crate: run that slice with
 #   SQL_MUTANTS_CARGO_ARGS naming `-p episcience-api --test maint_tick_test`
 #   as well.
+#   5050: the lock removed from each insert guard that copies a pair; the
+#   sweep skipping derived rows.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -59,7 +61,7 @@ set -euo pipefail
 : "${E1_RUN_PREFIX:?run under scripts/e1-test-db.sh}"
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BASE=${E1_TEST_ADMIN_URL%/*}
-TESTS=${SQL_MUTANTS_CARGO_ARGS:-"-p episcience-db --test tenancy_guards_test --test rls_policies_test --test queue_definers_test --test countersign_chain_test --test publishability_test --test signature_hash_guard_test --test tenancy_coverage --test owner_scoped_writes --test policy_arms --test privilege_matrix --test definers"}
+TESTS=${SQL_MUTANTS_CARGO_ARGS:-"-p episcience-db --test tenancy_guards_test --test rls_policies_test --test queue_definers_test --test countersign_chain_test --test publishability_test --test signature_hash_guard_test --test tenancy_coverage --test owner_scoped_writes --test policy_arms --test privilege_matrix --test definers --test derived_rows_test"}
 # The two tests that run docs/runbooks/5035-undo.sql fail on ANY dropped
 # trigger (its DROP TRIGGER errors), which is a structural failure, not a
 # behavioural one: they are skipped so that a mutant counts as killed only
@@ -210,6 +212,10 @@ make the signature-hash guard DEFINER|ALTER FUNCTION public.episcience_require_s
 the blocked-row detector reports nothing|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_unpublishable_public()'::regprocedure) INTO d; m := replace(d, 'ORDER BY 1, 2', 'ORDER BY 1, 2 LIMIT 0'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the blocked-row detector skips samples|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_unpublishable_public()'::regprocedure) INTO d; m := replace(d, 'NOT public.episcience_sample_is_publishable(s.id, s.parent_sample_id)', 'false'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EXECUTE of the blocked-row detector granted to the application role|GRANT EXECUTE ON FUNCTION public.episcience_maint_unpublishable_public() TO episcience_rw;
+a root insert reads its parent unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, ' FOR SHARE', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a synthesis child reads its parent unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_inherit_from_synthesis()'::regprocedure) INTO d; m := replace(d, ' FOR SHARE', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a sample claim reads its sample unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_inherit_from_sample()'::regprocedure) INTO d; m := replace(d, ' FOR SHARE', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the sweep skips derived rows|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := replace(d, 'AND m.n_public > 0', 'AND false'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EOF
 )
 

@@ -150,7 +150,7 @@ and bound to the calling principal, never consulted for access.
 | Class | Tables | Pair |
 |---|---|---|
 | ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
-| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation) |
+| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation). The insert guard reads the parent `FOR SHARE` (5045, 5050), so an insert and a change of the parent wait for each other |
 | CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only. That `attach_figure` and its upload take a public claim only from a caller who may write the claim's owner group is a rule of the application (`figures.rs::refuse_another_teams_public_claim`), not of the database |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |
 
@@ -255,7 +255,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
-| `episcience_maint_sweep_narrowed` | 5037 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest |
+| `episcience_maint_sweep_narrowed` | 5037, 5050 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it) |
 | `episcience_maint_unpublishable_public` | 5039 | `episcience_maint_ops` | every public synthesis or sample that is not publishable (ids only), by the sweep's own helpers: right after a sweep, exactly the rows it could not narrow. `episcience-maint tick` exits 3 while any remains, so the maintenance unit fails and alerts on every run until an operator acts |
 
 Each countersignature stores the hash of its own signature (the link the next
@@ -298,12 +298,13 @@ exact USING and WITH CHECK of every policy's class) principal guards or the sign
 from the above, that holds a row owned by the world or seed sentinel, or
 whose countersignature links are not whole (a row without its link hash, a
 stored hash that is not the hash of its signature, a link to a hash no
-countersignature of the same claim carries), listing every finding.
+countersignature of the same claim carries), or that holds a derived row
+whose pair is not its parent's, listing every finding.
 `episcience-migrate backfill-signature-hashes` fills the link hashes an older
 writer left out (rows written before 5037, by the previous binary while it
 still runs, or in an `e1e-undo` window); it runs as the migration owner
 because the hash is computed outside SQL.
-5036 to 5046 set a transaction-local lock timeout: on a busy table they give
+5036 to 5050 set a transaction-local lock timeout: on a busy table they give
 up (nothing applied) instead of queueing the service behind them; re-run. Ratchets R1-R5
 (`crates/episcience-db/tests/{tenancy_coverage,owner_scoped_writes,policy_arms,privilege_matrix,definers}.rs`)
 pin the same model from the tests' side; a future EpiScience table must be

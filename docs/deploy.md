@@ -473,6 +473,34 @@ Rollback, on an explicit decision only, in this order:
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
 
+## The parent locks (5050)
+
+Before `run`, as the migration owner, count the derived rows whose pair is not their parent's. After 5050,
+`verify` refuses while there are any:
+
+```sql
+BEGIN READ ONLY;
+SELECT 'blobs' AS child, p.visibility AS parent, x.visibility AS row, count(*) FROM blobs x JOIN samples p ON p.id = x.sample_id
+ WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 2, 3
+UNION ALL
+SELECT 'sample_claims', p.visibility, x.visibility, count(*) FROM sample_claims x JOIN samples p ON p.id = x.sample_id
+ WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility) GROUP BY 2, 3;
+COMMIT;
+```
+
+```sh
+episcience-migrate run      # 5050: the insert guards lock the parent; the sweep and verify check derived rows
+episcience-maint tick       # narrows the derived rows left public under a group parent
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run unchanged on it; their own `episcience-migrate
+verify` refuses the version. After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
+nine derived tables. The tick narrows only: a group row under a public parent, or a row in another group than its
+group parent, stays and `verify` names it; decide each one, then set the row's pair to its parent's in a privileged
+session. Rollback, on an explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5046-undo.sql`;
+then use a pre-5050 `episcience-migrate`.
+
 ## The queue defer (5046)
 
 ```sh

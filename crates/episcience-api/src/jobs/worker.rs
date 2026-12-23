@@ -785,6 +785,20 @@ impl Worker {
         .map_err(|e| e.to_string())?;
 
         let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+        // The synthesis row first: the event's insert guard takes a shared
+        // lock on it (5050), and two transactions that each hold one and then
+        // update the row would deadlock.
+        let r = sqlx::query("UPDATE syntheses SET staleness_checked_at = now() WHERE id = $1")
+            .bind(synthesis_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        if r.rows_affected() != 1 {
+            return Err(format!(
+                "staleness_checked_at: {} rows affected, expected 1",
+                r.rows_affected()
+            ));
+        }
         if recheck.is_stale() {
             SynthesisStalenessRepository::record_event(
                 &mut *tx,
@@ -798,17 +812,6 @@ impl Worker {
             SynthesisRepository::mark_stale(&mut *tx, synthesis_id, "belief_drift")
                 .await
                 .map_err(|e| e.to_string())?;
-        }
-        let r = sqlx::query("UPDATE syntheses SET staleness_checked_at = now() WHERE id = $1")
-            .bind(synthesis_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| e.to_string())?;
-        if r.rows_affected() != 1 {
-            return Err(format!(
-                "staleness_checked_at: {} rows affected, expected 1",
-                r.rows_affected()
-            ));
         }
         tx.commit().await?;
         Ok(recheck.is_stale())

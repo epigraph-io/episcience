@@ -533,6 +533,11 @@ pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 /// returned.
 pub const QUEUE_DEFER_VERSION: i64 = 5046;
 
+/// The insert guards lock the parent they copy a pair from, and the sweep
+/// narrows derived rows left public under a group parent (slots 5047 to 5049
+/// are reserved for other changes).
+pub const DERIVED_ROWS_VERSION: i64 = 5050;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -550,6 +555,8 @@ pub const QUEUE_DEFER_VERSION: i64 = 5046;
 /// 5. The countersignature links ([`crate::countersign_links::findings`]):
 ///    every row carries the hash of its own signature, and every chained
 ///    hash is the hash of a countersignature of the same claim.
+/// 6. The derived rows ([`crate::catalog::derived_pair_findings`]): each
+///    carries its parent's ownership pair.
 ///
 /// # Errors
 /// [`LedgerError::Refused`] naming the first failed check.
@@ -627,6 +634,13 @@ pub async fn verify(conn: &mut PgConnection) -> Result<(), LedgerError> {
             links.join("\n  ")
         )));
     }
+    let derived = crate::catalog::derived_pair_findings(conn).await?;
+    if !derived.is_empty() {
+        return Err(LedgerError::Refused(format!(
+            "verify: derived rows do not carry their parent's pair:\n  {}",
+            derived.join("\n  ")
+        )));
+    }
     Ok(())
 }
 
@@ -657,7 +671,8 @@ mod tests {
                 WIKI_ARTICLE_COLUMNS_VERSION,
                 EXTERNAL_BLOBS_VERSION,
                 BLOB_CLAIMS_VERSION,
-                QUEUE_DEFER_VERSION
+                QUEUE_DEFER_VERSION,
+                DERIVED_ROWS_VERSION
             ]
         );
     }
