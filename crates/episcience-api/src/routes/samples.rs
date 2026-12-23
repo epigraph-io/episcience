@@ -159,7 +159,7 @@ async fn list_samples(
         &viewer,
         params.status.as_deref(),
         params.sample_type.as_deref(),
-        params.limit.min(100),
+        params.limit.clamp(1, 100),
         params.offset.max(0),
     )
     .await?;

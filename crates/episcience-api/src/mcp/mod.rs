@@ -256,7 +256,7 @@ impl EpiscienceServer {
     }
 
     #[tool(
-        description = "List syntheses the authenticated caller can read (public, or owned by a group the caller belongs to), most-recent first. Soft-deleted rows are excluded."
+        description = "List syntheses the authenticated caller can read (public, or owned by a group the caller belongs to), most-recent first, as summaries: get_synthesis returns the narrative and the subgraph snapshot. Soft-deleted rows are excluded."
     )]
     pub async fn list_syntheses(
         &self,

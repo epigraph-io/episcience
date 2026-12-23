@@ -139,7 +139,7 @@ Read + synthesis:
 - `synthesize` — enqueue a synthesis job over a natural-language query, optionally polling to completion.
 - `recall_synthesis` — semantic search over completed syntheses the calling agent can read.
 - `get_synthesis` — fetch a single synthesis by id.
-- `list_syntheses` — list readable syntheses, most-recent first.
+- `list_syntheses` — list readable syntheses, most-recent first, without their narratives (`get_synthesis` returns one in full).
 
 ELN writes (Phase 8 — surface parity with HTTP):
 

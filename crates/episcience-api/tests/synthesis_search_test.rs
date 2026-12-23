@@ -388,3 +388,33 @@ async fn search_no_auth_401() {
         resp.text()
     );
 }
+
+/// More hits than one search returns are cut at the maximum, also for a limit
+/// too large for the database's integer; 0 answers one. Kills: the limit
+/// passed on as given.
+#[tokio::test]
+async fn search_clamps_its_limit() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let (server, mock) = build_test_server(pool.clone()).await;
+    let agent = testdb::principal(&pool, "agent").await.agent;
+    let query = "synthesis search limit test";
+    for _ in 0..101 {
+        let id = Uuid::now_v7();
+        seed_synthesis_with_embedding(&pool, &mock, id, agent, Visibility::Group, query).await;
+    }
+    for (limit, want) in [(0, 1), (100_000, 100), (u64::MAX, 100)] {
+        let (hn, hv) = bearer(&mint_test_jwt(agent));
+        let resp: TestResponse = server
+            .post("/api/v1/eln/syntheses/search")
+            .add_header(hn, hv)
+            .json(&serde_json::json!({"query": query, "limit": limit}))
+            .await;
+        assert_eq!(resp.status_code(), axum::http::StatusCode::OK, "{limit}");
+        assert_eq!(
+            resp.json::<Vec<serde_json::Value>>().len(),
+            want,
+            "limit {limit}"
+        );
+    }
+}

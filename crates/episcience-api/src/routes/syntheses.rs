@@ -23,7 +23,9 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use episcience_core::synthesis::{Cluster, StalenessEvent, Synthesis, SynthesisStatus};
+use episcience_core::synthesis::{
+    Cluster, StalenessEvent, Synthesis, SynthesisStatus, SynthesisSummary,
+};
 use episcience_core::wiki::WIKI_SKILL_NAME;
 use episcience_core::Ownership;
 use episcience_db::errors::DbError;
@@ -257,24 +259,29 @@ pub struct ListQuery {
     pub skill_name: Option<String>,
 }
 
-fn default_list_limit() -> i64 {
+pub(crate) fn default_list_limit() -> i64 {
     100
 }
 
+/// The most rows one list call returns (REST and MCP).
+pub(crate) const MAX_LIST_LIMIT: i64 = 500;
+
 /// `GET /syntheses` — list the syntheses the caller can read: public ones and
 /// those owned by any of the caller's groups. Soft-deleted rows are excluded;
-/// stale rows unless `?include_stale=true`.
+/// stale rows unless `?include_stale=true`. Summaries: `GET /syntheses/{id}`
+/// has the narrative and the snapshot. `limit` is clamped to
+/// 1..=[`MAX_LIST_LIMIT`], a negative `offset` to 0.
 async fn list_syntheses(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
     Query(q): Query<ListQuery>,
-) -> Result<Json<Vec<Synthesis>>, ApiError> {
+) -> Result<Json<Vec<SynthesisSummary>>, ApiError> {
     let mut conn = state.db.read_as(&viewer).await?;
     let s = SynthesisRepository::list_readable_by(
         &mut *conn,
         &viewer,
-        q.limit,
-        q.offset,
+        q.limit.clamp(1, MAX_LIST_LIMIT),
+        q.offset.max(0),
         q.include_stale,
         q.skill_name.as_deref(),
     )

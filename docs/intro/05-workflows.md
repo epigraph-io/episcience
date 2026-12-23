@@ -564,7 +564,7 @@ Find code_review syntheses needing review and countersign any that pass your che
 1. Call mcp__episcience__list_syntheses with skill_name="code_review", status="complete", limit=20.
 2. For each row in the response: call mcp__episcience__list_countersignatures with claim_id=<the synthesis's narrative claim_id>.
    - If any countersignature has signature_meaning="approved" AND signer_id != my own agent id, skip — already reviewed.
-3. For each not-yet-approved row: fetch the narrative + cluster members, re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
+3. For each not-yet-approved row: fetch the narrative with mcp__episcience__get_synthesis (the list returns summaries) + cluster members, re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
 4. On accept, call mcp__episcience__countersign with the synthesis's narrative claim_id, signature_meaning="approved", and an Ed25519 signature over the canonical message claim_id|signer_id|approved|content.
 5. On reject, log the reject reason — do NOT post a countersignature with a reject meaning (signature_meaning is approval-shaped, not vote-shaped).
 """

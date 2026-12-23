@@ -2315,3 +2315,81 @@ async fn a_team_writer_lists_gets_and_edits_a_team_synthesis() {
     cleanup_synthesis(&pool, team_id).await;
     cleanup_synthesis(&pool, personal).await;
 }
+
+// ──────────────────────────────────────────────────────────────────────────────
+// The list is bounded and carries no narrative or snapshot
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Kills: a negative limit or offset reaching Postgres (500), a list without a
+/// maximum, and a list that returns the narrative or the snapshot.
+#[tokio::test]
+async fn the_list_is_bounded_and_returns_summaries() {
+    let db = testdb::TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let server = build_test_server(pool.clone()).await;
+    let owner = testdb::principal(&pool, "owner").await;
+    let id = testdb::pending_synthesis(&pool, &owner, Visibility::Group).await;
+    SynthesisRepository::save_narrative(&pool, id, "the whole narrative", &[7; 32])
+        .await
+        .expect("complete it");
+    sqlx::query(
+        "INSERT INTO syntheses (id, query, agent_id, status, content_hash, subgraph_snapshot, \
+                                clustering_method, llm_provider, llm_model, visibility, owner_group_id, created_at) \
+         SELECT gen_random_uuid(), 'filler', agent_id, 'pending', content_hash, subgraph_snapshot, \
+                clustering_method, llm_provider, llm_model, visibility, owner_group_id, created_at - interval '1 day' \
+           FROM syntheses, generate_series(1, 500) WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .expect("500 more rows");
+
+    let list = |limit: &'static str, offset: &'static str| {
+        let (hn, hv) = bearer(&mint_test_jwt(owner.agent));
+        let req = server
+            .get("/api/v1/eln/syntheses")
+            .add_query_param("limit", limit)
+            .add_query_param("offset", offset)
+            .add_header(hn, hv);
+        async move {
+            let resp = req.await;
+            assert_eq!(resp.status_code(), axum::http::StatusCode::OK, "{limit}");
+            resp.json::<Vec<serde_json::Value>>()
+        }
+    };
+    assert_eq!(list("100000", "0").await.len(), 500);
+    let rows = list("-1", "-5").await;
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_object().unwrap();
+    assert_eq!(row["id"], serde_json::json!(id), "newest first");
+    assert_eq!(row["status"], "complete");
+    assert_eq!(row["query"], "fixture synthesis");
+    for absent in ["narrative", "subgraph_snapshot"] {
+        assert!(!row.contains_key(absent), "{absent} is not in a list");
+    }
+
+    // The single-row read still has both.
+    let (hn, hv) = bearer(&mint_test_jwt(owner.agent));
+    let one: serde_json::Value = server
+        .get(&format!("/api/v1/eln/syntheses/{id}"))
+        .add_header(hn, hv)
+        .await
+        .json();
+    assert_eq!(one["narrative"], "the whole narrative");
+    assert!(one["subgraph_snapshot"].is_object());
+}
+
+/// Kills: a negative limit on the samples list reaching Postgres (500).
+#[tokio::test]
+async fn the_samples_list_clamps_a_negative_limit() {
+    let db = testdb::TestDb::fresh().await;
+    let server = build_test_server(db.admin.clone()).await;
+    let agent = testdb::principal(&db.admin, "agent").await.agent;
+    let (hn, hv) = bearer(&mint_test_jwt(agent));
+    let resp = server
+        .get("/api/v1/eln/samples")
+        .add_query_param("limit", "-1")
+        .add_header(hn, hv)
+        .await;
+    assert_eq!(resp.status_code(), axum::http::StatusCode::OK);
+}
