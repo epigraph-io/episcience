@@ -11,16 +11,30 @@
 //! resulting string, the same everywhere in it (in code too). Outside an
 //! address that a source has, whole:
 //!
-//! - no `//`, no `www.` and none of the [`SCHEMES`] with its `:` has anything
-//!   but a space, a tab or a line end after it, inside a longer word too;
+//! - `//` and each of the [`SCHEMES`] with its `:` have a space after them,
+//!   inside a longer word too, and where tabs, line ends or other control
+//!   characters, which browsers drop, stand in or after them; so has `www.`,
+//!   or a line end;
+//! - once escapes are resolved, no `/\`, `\/` or `\\` stands before what could
+//!   be a host's name: browsers read `\` as `/`;
 //! - no `@` stands between a character and a dotted name with a part, after
 //!   its first, that starts with a letter or with digits and a letter;
 //! - none of `![`, `](`, `]:` and `[[`, no `<` that could open a tag and no
 //!   `&` that starts a character reference is left, except the forms that
-//!   [`strip_unsourced_links`] names.
+//!   [`strip_unsourced_links`] names;
+//! - a space follows the backslash of each TeX command that sets a link, a
+//!   style, a class or another attribute, or that loads, defines or renames a
+//!   command ([`opens_command`]), and one parts each `^^`;
+//! - in `{…}`, no `=` stands right behind a name of two characters or more,
+//!   and none before a quote behind a name with two letters or more, where a
+//!   name is all since the last space, `=` or `{` ([`Out::parts_name`]). So
+//!   `{n=3}` stays.
+//!
+//! Text cleaned in pieces is joined with [`push_cleaned`], which holds the rule
+//! for the whole.
 //!
 //! A space goes in where one is needed. It reads the same in plain text, so a
-//! title needs no other treatment.
+//! title needs no other treatment, and TeX skips it in a formula.
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -161,7 +175,8 @@ impl Sourced {
 ///   a space after its `@`;
 /// - what else could open an address, a link, an image or a tag gets a space
 ///   inside it (see the module's text). `<br>`, `<sub>`, `<sup>`,
-///   `[text](#anchor)` and the `[…](doi:…)` / `(arxiv:…)` citation forms stay.
+///   `[text](#anchor)` and the `[…](doi:…)` / `(arxiv:…)` citation forms stay,
+///   the last two kinds outside braces only.
 ///
 /// Doing it twice changes nothing more, and it takes time linear in `text`.
 pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
@@ -172,11 +187,15 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
     let is = |i: usize, c: char| read.get(i).is_some_and(|r| r.0 == c);
     let put = |out: &mut Out, from: usize, to: usize| {
         for i in from..to {
+            if out.parts_name(&read[i..]) {
+                out.space();
+            }
             out.put(&text[at(i)..at(i + 1)], read[i].0);
         }
     };
     let keep = |out: &mut Out, address: &str, end: usize| {
-        if out.joins(address) {
+        let named = out.letters > 0 && out.braces.open() && has_quoted_value(&read[end..]);
+        if named || out.joins(address) {
             out.space();
         }
         out.put(address, ')');
@@ -215,13 +234,13 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
                     after_address = false;
                     continue;
                 } else {
-                    if out
-                        .seen
-                        .ends_with(|c: char| matches!(c, ']' | '\\') || in_word(c))
-                    {
+                    // A quoted value after it must find no name.
+                    let named = out.braces.open() && has_quoted_value(&read[to..]);
+                    let joins = |c: char| matches!(c, ']' | '\\') || in_word(c);
+                    if named && out.letters > 0 || out.seen.ends_with(joins) {
                         out.space();
                     }
-                    out.put(REMOVED, ')');
+                    out.put(if named { "(\u{2026})" } else { REMOVED }, ')');
                 }
                 i = to;
                 after_address = true;
@@ -233,7 +252,9 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
             }
             Step::Other => {
                 let rest = &text[at(i)..];
-                if let Some(tag) = KEPT_TAGS.iter().find(|t| rest.starts_with(**t)) {
+                let tag = KEPT_TAGS.iter().find(|t| rest.starts_with(**t));
+                let named = |t: &&&str| out.braces.open() && has_quoted_value(&read[i + t.len()..]);
+                if let Some(tag) = tag.filter(|t| !named(t)) {
                     out.put(tag, '>');
                     i += tag.len();
                 } else {
@@ -246,7 +267,13 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
                                 && !KEPT_REFERENCES.iter().any(|r| rest.starts_with(r))
                         }
                         '!' | '[' => is(i + 1, '['),
-                        ']' => is(i + 1, ':') || is(i + 1, '(') && !is_local(&text[at(i + 1)..]),
+                        // TeX reads `^^68` as the letter with that code.
+                        '^' => is(i + 1, '^'),
+                        ']' => {
+                            is(i + 1, ':')
+                                || is(i + 1, '(')
+                                    && (out.braces.open() || !is_local(&text[at(i + 1)..]))
+                        }
                         '@' => {
                             (rest.starts_with('\\') || out.seen.ends_with(|c| !is_space(c)))
                                 && written(&read[i + 1..name_end(&read, i + 1)])
@@ -257,8 +284,15 @@ pub fn strip_unsourced_links(text: &str, sourced: &Sourced) -> String {
                                     })
                                     .any(|label| label.starts_with(char::is_alphabetic))
                         }
+                        '\\' => opens_command(&read[i + 1..]) || out.parts_command(&read[i + 1..]),
                         _ => false,
                     };
+                    if matches!(read[i].0, '/' | '\\') && out.slashes(read[i].0, &read[i + 1..]) {
+                        out.space();
+                    }
+                    if rest.starts_with("&quot;") {
+                        out.braces.quote();
+                    }
                     put(&mut out, i, i + 1);
                     if opens {
                         out.space();
@@ -280,28 +314,94 @@ struct Out {
     /// `text` as a reader sees it, with a `)` for each address and a `>` for
     /// each tag.
     seen: String,
+    /// `seen` as a browser reads an address: without control characters.
+    address: String,
+    braces: Braces,
+    /// The characters since the last space, `=` or `{`, and the letters among
+    /// them: what could be the name of an attribute. Readers differ on which
+    /// characters they skip in one.
+    name: usize,
+    letters: usize,
 }
 
 impl Out {
     /// Add `written`, which a reader sees as `c`.
     fn put(&mut self, written: &str, c: char) {
-        let ends = |with: &str| {
-            let start = self.seen.len().checked_sub(with.len());
-            start.is_some_and(|s| self.seen.as_bytes()[s..].eq_ignore_ascii_case(with.as_bytes()))
-        };
         // Before the dot: some renderers link a `www.` that nothing follows.
-        if c == '.' && ends("www")
-            || !is_space(c) && (ends("//") || ends(":") && SCHEMES.iter().any(|s| ends(s)))
+        let opened = ends(&self.address, "//")
+            || ends(&self.address, ":") && SCHEMES.iter().any(|s| ends(&self.address, s));
+        if c == '.' && ends(&self.seen, "www")
+            || c != ' ' && opened
+            || c == '=' && self.name > 1 && self.braces.open()
         {
             self.space();
         }
         self.text.push_str(written);
         self.seen.push(c);
+        if !is_dropped(c) {
+            self.address.push(c);
+        }
+        if c == '\n' && self.braces.blank_line {
+            // No address goes on after it.
+            self.address.push(' ');
+        }
+        self.braces.see(c, written.len() == 2);
+        if matches!(c, ' ' | '=' | '{') {
+            (self.name, self.letters) = (0, 0);
+        } else if !is_dropped(c) {
+            self.name += written.chars().count();
+            self.letters += usize::from(written.contains(|c: char| c.is_ascii_alphabetic()));
+        }
+    }
+
+    /// Whether a space goes before the letter that `read` starts with: the last
+    /// one in the name of a quoted value in braces, as in `{style="…"}`. Some
+    /// readers would take the value after a space before the `=` too.
+    fn parts_name(&self, read: &[Read]) -> bool {
+        self.letters > 0
+            && self.braces.open()
+            && read[0].0.is_ascii_alphabetic()
+            && has_quoted_value(&read[1..])
+    }
+
+    /// Whether that space could make a command of the letters after a
+    /// backslash, or of the name of the environment that they begin.
+    fn parts_command(&self, after: &[Read]) -> bool {
+        let environment = environment(after);
+        let after = environment.unwrap_or(after);
+        let end = letters(after).len();
+        end > 1 && (environment.is_some() || self.braces.open()) && has_quoted_value(&after[end..])
+    }
+
+    /// Whether a browser could read the last character and `c`, one of them a
+    /// `\`, as the `//` before a host's name, which `after` starts with. In
+    /// `1/\sqrt{2}` no name follows.
+    fn slashes(&self, c: char, after: &[Read]) -> bool {
+        let last = self.address.chars().next_back();
+        if !matches!(last, Some('/' | '\\')) || (last, c) == (Some('/'), '/') {
+            return false;
+        }
+        let mut dot = false;
+        // A `<` goes when a source has the address after it.
+        let after = after.iter().map(|r| r.0);
+        for c in to_blank_line(after).filter(|c| !is_dropped(*c) && *c != '<') {
+            if c == '%' || dot && c.is_alphanumeric() {
+                return true;
+            }
+            if " /\\?#[]{}>^|\"`".contains(c) {
+                return false;
+            }
+            // IDNA reads the others as a dot.
+            dot = matches!(c, '.' | '\u{3002}' | '\u{ff0e}' | '\u{ff61}');
+        }
+        false
     }
 
     fn space(&mut self) {
         self.text.push(' ');
         self.seen.push(' ');
+        self.address.push(' ');
+        (self.name, self.letters) = (0, 0);
     }
 
     /// Whether the last character and `address` could be read as another
@@ -319,9 +419,165 @@ impl Out {
     }
 }
 
+/// Whether `text` ends with `end`, in any case.
+fn ends(text: &str, end: &str) -> bool {
+    let start = text.len().checked_sub(end.len());
+    start.is_some_and(|s| text.as_bytes()[s..].eq_ignore_ascii_case(end.as_bytes()))
+}
+
+/// The characters that a browser takes out of an address: tabs and line ends,
+/// and with them the other control characters.
+fn is_dropped(c: char) -> bool {
+    c < ' '
+}
+
+/// `chars` up to the first blank line.
+fn to_blank_line(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    let mut blank = false;
+    chars.take_while(move |c| {
+        let ends = *c == '\n' && blank;
+        blank = *c == '\n' || blank && is_space(*c);
+        !ends
+    })
+}
+
+/// Whether `after` ends a name, with no letter more, and a quoted value follows.
+fn has_quoted_value(after: &[Read]) -> bool {
+    let (mut ended, mut equals) = (false, false);
+    for (n, c) in to_blank_line(after.iter().map(|r| r.0)).enumerate() {
+        let blank = c.is_whitespace() || is_dropped(c);
+        match c {
+            '=' => equals = true,
+            '"' | '\'' if equals => return true,
+            '&' if equals => return written(&after[n..after.len().min(n + 6)]) == "&quot;",
+            '/' | '>' | '`' => {}
+            '{' | '}' => return false,
+            // Some readers take the other white space for a part of the name.
+            _ if blank => ended |= c == ' ',
+            c if c.is_ascii_alphabetic() || ended || equals => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a place in the text could stand in the braces of an attribute list,
+/// for any reader. A blank line ends every list.
+#[derive(Default)]
+struct Braces {
+    plain: usize,
+    /// Those of `\{`, which some readers take for a list too.
+    escaped: usize,
+    after_equals: bool,
+    /// A quoted value began: readers differ on where it ends, and a `}` in it
+    /// closes nothing.
+    quoted: bool,
+    blank_line: bool,
+}
+
+impl Braces {
+    fn open(&self) -> bool {
+        self.plain + self.escaped > 0
+    }
+
+    fn quote(&mut self) {
+        self.quoted |= self.after_equals && self.open();
+    }
+
+    fn see(&mut self, c: char, escaped: bool) {
+        if c == '\n' && self.blank_line {
+            *self = Self::default();
+        }
+        self.blank_line = c == '\n' || self.blank_line && is_space(c);
+        let depth = if escaped {
+            &mut self.escaped
+        } else {
+            &mut self.plain
+        };
+        match c {
+            '{' => *depth += 1,
+            '}' if !self.quoted => *depth = depth.saturating_sub(1),
+            '"' | '\'' => self.quote(),
+            _ => {}
+        }
+        self.after_equals = c == '=' || self.after_equals && (c.is_whitespace() || is_dropped(c));
+    }
+}
+
+/// Add `piece` to `out`, both cleaned with addresses that `sourced` has. As
+/// they stand, but for what goes between them so that cleaning the whole
+/// changes nothing: a space, or a blank line, which ends all that could go on
+/// from one into the other.
+pub fn push_cleaned(out: &mut String, piece: &str, sourced: &Sourced) {
+    static BLANK: OnceLock<Regex> = OnceLock::new();
+    let blank = BLANK.get_or_init(|| Regex::new(r"\n[ \t\r]*\n").expect("static regex"));
+    let before = &out[blank.find_iter(out).last().map_or(0, |m| m.end())..];
+    let after = &piece[..blank.find(piece).map_or(piece.len(), |m| m.end())];
+    let touch = before.ends_with(|c| !is_space(c)) && after.starts_with(|c| !is_space(c));
+    let holds = |between: &&str| {
+        let joined = [before, between, after].concat();
+        strip_unsourced_links(&joined, sourced) == joined
+    };
+    let between = ["", " ", "\n\n"][usize::from(touch)..]
+        .iter()
+        .copied()
+        .find(holds);
+    out.push_str(between.unwrap_or(" \n\n"));
+    out.push_str(piece);
+}
+
+/// The letters that `read` starts with, in lower case.
+fn letters(read: &[Read]) -> String {
+    let lower = read.iter().map(|r| r.0.to_ascii_lowercase());
+    lower.take_while(char::is_ascii_alphabetic).collect()
+}
+
+/// What stands from the name of an environment on, if `after` a backslash is
+/// `begin`.
+fn environment(after: &[Read]) -> Option<&[Read]> {
+    let blank = |r: &&Read| r.0.is_whitespace() || r.0 == '{';
+    let after = (letters(after) == "begin").then(|| &after[5..])?;
+    Some(&after[after.iter().take_while(blank).count()..])
+}
+
+/// Whether the text after a backslash is the name of a TeX command that sets a
+/// link, a style, a class or another attribute, or that could make another
+/// name do so: one that loads, defines or renames commands or builds a name.
+fn opens_command(after: &[Read]) -> bool {
+    // LaTeX runs the command that an environment is named after.
+    let environment = environment(after);
+    if environment.is_some_and(<[Read]>::is_empty) {
+        // What a piece of the text ends with can go on in the next one.
+        return true;
+    }
+    let after = environment.unwrap_or(after);
+    let found = letters(after);
+    match found.as_str() {
+        "href" | "url" | "nolinkurl" | "style" | "class" | "cssid" | "data" | "mmltoken"
+        | "enclose" | "require" | "usepackage" | "setoptions" | "let" | "futurelet" | "csname"
+        | "expandafter" | "catcode" => true,
+        "newline" | "newpage" => false,
+        // Their options hold a style; without any they hold a formula.
+        "bbox" | "unicode" | "cancel" | "bcancel" | "xcancel" => after[found.len()..]
+            .iter()
+            .find(|r| !r.0.is_whitespace())
+            .map_or(true, |r| r.0 == '['),
+        name => {
+            name.ends_with("def")
+                || name.contains("color")
+                || [
+                    "html", "hyper", "include", "input", "special", "pdf", "new", "renew",
+                    "provide", "declare",
+                ]
+                .iter()
+                .any(|start| name.starts_with(start))
+        }
+    }
+}
+
 /// The white space that ends an address for every reader. Some read on over
 /// others, such as a no-break space.
-pub fn is_space(c: char) -> bool {
+fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
@@ -637,7 +893,7 @@ mod tests {
                 "! [p][r]\n\n[r] : (link removed)",
             ),
             ("[a [b]](https:x.test/i)", "[a [b]] (https: x.test/i)"),
-            ("![a [b]](/\\x.test/i)", "! [a [b]] (/\\x.test/i)"),
+            ("![a [b]](/\\x.test/i)", "! [a [b]] (/ \\x.test/i)"),
             ("[a][//x.test/i]", "[a][(link removed)]"),
             ("[[//x.test/i|a]]", "[ [(link removed)|a]]"),
             ("see https://x.test/a(b), then", "see (link removed), then"),
@@ -795,6 +1051,7 @@ mod tests {
             ),
             ("(m@ok.test) [m@ok.test ]", "(m@ok.test) [m@ok.test ]"),
             ("<<m@ok.test>", "< m@ok.test"),
+            ("/\\\n<m@ok.test>", "/ \\\nm@ok.test"),
         ] {
             assert_eq!(strip(text, &[source]), want, "{text}");
         }
@@ -807,10 +1064,10 @@ mod tests {
             ("https://^@x.test/", "https: // ^@ x.test/"),
             ("ftp://\u{b}@x.test/i", "ftp: // \u{b}@ x.test/i"),
             ("//|@x.test/www", "// |@ x.test/www"),
-            ("$\\href{http:x.test/q}{E}$", "$\\href{http: x.test/q}{E}$"),
+            ("$\\href{http:x.test/q}{E}$", "$\\ href{http: x.test/q}{E}$"),
             (
                 "\\href{JavaScript:alert(1)}",
-                "\\href{JavaScript: alert(1)}",
+                "\\ href{JavaScript: alert(1)}",
             ),
             ("data\\:x vbscript:x", "data\\: x vbscript: x"),
             ("awww.x.test", "awww .x.test"),
@@ -820,6 +1077,167 @@ mod tests {
             ("\u{e9}@x.test", "\u{e9}@ x.test"),
         ] {
             assert_eq!(strip(text, &[]), want, "{text}");
+        }
+    }
+
+    /// No TeX command and no attribute list sets a link, a style or a script,
+    /// and an address is found as a browser reads it.
+    #[test]
+    fn a_space_opens_tex_commands_and_attributes() {
+        for (text, want) in [
+            (
+                "$\\href{java\tscript:alert(1)}{x}$",
+                "$\\ href{java\tscript: alert(1)}{x}$",
+            ),
+            ("{onclic/k=\"a\"}", "{onclic/ k=\"a\"}"),
+            ("{styl\te=\"a\"}", "{styl\t e=\"a\"}"),
+            ("{sty/le=a}", "{sty/le =a}"),
+            ("{[a](#b)=\"c\"}", "{[a] (#b) =\"c\"}"),
+            ("{style=>\"a\"}", "{styl e=>\"a\"}"),
+            ("{onclick=&quot;a&quot;}", "{onclic k=&quot;a&quot;}"),
+            ("{o>n\"cl\u{1}ick/ = 'a'}", "{o>n\"cl\u{1}ic k/ = 'a'}"),
+            ("{\\leta=\"b\"}", "{\\ let a=\"b\"}"),
+            ("{<sub>k=\"a\"}", "{<sub> k=\"a\"}"),
+            ("{a<sub>=\"a\"}", "{a< su b> =\"a\"}"),
+            ("{//x.test/ =\"a\"}", "{(\u{2026}) =\"a\"}"),
+            ("{on;//x.test/ =\"a\"}", "{on; (\u{2026}) =\"a\"}"),
+            ("{ab / >=\"a\"}", "{a b / >=\"a\"}"),
+            ("{ab\u{a0}: =\"a\"}", "{a b\u{a0}: =\"a\"}"),
+            ("{on\nclick=a}", "{on\nclick =a}"),
+            ("java\nscript:\nalert(1)", "java\nscript: \nalert(1)"),
+            ("ht\ttp:x.test/i", "ht\ttp: x.test/i"),
+            ("$\\href{/\\x.test/q}{E}$", "$\\ href{/ \\x.test/q}{E}$"),
+            ("//\tx.test/i /\t/x.test/i", "// \tx.test/i /\t/ x.test/i"),
+            ("/\\\\x.test \\/\\/x.test", "/ \\\\x.test (link removed)"),
+            ("/\\a@x.test/ /\\\\%78", "/ \\a@ x.test/ / \\\\%78"),
+            (
+                "$\\style{background:url('\\2f\\2fx.test/i')}{x}$",
+                "$\\ style{background:url('\\2f\\2fx.test/i')}{x}$",
+            ),
+            ("[x]{style=\"color:red\"}", "[x]{styl e=\"color:red\"}"),
+            (
+                "[x]{onmouseover=\"alert(1)\"}",
+                "[x]{onmouseove r=\"alert(1)\"}",
+            ),
+            (
+                "*x*{: onmouseover=\"alert(1)\" }",
+                "*x*{: onmouseove r=\"alert(1)\" }",
+            ),
+            (
+                "{onclick = 'a'} {onclick=a}",
+                "{onclic k = 'a'} {onclick =a}",
+            ),
+            ("{.a #b\nsrc\\=a}", "{.a #b\nsrc \\=a}"),
+            ("{a\n \nsrc=a} src=b", "{a\n \nsrc=a} src=b"),
+            ("{a=&quot;}&quot; src=b}", "{a=&quot;}&quot; src =b}"),
+            ("\\{src=a}", "\\{src =a}"),
+            (
+                "{a=\"}\" src=b} {a{b}src=c}",
+                "{a=\"}\" src =b} {a{b}src =c}",
+            ),
+            ("\\def\\a{x} \\let\\a=\\b", "\\ def\\a{x} \\ let\\a=\\b"),
+            (
+                "\\newcommand{\\a}{b} \\csname a\\endcsname",
+                "\\ newcommand{\\a}{b} \\ csname a\\endcsname",
+            ),
+            ("\\\\href{a} \\Url{b}", "\\\\ href{a} \\ Url{b}"),
+            ("\\begin{stylek=\"a\"}", "\\ begin{style k=\"a\"}"),
+            ("\\begin{href} \\^^68ref", "\\ begin{href} \\^ ^68ref"),
+            (
+                "\\bbox[a]{b} \\textcolor{a}{b}",
+                "\\ bbox[a]{b} \\ textcolor{a}{b}",
+            ),
+        ] {
+            let out = strip(text, &[]);
+            assert_eq!(out, want, "{text}");
+            assert_rule(&out);
+        }
+    }
+
+    /// Formulas as they are written in papers stay as they are.
+    #[test]
+    fn keeps_formulas() {
+        for text in [
+            r"$\frac{a}{b}$, $\dfrac{\partial f}{\partial x}$, $1/\sqrt{2}$, $\mu/\pi$",
+            r"$x_{i}^{2}$, $T_{\text{max}}=5$, $\sum_{n=1}^{N} a_n$, $\prod_{i=0}$, $v_{x=0}$",
+            r"$E_{\mathrm{F}} = 5.0\,\mathrm{eV}$, $\mathbf{k}\cdot\mathbf{p}$, $\textbf{a}$",
+            r"$\ce{H2O}$, $\ce{2 H2 + O2 -> 2 H2O}$, $\ce{^{13}CH4}$, $\ce{A <=>[\Delta] B}$",
+            r"$\{x \in \mathbb{R} \mid x > 0\}$, {n=3}, {n = 3}, {T=5 K}, (n=3), max=5, {a==b}",
+            r"$\left(\frac{1}{2}\right)$, $\left\{a\right\}$, $\leq \geq \ll \ldots$, $\hbar\omega$",
+            r"$\begin{pmatrix} a & b \\ c & d \end{pmatrix}$, $\begin{aligned} x &= 1 \\[2pt] y &= 2 \end{aligned}$",
+            r"$\displaystyle\int_0^\infty e^{-x}\,dx$, $\textstyle x$, $\hat{H}\psi = E\psi$",
+            r"$\langle\psi|\phi\rangle$, $\operatorname{Tr}\rho$, $\overline{x}$, $\underbrace{x}_{n}$",
+            r"$\Delta G^{\circ}$, $\text{Li@C60}$, $\cancel{x}$, $\pm 5\%$, $\newline$, $\label{eq:a}$",
+        ] {
+            assert_eq!(strip(text, &[]), text);
+        }
+        // A space goes in, which TeX skips before `=`; no text is lost.
+        for (text, want) in [
+            (r"$x_{max=5}$, {ab=3}", r"$x_{max =5}$, {ab =3}"),
+            (
+                r"$x_{\max=3}$, $_{x\geq0,y=1}$",
+                r"$x_{\max =3}$, $_{x\geq0,y =1}$",
+            ),
+            (r"$\color{red}{x}$", r"$\ color{red}{x}$"),
+            (r"\\srv\a.b", r"\\srv\a.b"),
+        ] {
+            assert_eq!(strip(text, &[]), want);
+        }
+    }
+
+    /// `pieces`, each cleaned, joined.
+    fn joined(pieces: &[&str], sources: &[&str]) -> String {
+        let sourced = Sourced::from_texts(sources.iter().copied());
+        let mut out = String::new();
+        for piece in pieces {
+            push_cleaned(&mut out, &strip_unsourced_links(piece, &sourced), &sourced);
+        }
+        out
+    }
+
+    /// The rule holds for pieces that were cleaned one by one.
+    #[test]
+    fn joined_pieces_keep_the_rule() {
+        for (before, after, want) in [
+            ("a ", "b", "a b"),
+            ("a", "b", "a b"),
+            ("a", "\nb", "a\nb"),
+            ("a\n\n", "b", "a\n\nb"),
+            ("/\t", "/x.test", "/\t /x.test"),
+            ("/\\\n", "x.test", "/\\\n x.test"),
+            ("/\\\n", "\nx.test", "/\\\n\nx.test"),
+            ("java\n", "script:x", "java\n script:x"),
+            ("java\n", "\nscript:x", "java\n\nscript:x"),
+            ("\\bbox ", "[a]{b}", "\\ bbox [a]{b}"),
+            ("\\bbox", "\n[a]{b}", "\\ bbox\n[a]{b}"),
+            ("\\unicode ", "[a]{b}", "\\ unicode [a]{b}"),
+            ("\\cancel ", "[a]{b}", "\\ cancel [a]{b}"),
+            ("\\bcancel ", "[a]{b}", "\\ bcancel [a]{b}"),
+            ("\\xcancel ", "[a]{b}", "\\ xcancel [a]{b}"),
+            ("\\begin ", "{href}", "\\ begin {href}"),
+            ("\\begin{", "href}", "\\ begin{ href}"),
+            ("\\", "href{a}", "\\ href{a}"),
+            ("^", "^68", "^ ^68"),
+            (
+                "{on;https://ok.test ",
+                "=\"a\"}",
+                "{on;https://ok.test \n\n=\"a\"}",
+            ),
+            (
+                "{on;https://ok.test =\"a\"}",
+                "",
+                "{on; https://ok.test =\"a\"}",
+            ),
+            ("{ ", "src=a", "{ \n\nsrc=a"),
+            ("{ data:", "src=a", "{ data: \n\nsrc=a"),
+            ("{onclick", "=\"a\"}", "{onclick\n\n=\"a\"}"),
+            ("{a=\"}\" ", "src=a", "{a=\"}\" \n\nsrc=a"),
+            ("{a} ", "src=a", "{a} src=a"),
+            ("https://ok.test", "/a", "https://ok.test /a"),
+        ] {
+            let out = joined(&[before, after], &OK);
+            assert_eq!(out, want, "{before:?} {after:?}");
+            assert_rule(&out);
         }
     }
 
@@ -894,14 +1312,25 @@ mod tests {
     /// The module's rule, with no parser: `out` as written, and again with its
     /// escapes resolved.
     fn assert_rule(out: &str) {
-        static NONE: OnceLock<[Regex; 5]> = OnceLock::new();
-        let [escape, kept, address, bracket, reference] = NONE.get_or_init(|| {
+        static NONE: OnceLock<[Regex; 11]> = OnceLock::new();
+        let [escape, kept, address, bracket, reference, scheme, command, slashes, blank, name, quoted] = NONE.get_or_init(|| {
             [
                 r"\\([!-/:-@\[-`{-~])",
                 r"<br ?/?>|</?su[bp]>|\]\((?:#[\w-]*|(?:doi|arxiv):[\w./()-]+)\)",
-                r"(?i)(?://|www\.|(?:https?|ftp|javascript|data|vbscript|file|mailto):)[^ \t\r\n]|[^ \t\r\n]@[\w.-]*\.[0-9]*[a-z]",
-                r"!\[|\]\(|\]:|\[\[|<[A-Za-z/!?]",
+                r"(?i)www\.[^ \t\r\n]|[^ \t\r\n]@[\w.-]*\.[0-9]*[a-z]",
+                r"!\[|\]\(|\]:|\[\[|\^\^|<[A-Za-z/!?]",
                 r"&(?:#[0-9xX]|[A-Za-z0-9]+;)",
+                r"(?i)(?://|(?:https?|ftp|javascript|data|vbscript|file|mailto):)[^ ]",
+                r"(?ix)\\(?:(?:begin[\s{]*)?(?:
+                    (?:href|(?:nolink)?url|style|class|cssid|data|mmltoken|enclose
+                        |(?:require|use)(?:package)?|setoptions|(?:future)?let|csname
+                        |expandafter|catcode|[a-z]*def)(?:[^a-z]|$)
+                    |html|hyper|include|input|special|pdf|new(?:c|e)|renew|provide|declare
+                    |[a-z]*color|(?:bbox|unicode|[bx]?cancel)\s*\[))",
+                r#"\\[/\\][^ /\\?\#\[\]{}<>^|"`]*?(?:%|\.\w)|/\\[^ /\\?\#\[\]{}<>^|"`]*?(?:%|\.[^\W_])"#,
+                r"\n[ \t\r]*\n",
+                r"\{[^{}]*?[^ {}=]{2,}=",
+                r#"(?i)\{[^{}]*?[a-z][^ {}=]*[a-z][^ a-z{}=]*\s*=[=\s]*(?:["']|&quot;)"#,
             ]
             .map(|r| Regex::new(r).unwrap())
         });
@@ -909,7 +1338,26 @@ mod tests {
         for text in [out, &resolved] {
             let text = without_ok(text);
             let text = kept.replace_all(&text, "\u{fffc}");
-            for rule in [address, bracket] {
+            for rule in [address, bracket, command] {
+                let found = rule.find(&text).map(|m| m.as_str());
+                assert_eq!(found, None, "in {out:?}");
+            }
+        }
+        for part in blank.split(&resolved) {
+            // As a browser reads an address.
+            let seen = |text: &str, dropped: &str| -> String {
+                text.chars()
+                    .filter(|c| *c >= ' ' && !dropped.contains(*c))
+                    .collect()
+            };
+            // Readers skip these in the name of an attribute.
+            let names = without_ok(part);
+            for (rule, text) in [
+                (scheme, seen(&names, "")),
+                (slashes, seen(part, "")),
+                (name, seen(&names, "/>\"'`")),
+                (quoted, seen(&names, "/>`")),
+            ] {
                 let found = rule.find(&text).map(|m| m.as_str());
                 assert_eq!(found, None, "in {out:?}");
             }
@@ -969,11 +1417,56 @@ mod tests {
             "https://ok.test`",
             "https://ok.test/b",
             "[a](javascript: x)",
+            "java\tscript:x",
+            "http:\nx",
+            "/\t/x",
+            "//\tx",
+            "/\\x.test",
+            "\\/a@x.test",
+            "\\\\\\\\x.test",
+            "/\\\\%78",
+            "\\href{a}",
+            "\\HREF",
+            "\\\\style{a}",
+            "\\class{a}",
+            "\\url{a}",
+            "\\cssId{a}",
+            "\\data{a}",
+            "\\mmlToken{a}",
+            "\\enclose{a}",
+            "\\require{a}",
+            "\\includegraphics{a}",
+            "\\input a",
+            "\\htmlStyle{a}",
+            "\\hypertarget{a}",
+            "\\def\\a{b}",
+            "\\gdef\\a{b}",
+            "\\let\\a=\\b",
+            "\\newcommand{a}",
+            "\\renewcommand{a}",
+            "\\providecommand{a}",
+            "\\DeclareMathOperator{a}",
+            "\\csname a",
+            "\\begin{href}",
+            "\\^^68ref",
+            "\\textcolor{a}",
+            "\\bbox [a]{b}",
+            "{style=a}",
+            "{onclic/k=\"a\"}",
+            "{styl\te=\"a\"}",
+            "{sty/le=a}",
+            "{ab=3}",
+            "{: onclick=a}",
+            "{.a b=c data-abc=a}",
+            "{on =\n'a'}",
+            "{on\\=\"a\"}",
+            "{a\nsrc=b}",
         ] {
             let seen = std::panic::catch_unwind(|| assert_rule(text));
             assert!(seen.is_err(), "{text}");
         }
         assert_rule("https://ok.test/a, (m@ok.test) *https://ok.test*<br>[a](#b) &deg; // www. x");
+        assert_rule("\\ href{a} \\text{a} \\left( \\\\ {n=3} {styl e=\"a\"} {src =a} src=a 1/\\pi");
     }
 
     /// Three Markdown parsers, each as plain CommonMark and with the GitHub
@@ -1133,9 +1626,20 @@ mod tests {
                 "vbscript:", "mailto:", "evil.", "<m@ok.test>", "<https://ok.test/a>", "e@", "Ga@N.As",
                 "//2.5", "//y.z", "a//b.c", "\\:", "\\.", "\\@", "&amp;#58;", "&deg;", "&Aring;",
                 "\\href{http:x.test/q}{E}", "{style=\"background:url(http:x.test/i)\"}", "[a](doi:10.1/b(c)d)",
-            ]), 0..14)
+                "\\href", "\\style{", "\\def", "\\let", "\\begin{", "\\bbox", "\\text{", "href{", "java", "script:", "ht", "tp:",
+                "style", "style=", "onclick=\"a\"", "src=", " on", "{:", "{: ", "&quot;", "\\=", "\\{", "\\\\", "/\\", "/\t/", "{n=3}", "^^", "onclic", "k=\"a\"", "le=a", "\\cancel ", "[a]{b}", "{href}",
+            ]), 0..14),
+            cuts in (0..15_usize, 0..15_usize),
         ) {
             let out = strip(&parts.concat(), &OK);
+            assert_clean(&out);
+            prop_assert_eq!(strip(&out, &OK), out);
+            // As stage 5 joins its text and a summary.
+            let first = cuts.0.min(parts.len());
+            let second = cuts.1.clamp(first, parts.len());
+            let [a, b, c] = [&parts[..first], &parts[first..second], &parts[second..]]
+                .map(|p| p.concat());
+            let out = joined(&[&a, &b, &c], &OK);
             assert_clean(&out);
             prop_assert_eq!(strip(&out, &OK), out);
         }
@@ -1189,6 +1693,16 @@ mod tests {
             ("", "awww.", ""),
             ("", "](doi:(", ")"),
             ("", "](doi:", "()"),
+            ("", "/\\", "a"),
+            ("", "\\a", ""),
+            ("\\begin", " ", "{"),
+            ("", "\\begin{", ""),
+            ("\\", "begin{", ""),
+            ("", "\\bbox ", ""),
+            ("{", "a ", "="),
+            ("{", "ab=\"", ""),
+            ("", "{", "}"),
+            ("", "/\t", "\u{1}"),
         ] {
             let half = SIZE / 2;
             let text = format!(
@@ -1200,6 +1714,7 @@ mod tests {
             let sourced = Sourced::from_texts([text.as_str(), "https://ok.test"]);
             strip_unsourced_links(&text, &Sourced::from_texts(OK));
             strip_unsourced_links("A clean summary.", &sourced);
+            push_cleaned(&mut text.clone(), &text, &sourced);
             let took = begun.elapsed();
             assert!(took.as_secs() < 3, "{took:?} for {start}{repeated}…{end}…");
         }

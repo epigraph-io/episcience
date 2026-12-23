@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use episcience_core::synthesis::clustering;
 use episcience_core::synthesis::errors::SynthesisError;
-use episcience_core::synthesis::links::{is_space, strip_unsourced_links, Sourced};
+use episcience_core::synthesis::links::{push_cleaned, strip_unsourced_links, Sourced};
 use episcience_core::synthesis::traversal::{self, EdgeProvider, EdgeType, TraversalConfig};
 use episcience_core::synthesis::verifier::{self, VerificationReason};
 use episcience_core::synthesis::{BeliefIntervalEntry, Cluster, SubgraphSnapshot};
@@ -978,7 +978,7 @@ where
     /// After validation each placeholder is replaced, in one pass over the
     /// model's text, by that cluster's stored `summary`, so every summary
     /// reaches the narrative byte-for-byte by construction, with a space
-    /// between it and any text the model wrote right against it. Callers receive
+    /// or a blank line around it where one is needed. Callers receive
     /// clean Markdown ready for downstream use. Stage 5 does NOT touch the
     /// database; persistence happens in Stage 6.
     ///
@@ -1014,8 +1014,7 @@ where
         let sources = compose_sources(query, clusters);
         let sourced = sourced_addresses(sources.iter().map(|t| t.to_string()).collect()).await?;
         let finish = |json: &serde_json::Value| {
-            let written = strip_unsourced_links(answer_text(json, "narrative")?, &sourced);
-            splice_compose_placeholders(&written, clusters)
+            splice_compose_placeholders(answer_text(json, "narrative")?, clusters, &sourced)
         };
         // The latest draft whose only fault is a citation.
         let miscited = std::sync::Mutex::new(None);
@@ -1066,11 +1065,14 @@ fn compose_placeholder(n: usize) -> String {
 /// for that cluster, and one naming no cluster (`0`, or past the last) is a
 /// violation with the nil id. On success each placeholder is replaced by its
 /// cluster's `summary` in a single pass over `narrative`, so placeholder-like
-/// text inside a summary is never substituted again. A space goes between a
-/// summary and text right against it, so the two cannot form a link together.
+/// text inside a summary is never substituted again. The text around the
+/// placeholders is cleaned here, piece by piece ([`strip_unsourced_links`]), and
+/// [`push_cleaned`] joins it with the summaries, so that a summary and what the
+/// model wrote around it cannot form a link together.
 fn splice_compose_placeholders(
     narrative: &str,
     clusters: &[Cluster],
+    sourced: &Sourced,
 ) -> Result<String, SynthesisError> {
     let re = regex::Regex::new(r"\{\{CLUSTER_(\d+)\}\}").expect("static regex");
     let mut seen = vec![false; clusters.len()];
@@ -1094,22 +1096,18 @@ fn splice_compose_placeholders(
             });
         }
         seen[i] = true;
-        out.push_str(&narrative[last..whole.start()]);
-        if out.ends_with(|c| !is_space(c)) {
-            out.push(' ');
-        }
-        out.push_str(&clusters[i].summary);
+        let written = strip_unsourced_links(&narrative[last..whole.start()], sourced);
+        push_cleaned(&mut out, &written, sourced);
+        push_cleaned(&mut out, &clusters[i].summary, sourced);
         last = whole.end();
-        if narrative[last..].starts_with(|c| !is_space(c)) {
-            out.push(' ');
-        }
     }
     if let Some(i) = seen.iter().position(|s| !s) {
         return Err(SynthesisError::ComposeAnchorViolation {
             cluster_id: clusters[i].id,
         });
     }
-    out.push_str(&narrative[last..]);
+    let written = strip_unsourced_links(&narrative[last..], sourced);
+    push_cleaned(&mut out, &written, sourced);
     Ok(out)
 }
 
@@ -2650,10 +2648,17 @@ mod tests {
     #[tokio::test]
     async fn stage5_compose_cleans_only_the_text_around_the_summaries() {
         for (reply, summary, want) in [
-            ("{{CLUSTER_1}}", "a//b [c](d)", "a//b [c](d)"),
-            ("[a]{{CLUSTER_1}}", "(/\\x.test/i) b", "[a] (/\\x.test/i) b"),
-            ("//{{CLUSTER_1}}@x.test/", "x.y", "// x.y @ x.test/"),
+            ("{{CLUSTER_1}}", "a// b [c](#d)", "a// b [c](#d)"),
+            (
+                "[a]{{CLUSTER_1}}",
+                "(/ \\x.test/i) b",
+                "[a] (/ \\x.test/i) b",
+            ),
+            ("//{{CLUSTER_1}}@x.test/", "x.y", "// x.y @x.test/"),
             ("{{CLUSTER_1}}\u{c}x.test/", "http:", "http: \u{c}x.test/"),
+            ("$\\bbox {{CLUSTER_1}}$", "[a]{b}", "$\\ bbox [a]{b} $"),
+            ("{ {{CLUSTER_1}} }", "src=a", "{ \n\nsrc=a }"),
+            ("{{CLUSTER_1}} //x.test/i", "s", "s (link removed)"),
             ("\u{c}{{CLUSTER_1}}", "m@ok.test", "\u{c} m@ok.test"),
         ] {
             let c = compose_cluster(summary);
