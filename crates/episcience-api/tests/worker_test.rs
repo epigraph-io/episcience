@@ -2077,7 +2077,10 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
 
 /// A transient failure goes back to the queue through the retry definer
 /// (never a new job row) until `max_attempts`, then ends `failed`. Kills:
-/// finishing on the first transient failure, and retrying forever.
+/// finishing on the first transient failure, and retrying forever. The
+/// synthesis is `pending`, unannounced, while a retry follows, and failed and
+/// announced ONCE by the last attempt. Kills: announcing every attempt, and a
+/// last attempt mistaken for one with a retry left.
 #[tokio::test]
 async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
     let db = TestDb::fresh().await;
@@ -2092,11 +2095,20 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
         }
         let (state, _, attempts, rows) = job(a, s).await;
         assert_eq!((state.as_str(), attempts, rows), ("queued", attempt, 1));
+        assert_eq!(told(a, s).await, ("pending".into(), None, vec![]));
     }
     assert!(matches!(
         w.run_once().await.unwrap(),
         JobOutcome::Failed { .. }
     ));
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!(
+        (row.as_str(), announced.len()),
+        ("failed", 1),
+        "{announced:?}"
+    );
+    assert_eq!(announced[0], "synthesis.failed");
+    assert!(reason.unwrap_or_default().contains("the model is down"));
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 3, 1));
     let err = err.unwrap_or_default();
@@ -2235,6 +2247,96 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     );
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
+}
+
+/// What a caller is told about synthesis `id`: its status, its failure reason
+/// and its published events.
+async fn told(a: &PgPool, id: Uuid) -> (String, Option<String>, Vec<String>) {
+    let (status, reason) =
+        sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("synthesis row");
+    (status, reason, events(a, id).await)
+}
+
+/// Fails its first call, then hands over to `inner`; it counts every call.
+struct FirstCallFailsLlm {
+    calls: Mutex<u32>,
+    inner: Arc<dyn LlmProvider>,
+}
+
+#[async_trait]
+impl LlmProvider for FirstCallFailsLlm {
+    fn name(&self) -> &str {
+        "first-call-fails"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "first-call-fails"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        let n = {
+            let mut calls = self.calls.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        if n == 1 {
+            return Err(LlmError::RequestFailed {
+                message: "test: a dropped connection".into(),
+            });
+        }
+        self.inner.complete_json(prompt).await
+    }
+}
+
+/// A job that fails once and then succeeds never told anyone it failed: no
+/// `synthesis.failed`, no reason left on the row (one an earlier release
+/// recorded is cleared), one `synthesis.complete`. Kills: publishing or
+/// marking a failure on an attempt that is retried, and a restart that keeps
+/// the old reason.
+#[tokio::test]
+async fn a_job_that_fails_once_then_succeeds_announces_no_failure() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let w = worker(
+        &db,
+        Arc::new(FirstCallFailsLlm {
+            calls: Mutex::new(0),
+            inner: valid_llm(&db, s),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        w.run_once().await.unwrap(),
+        JobOutcome::Retried { .. }
+    ));
+    assert_eq!(told(a, s).await, ("pending".into(), None, vec![]));
+    sqlx::query("UPDATE syntheses SET status = 'failed', failure_reason = 'old' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!((row.as_str(), reason), ("complete", None));
+    assert!(
+        !announced.iter().any(|e| e == "synthesis.failed"),
+        "{announced:?}"
+    );
+    assert_eq!(
+        announced
+            .iter()
+            .filter(|e| *e == "synthesis.complete")
+            .count(),
+        1,
+        "{announced:?}"
+    );
 }
 
 /// Set one field of synthesis `id`'s queued payload.

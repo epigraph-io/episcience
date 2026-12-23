@@ -399,7 +399,8 @@ impl SynthesisRepository {
         expect_rows(res, 1, "synthesis", id)
     }
 
-    /// Worker, Stage 1: move synthesis `id` to `running` unless it is
+    /// Worker, Stage 1: move synthesis `id` to `running`, dropping the reason
+    /// an earlier attempt failed with, unless it is
     /// `complete`, `rejected` or `deleted`, so a queue retry never restarts
     /// a row the user deleted nor re-runs one a job already finished (a
     /// rejected row rerun would be refined a second time). `Live` when the
@@ -410,7 +411,7 @@ impl SynthesisRepository {
         id: Uuid,
     ) -> Result<RowLiveness, DbError> {
         let res = sqlx::query(
-            "UPDATE syntheses SET status = 'running'
+            "UPDATE syntheses SET status = 'running', failure_reason = NULL
              WHERE id = $1 AND status NOT IN ('complete', 'deleted', 'rejected')",
         )
         .bind(id)
@@ -582,18 +583,22 @@ impl SynthesisRepository {
         Ok(())
     }
 
-    /// Worker: put a `running` synthesis back to `pending`, because its job
-    /// went back to the queue without an answer from the model. Conditional: a
-    /// row the user deleted meanwhile stays deleted, so 0 rows is legitimate
-    /// (registered in `zero_row_writes.rs`).
+    /// Worker: put a synthesis in progress back to `pending`, because its job
+    /// goes back to the queue (the model could not answer, or the attempt
+    /// failed and another follows). Conditional: a row the user deleted
+    /// meanwhile stays deleted, so 0 rows is legitimate (registered in
+    /// `zero_row_writes.rs`).
     pub async fn mark_waiting<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
     ) -> Result<(), DbError> {
-        sqlx::query("UPDATE syntheses SET status = 'pending' WHERE id = $1 AND status = 'running'")
-            .bind(id)
-            .execute(executor)
-            .await?;
+        sqlx::query(
+            "UPDATE syntheses SET status = 'pending'
+             WHERE id = $1 AND status IN ('running', 'verifying')",
+        )
+        .bind(id)
+        .execute(executor)
+        .await?;
         Ok(())
     }
 

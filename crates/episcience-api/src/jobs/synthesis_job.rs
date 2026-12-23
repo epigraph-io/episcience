@@ -261,9 +261,10 @@ pub enum RunError {
     /// `failed: authority: …` and never retries it. Nothing was written for
     /// the refused stage.
     Authority(String),
-    /// Any other failure; the synthesis row was marked failed (best effort).
-    /// The worker retries it when [`JobError::should_retry`] says so (a
-    /// refusal is `PermanentFailure`, never retried).
+    /// Any other failure. The worker retries it when
+    /// [`JobError::should_retry`] says so (a refusal is `PermanentFailure`,
+    /// never retried) and the job has an attempt left: the synthesis row is
+    /// then back to `pending`; otherwise it was marked failed (best effort).
     Failed(JobError),
     /// The model could not serve any request (a usage limit, with its retry
     /// time, or an outage). The synthesis row is back to `pending` (best
@@ -335,10 +336,12 @@ impl SynthesisJobHandler {
     }
 
     /// Mark the synthesis failed and publish `synthesis.failed` (public
-    /// syntheses only), in one stage transaction; best effort. An authority
-    /// refusal writes nothing (the principal may not write the row). An
-    /// unavailable model is not a failure of the synthesis: its row goes back
-    /// to `pending`, with no event.
+    /// syntheses only), in one stage transaction; best effort. Only when this
+    /// attempt is the last: one the worker will retry ([`retry_follows`]) puts
+    /// the row back to `pending` with no event, so callers never see a failure
+    /// that a later attempt takes back. An authority refusal writes nothing
+    /// (the principal may not write the row). An unavailable model is not a
+    /// failure of the synthesis either: `pending`, no event.
     async fn fail(
         &self,
         session: &StageSession,
@@ -377,8 +380,19 @@ impl SynthesisJobHandler {
         }
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
         let failure_reason = e.to_string();
+        let job_err = synth_err_to_job_err(e);
         let written = async {
             let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+            if job_err.should_retry()
+                && retry_follows(&mut tx, synthesis_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return tx.commit().await;
+            }
             SynthesisRepository::mark_failed(&mut *tx, synthesis_id, &failure_reason)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -403,11 +417,25 @@ impl SynthesisJobHandler {
             tracing::warn!(
                 %synthesis_id,
                 error = %db_e,
-                "failed to mark synthesis failed; original error: {e}"
+                "failed to record the failed attempt; original error: {failure_reason}"
             );
         }
-        RunError::Failed(synth_err_to_job_err(e))
+        RunError::Failed(job_err)
     }
+}
+
+/// Whether the queue will take synthesis `id`'s job back for another attempt:
+/// the condition `episcience_queue_retry` puts on it (running, attempts left).
+/// The job's id is the synthesis'. No job row, or one that is not running,
+/// answers `false`: nothing will retry it.
+async fn retry_follows(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, bool>(
+        "SELECT state = 'running' AND attempts < max_attempts FROM synthesis_jobs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or(false))
 }
 
 /// Record on the synthesis row, in its own stage transaction, the LLM that
@@ -710,7 +738,8 @@ impl SynthesisJobHandler {
     /// written for that stage);
     /// [`RunError::Unavailable`] when the model could serve no request (the
     /// row goes back to `pending`, best effort);
-    /// [`RunError::Failed`] otherwise (the row is marked failed, best effort).
+    /// [`RunError::Failed`] otherwise (the row is marked failed, or put back
+    /// to `pending` when a retry follows; best effort).
     /// A panic in a stage is a failure like any other: its open transaction
     /// rolls back, the row is marked failed and the job ends without a retry,
     /// so one bad input cannot take the worker process down.
