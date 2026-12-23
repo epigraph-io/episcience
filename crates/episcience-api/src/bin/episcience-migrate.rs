@@ -19,13 +19,20 @@
 //!                                    countersignature written without one
 //!                                    (before 5037, by an older binary, or in
 //!                                    an e1e-undo window); idempotent
+//! episcience-migrate recompute-embeddings [--apply]
+//!                                    count the stored search vectors of the
+//!                                    complete syntheses; with --apply, embed
+//!                                    every narrative again and replace them
+//!                                    (reads the worker's embedder variables;
+//!                                    refuses the mock embedder)
 //! episcience-migrate fingerprint-sql print the exact fingerprint query that
 //!                                    adopt-baseline runs, as one self-contained
 //!                                    SELECT (no database, no environment)
 //! ```
 //!
 //! Every subcommand except `fingerprint-sql` reads ONLY
-//! `EPISCIENCE_MIGRATION_DATABASE_URL`, and refuses to start while
+//! `EPISCIENCE_MIGRATION_DATABASE_URL` (`recompute-embeddings` also reads the
+//! embedder variables), and refuses to start while
 //! `DATABASE_URL` is set: the runtime DSN and the migration DSN are different
 //! credentials, and a migrator that silently fell back to the runtime DSN is
 //! how a runtime credential ends up needing DDL rights. Every subcommand
@@ -42,7 +49,7 @@ use episcience_db::countersign_links;
 use episcience_db::ledger::{self, AdoptOutcome, MIGRATION_URL_VAR};
 
 const USAGE: &str =
-    "usage: episcience-migrate <run [--to <version>]|status|adopt-baseline|verify|backfill-signature-hashes|fingerprint-sql>\n\
+    "usage: episcience-migrate <run [--to <version>]|status|adopt-baseline|verify|backfill-signature-hashes|recompute-embeddings [--apply]|fingerprint-sql>\n\
     reads EPISCIENCE_MIGRATION_DATABASE_URL; refuses while DATABASE_URL is set";
 
 /// Resolve the migration DSN from an environment lookup.
@@ -66,6 +73,7 @@ enum Command {
     AdoptBaseline,
     Verify,
     BackfillSignatureHashes,
+    RecomputeEmbeddings { apply: bool },
     FingerprintSql,
 }
 
@@ -80,6 +88,10 @@ fn parse_command(args: &[String]) -> Result<Command, String> {
         [c] if c == "adopt-baseline" => Ok(Command::AdoptBaseline),
         [c] if c == "verify" => Ok(Command::Verify),
         [c] if c == "backfill-signature-hashes" => Ok(Command::BackfillSignatureHashes),
+        [c] if c == "recompute-embeddings" => Ok(Command::RecomputeEmbeddings { apply: false }),
+        [c, flag] if c == "recompute-embeddings" && flag == "--apply" => {
+            Ok(Command::RecomputeEmbeddings { apply: true })
+        }
         [c] if c == "fingerprint-sql" => Ok(Command::FingerprintSql),
         _ => Err(USAGE.to_string()),
     }
@@ -149,12 +161,13 @@ async fn real_main() -> i32 {
                 "episcience-migrate: backfill-signature-hashes filled {n} countersignature(s)"
             );
         }),
+        Command::RecomputeEmbeddings { apply } => recompute_embeddings(&mut conn, apply).await,
         Command::FingerprintSql => unreachable!("handled before connecting"),
         Command::Verify => ledger::verify(&mut conn).await.map(|()| {
             println!(
                 "episcience-migrate: verify OK (ledger complete and consistent; kernel ledger \
                  isolated; tenancy contract v1 holds; tenancy catalog matches the model; \
-                 countersignature links whole)"
+                 countersignature links whole; derived rows in their parents' pair)"
             );
         }),
     };
@@ -165,6 +178,35 @@ async fn real_main() -> i32 {
             1
         }
     }
+}
+
+async fn recompute_embeddings(
+    conn: &mut sqlx::PgConnection,
+    apply: bool,
+) -> Result<(), ledger::LedgerError> {
+    let embedder = episcience_api::providers::embedder_from_env();
+    if apply && embedder.is_mock() {
+        return Err(ledger::LedgerError::Refused(
+            "recompute-embeddings: only the mock embedder is configured; set \
+             EPISCIENCE_EMBED_MODE=openai and OPENAI_API_KEY, as for the worker"
+                .into(),
+        ));
+    }
+    let r = episcience_db::synthesis::reembed::recompute(
+        conn,
+        embedder.service.as_ref(),
+        &embedder.model,
+        apply,
+    )
+    .await?;
+    println!("complete syntheses: {}", r.found);
+    println!("stored vectors by model, before: {:?}", r.by_model);
+    if apply {
+        println!("recomputed under {}: {}", embedder.model, r.written);
+    } else {
+        println!("nothing written; pass --apply to recompute them");
+    }
+    Ok(())
 }
 
 async fn status(conn: &mut sqlx::PgConnection) -> Result<(), ledger::LedgerError> {
@@ -215,7 +257,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_six_subcommands_parse() {
+    fn only_the_seven_subcommands_parse() {
         let a = |s: &str| vec![s.to_string()];
         assert_eq!(parse_command(&a("run")), Ok(Command::Run(None)));
         assert_eq!(
@@ -234,6 +276,15 @@ mod tests {
             parse_command(&a("backfill-signature-hashes")),
             Ok(Command::BackfillSignatureHashes)
         );
+        assert_eq!(
+            parse_command(&a("recompute-embeddings")),
+            Ok(Command::RecomputeEmbeddings { apply: false })
+        );
+        assert_eq!(
+            parse_command(&["recompute-embeddings".into(), "--apply".into()]),
+            Ok(Command::RecomputeEmbeddings { apply: true })
+        );
+        assert!(parse_command(&["recompute-embeddings".into(), "--all".into()]).is_err());
         assert_eq!(
             parse_command(&a("fingerprint-sql")),
             Ok(Command::FingerprintSql)

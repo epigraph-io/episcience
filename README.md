@@ -42,12 +42,13 @@ EPISCIENCE_PORT=8091 \
 EPISCIENCE_WORKER_DATABASE_URL=postgres://episcience_worker:<password>@localhost/epigraph \
   cargo run --release -p episcience-api --bin episcience-worker &
 
-# 4. Run the MCP server on HTTP (EPISCIENCE_LISTEN) and reach it with an
-#    EpiGraph access token; tools act as the token's agent, and a stdio
-#    session can only list tools (see docs/intro/01-quickstart-extension.md)
+# 4. Run the MCP server on HTTP (EPISCIENCE_LISTEN) and mount it in the
+#    EpiGraph MCP gateway; tools act as the calling token's agent. Registered
+#    directly, the server only lists its tools
+#    (see docs/intro/01-quickstart-extension.md, Step 5)
 
-# 5. In Claude Code, call mcp__episcience__synthesize with query "test" and
-#    wait_for_completion true; then mcp__episcience__recall_synthesis with
+# 5. In Claude Code, call mcp__epigraph__synthesize with query "test" and
+#    wait_for_completion true; then mcp__epigraph__recall_synthesis with
 #    query "test" to read it back.
 ```
 

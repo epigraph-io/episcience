@@ -14,9 +14,7 @@ use episcience_db::{SynthesisEmbeddingsRepository, SynthesisRepository};
 use crate::mcp::errors::{internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
-
-const DEFAULT_RECALL_LIMIT: usize = 20;
-const DEFAULT_LIST_LIMIT: i64 = 100;
+use crate::routes::{syntheses, synthesis_search};
 
 // ─── recall_synthesis ────────────────────────────────────────────────────────
 
@@ -27,8 +25,8 @@ pub struct RecallSynthesisArgs {
     #[schemars(description = "Natural-language query for semantic search")]
     pub query: String,
 
-    /// Maximum number of hits. Default 20.
-    #[schemars(description = "Maximum number of hits (default 20)")]
+    /// Maximum number of hits. Default 20, at most 100.
+    #[schemars(description = "Maximum number of hits (default 20, at most 100)")]
     #[serde(default)]
     pub limit: Option<usize>,
 
@@ -71,7 +69,9 @@ pub async fn recall(
     let hits = SynthesisEmbeddingsRepository::search(
         &mut *conn,
         &embedding,
-        args.limit.unwrap_or(DEFAULT_RECALL_LIMIT),
+        args.limit
+            .unwrap_or_else(synthesis_search::default_limit)
+            .clamp(1, synthesis_search::MAX_LIMIT),
         args.min_score.unwrap_or(0.0),
         viewer,
         args.include_stale.unwrap_or(false),
@@ -130,8 +130,8 @@ pub async fn get(
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSynthesesArgs {
-    /// Maximum number of rows. Default 100.
-    #[schemars(description = "Maximum number of rows (default 100)")]
+    /// Maximum number of rows. Default 100, at most 500.
+    #[schemars(description = "Maximum number of rows (default 100, at most 500)")]
     #[serde(default)]
     pub limit: Option<i64>,
 
@@ -170,8 +170,10 @@ pub async fn list(
     let rows = SynthesisRepository::list_readable_by(
         &mut *conn,
         viewer,
-        args.limit.unwrap_or(DEFAULT_LIST_LIMIT),
-        args.offset.unwrap_or(0),
+        args.limit
+            .unwrap_or_else(syntheses::default_list_limit)
+            .clamp(1, syntheses::MAX_LIST_LIMIT),
+        args.offset.unwrap_or(0).max(0),
         args.include_stale.unwrap_or(false),
         args.skill_name.as_deref(),
     )

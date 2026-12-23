@@ -1,0 +1,33 @@
+name: Security audit
+
+# `cargo audit` on Cargo.lock, on every pull request and on `main`.
+#
+# Advisory, not a merge gate (`continue-on-error`): a newly published advisory
+# must not block an unrelated pull request, and the advisories listed as open
+# in docs/dependency-advisories.md have no compatible update. The step itself
+# still fails and names them; nothing is ignored. The blocking checks for
+# advisories already fixed are the floors in
+# crates/episcience-core/tests/dependency_security_floor.rs.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4.3.1
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2.8.1
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.22.1 --locked
+      - name: cargo audit
+        run: cargo audit

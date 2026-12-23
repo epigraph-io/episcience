@@ -1,4 +1,4 @@
-//! The definers of migration 5037, called on the REAL logins they are
+//! The definers of migrations 5037 and 5047, called on the REAL logins they are
 //! granted to: the worker login (`episcience_worker`, member of
 //! `episcience_queue`), the application login (`episcience_app`, member of
 //! `episcience_rw`) and the maintenance login (`episcience_maint`, member of
@@ -120,13 +120,13 @@ async fn public_claim(a: &PgPool, author: &Principal) -> Uuid {
 
 /// T-J0 (R-M2): on the worker login, `episcience_queue_claim` returns the one
 /// DUE queued job (with the job's principal, one more attempt) and marks it
-/// running; `retry` puts it back (never a second row); `finish` ends it; each
-/// refuses a job that is not running, an unknown state, and a retry past the
-/// attempt limit. Two workers claiming at once get different jobs without
+/// running; `defer` returns the attempt; `retry` puts it back (never a second row); `finish` ends it; each
+/// refuses a job that is not running under the caller's claim token, an unknown
+/// state, and a retry past the attempt limit. Two workers claiming at once get different jobs without
 /// waiting. Kills: `synthesis_jobs_bypass_update` dropped (the claim then
 /// updates nothing and returns no row), `SKIP LOCKED` removed (the second
 /// claim blocks and hits its lock timeout), the due-time filter removed, the
-/// running-state check of finish or retry removed, a retry that inserts.
+/// claim-token check of finish or retry removed, a retry that inserts.
 #[tokio::test]
 async fn the_queue_claims_retries_and_finishes_jobs_on_the_worker_login() {
     let db = TestDb::fresh().await;
@@ -143,28 +143,46 @@ async fn the_queue_claims_retries_and_finishes_jobs_on_the_worker_login() {
     let worker = login_pool(&db, WORKER_LOGIN).await;
     let mut w = worker.acquire().await.unwrap();
     assert_unprivileged(&mut w).await;
-    let claim = "SELECT job_id, synthesis_id, principal_id, attempts FROM public.episcience_queue_claim($1)";
-    let got: Vec<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(claim)
+    let claim = "SELECT job_id, synthesis_id, principal_id, attempts, claim_token \
+                   FROM public.episcience_queue_claim($1, interval '10 minutes')";
+    type Claimed = (Uuid, Uuid, Uuid, i32, Uuid);
+    let token = |c: &[Claimed], attempts: i32, what: &str| {
+        assert_eq!(c.len(), 1, "{what}: {c:?}");
+        assert_eq!(
+            (c[0].0, c[0].1, c[0].2, c[0].3),
+            (due, due, h1.agent, attempts),
+            "{what}"
+        );
+        c[0].4
+    };
+    let got: Vec<Claimed> = sqlx::query_as(claim)
         .bind("w1")
         .fetch_all(&mut *w)
         .await
         .expect("claim");
-    assert_eq!(got, vec![(due, due, h1.agent, 1)], "the one due job");
+    let t1 = token(&got, 1, "the one due job");
     assert_eq!(job_state(a, due).await.0, "running");
-    let none: Vec<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(claim)
+    let none: Vec<Claimed> = sqlx::query_as(claim)
         .bind("w1")
         .fetch_all(&mut *w)
         .await
         .unwrap();
     assert!(none.is_empty(), "nothing else is due: {none:?}");
 
-    let r = sqlx::query("SELECT public.episcience_queue_claim('')")
-        .execute(&mut *w)
-        .await;
-    assert_eq!(err(&r).0, "22004", "a worker name is required");
+    for (args, want) in [
+        ("'', interval '1 minute'", "22004"),
+        ("'w1', interval '0'", "22023"),
+        ("'w1', NULL", "22023"),
+    ] {
+        let r = sqlx::query(&format!("SELECT public.episcience_queue_claim({args})"))
+            .execute(&mut *w)
+            .await;
+        assert_eq!(err(&r).0, want, "claim({args})");
+    }
 
-    sqlx::query("SELECT public.episcience_queue_retry($1, interval '0', 'transient')")
+    sqlx::query("SELECT public.episcience_queue_retry($1, $2, interval '0', 'transient')")
         .bind(due)
+        .bind(t1)
         .execute(&mut *w)
         .await
         .expect("retry a running job");
@@ -172,45 +190,87 @@ async fn the_queue_claims_retries_and_finishes_jobs_on_the_worker_login() {
         job_state(a, due).await,
         ("queued".to_string(), 1, Some("transient".to_string()))
     );
-    let again: Vec<(Uuid, Uuid, Uuid, i32)> = sqlx::query_as(claim)
+    let again: Vec<Claimed> = sqlx::query_as(claim)
         .bind("w1")
         .fetch_all(&mut *w)
         .await
         .unwrap();
-    assert_eq!(again, vec![(due, due, h1.agent, 2)], "claimed again");
+    let t2 = token(&again, 2, "claimed again");
+    assert_ne!(t1, t2, "each claim has its own token");
+
+    // Defer: back to queued, later, with the attempt of that claim returned.
+    sqlx::query("SELECT public.episcience_queue_defer($1, $2, interval '1 hour', 'usage limit')")
+        .bind(due)
+        .bind(t2)
+        .execute(&mut *w)
+        .await
+        .expect("defer a running job");
+    assert_eq!(
+        job_state(a, due).await,
+        ("queued".to_string(), 1, Some("usage limit".to_string()))
+    );
+    let r = sqlx::query("SELECT public.episcience_queue_defer($1, $2, interval '0', NULL)")
+        .bind(due)
+        .bind(t2)
+        .execute(&mut *w)
+        .await;
+    assert_eq!(err(&r).0, "QC001", "a queued job cannot be deferred");
+    let early: Vec<Claimed> = sqlx::query_as(claim)
+        .bind("w1")
+        .fetch_all(&mut *w)
+        .await
+        .unwrap();
+    assert!(early.is_empty(), "not due before the delay: {early:?}");
+    sqlx::query(
+        "UPDATE synthesis_jobs SET scheduled_at = now() - interval '1 minute' WHERE id = $1",
+    )
+    .bind(due)
+    .execute(a)
+    .await
+    .unwrap();
+    let again: Vec<Claimed> = sqlx::query_as(claim)
+        .bind("w1")
+        .fetch_all(&mut *w)
+        .await
+        .unwrap();
+    let t3 = token(&again, 2, "the same attempt again");
 
     for (job, state, want) in [
         (due, "queued", "22023"),
-        (later, "failed", "55000"),
-        (done, "complete", "55000"),
+        (later, "failed", "QC001"),
+        (done, "complete", "QC001"),
     ] {
-        let r = sqlx::query("SELECT public.episcience_queue_finish($1, $2, NULL)")
+        let r = sqlx::query("SELECT public.episcience_queue_finish($1, $2, $3, NULL)")
             .bind(job)
+            .bind(t3)
             .bind(state)
             .execute(&mut *w)
             .await;
         assert_eq!(err(&r).0, want, "finish({state}) of {job}");
     }
-    let r = sqlx::query("SELECT public.episcience_queue_retry($1, interval '0', NULL)")
+    let r = sqlx::query("SELECT public.episcience_queue_retry($1, $2, interval '0', NULL)")
         .bind(later)
+        .bind(t3)
         .execute(&mut *w)
         .await;
-    assert_eq!(err(&r).0, "55000", "a queued job cannot be retried");
+    assert_eq!(err(&r).0, "QC001", "a queued job cannot be retried");
 
     sqlx::query("UPDATE synthesis_jobs SET max_attempts = 2 WHERE id = $1")
         .bind(due)
         .execute(a)
         .await
         .unwrap();
-    let r = sqlx::query("SELECT public.episcience_queue_retry($1, interval '0', NULL)")
+    let r = sqlx::query("SELECT public.episcience_queue_retry($1, $2, interval '0', NULL)")
         .bind(due)
+        .bind(t3)
         .execute(&mut *w)
         .await;
     let (code, msg) = err(&r);
     assert_eq!(code, "55000");
     assert!(msg.contains("used all its attempts"), "{msg}");
-    sqlx::query("SELECT public.episcience_queue_finish($1, 'failed', 'expired')")
+    sqlx::query("SELECT public.episcience_queue_finish($1, $2, 'failed', 'expired')")
         .bind(due)
+        .bind(t3)
         .execute(&mut *w)
         .await
         .expect("finish a running job");
@@ -240,24 +300,549 @@ async fn the_queue_claims_retries_and_finishes_jobs_on_the_worker_login() {
     admin_job(a, s1, h1.agent, "queued", "-2 minutes").await;
     admin_job(a, s2, h1.agent, "queued", "-1 minute").await;
     let mut t1 = worker.begin().await.unwrap();
-    let first: Uuid = sqlx::query_scalar("SELECT job_id FROM public.episcience_queue_claim('w1')")
-        .fetch_one(&mut *t1)
-        .await
-        .unwrap();
+    let first: Uuid = sqlx::query_scalar(
+        "SELECT job_id FROM public.episcience_queue_claim('w1', interval '1 minute')",
+    )
+    .fetch_one(&mut *t1)
+    .await
+    .unwrap();
     let mut t2 = worker.begin().await.unwrap();
     sqlx::query("SET LOCAL lock_timeout = '2s'")
         .execute(&mut *t2)
         .await
         .unwrap();
-    let second: Vec<Uuid> =
-        sqlx::query_scalar("SELECT job_id FROM public.episcience_queue_claim('w2')")
-            .fetch_all(&mut *t2)
-            .await
-            .expect("the second claim does not wait for the first");
+    let second: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT job_id FROM public.episcience_queue_claim('w2', interval '1 minute')",
+    )
+    .fetch_all(&mut *t2)
+    .await
+    .expect("the second claim does not wait for the first");
     assert_eq!(first, s1, "the earliest due job first");
     assert_eq!(second, vec![s2], "the other worker takes the next job");
     t2.rollback().await.unwrap();
     t1.rollback().await.unwrap();
+}
+
+// ─── T-J10: leases, turns and prerequisites (5047) ──────────────────────────
+
+/// One claim on `pool` with a lease of 10 minutes: `(job, attempts, token)`.
+async fn claim_next(pool: &PgPool) -> Option<(Uuid, i32, Uuid)> {
+    sqlx::query_as(
+        "SELECT job_id, attempts, claim_token \
+           FROM public.episcience_queue_claim('w', interval '10 minutes')",
+    )
+    .fetch_optional(pool)
+    .await
+    .expect("claim")
+}
+
+/// End `job` under `token` in `state`.
+async fn finish(pool: &PgPool, job: Uuid, token: Uuid, state: &str, error: Option<&str>) {
+    sqlx::query("SELECT public.episcience_queue_finish($1, $2, $3, $4)")
+        .bind(job)
+        .bind(token)
+        .bind(state)
+        .bind(error)
+        .execute(pool)
+        .await
+        .expect("finish");
+}
+
+async fn set_job(a: &PgPool, job: Uuid, set: &str) {
+    let n = sqlx::query(&format!("UPDATE synthesis_jobs SET {set} WHERE id = $1"))
+        .bind(job)
+        .execute(a)
+        .await
+        .expect("set job")
+        .rows_affected();
+    assert_eq!(n, 1);
+}
+
+async fn synthesis_end(a: &PgPool, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(a)
+        .await
+        .unwrap()
+}
+
+/// A running job is claimed again once its lease is out, and only then, with a
+/// new token; the earlier token then renews, finishes, retries and defers
+/// nothing. A renewed lease keeps the job. A job that is `running` with no
+/// lease (claimed before 5047) counts from `started_at`. Kills: the claim
+/// never taking a job past its lease, the claim ignoring the lease, a token
+/// ignored by any of the four calls, a renew that does not move the lease.
+#[tokio::test]
+async fn a_job_past_its_lease_is_claimed_again_and_the_old_claim_is_refused() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let s = admin_synthesis(a, h1.agent, "running", "group", h1.personal_group, None).await;
+    admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+
+    let (_, _, old) = claim_next(&w).await.expect("claimed");
+    assert_eq!(claim_next(&w).await, None, "the lease holds the job");
+    set_job(a, s, "lease_expires_at = now() + interval '1 second'").await;
+    sqlx::query("SELECT public.episcience_queue_renew($1, $2, interval '10 minutes')")
+        .bind(s)
+        .bind(old)
+        .execute(&w)
+        .await
+        .expect("renew");
+    let left: bool = sqlx::query_scalar(
+        "SELECT lease_expires_at > now() + interval '9 minutes' FROM synthesis_jobs WHERE id = $1",
+    )
+    .bind(s)
+    .fetch_one(a)
+    .await
+    .unwrap();
+    assert!(left, "the lease is ten minutes from the renewal");
+
+    set_job(a, s, "lease_expires_at = now() - interval '1 second'").await;
+    let (job, attempts, new) = claim_next(&w).await.expect("claimed again");
+    assert_eq!((job, attempts), (s, 2));
+    assert_ne!(old, new);
+    for call in [
+        "episcience_queue_renew($1, $2, interval '1 hour')",
+        "episcience_queue_finish($1, $2, 'complete', NULL)",
+        "episcience_queue_finish($1, $2, 'failed', 'late')",
+        "episcience_queue_retry($1, $2, interval '0', 'late')",
+        "episcience_queue_defer($1, $2, interval '0', 'late')",
+        "episcience_queue_hold($1, $2)",
+    ] {
+        let r = sqlx::query(&format!("SELECT public.{call}"))
+            .bind(s)
+            .bind(old)
+            .execute(&w)
+            .await;
+        assert_eq!(err(&r).0, "QC001", "{call}");
+    }
+    assert_eq!(job_state(a, s).await, ("running".to_string(), 2, None));
+    assert_eq!(synthesis_end(a, s).await.0, "running");
+    // The holder's transaction keeps the job from every other claim.
+    let mut held = w.begin().await.unwrap();
+    sqlx::query("SELECT public.episcience_queue_hold($1, $2)")
+        .bind(s)
+        .bind(new)
+        .execute(&mut *held)
+        .await
+        .expect("still this claim's");
+    assert_locked(a, s).await;
+    held.rollback().await.unwrap();
+    finish(&w, s, new, "complete", None).await;
+    assert_eq!(job_state(a, s).await.0, "complete");
+
+    let legacy = admin_synthesis(a, h1.agent, "running", "group", h1.personal_group, None).await;
+    admin_job(a, legacy, h1.agent, "running", "-1 hour").await;
+    set_job(a, legacy, "attempts = 1, started_at = now()").await;
+    assert_eq!(claim_next(&w).await, None, "started just now");
+    set_job(a, legacy, "started_at = now() - interval '11 minutes'").await;
+    let (job, attempts, _) = claim_next(&w).await.expect("the old running job");
+    assert_eq!((job, attempts), (legacy, 2));
+}
+
+/// Nobody else can lock the job row now.
+async fn assert_locked(a: &PgPool, id: Uuid) {
+    let r = sqlx::query("SELECT 1 FROM synthesis_jobs WHERE id = $1 FOR UPDATE NOWAIT")
+        .bind(id)
+        .execute(a)
+        .await;
+    assert_eq!(err(&r).0, "55P03", "the job row is locked");
+}
+
+/// A job cut off on its LAST attempt is not run again: the next claim call
+/// ends it `failed` and its synthesis with it; when the synthesis had already
+/// reached its end, only the job's end was lost and it ends `complete`. One
+/// still inside its lease is left alone. Kills: the clean-up dropped, its
+/// lease condition dropped, the synthesis left `running`, a finished synthesis
+/// overwritten.
+#[tokio::test]
+async fn a_job_cut_off_on_its_last_attempt_ends_with_its_synthesis() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let g = h1.personal_group;
+    let mut ids = vec![];
+    for (status, lease) in [
+        ("running", "-1 second"),
+        ("complete", "-1 second"),
+        ("running", "5 minutes"),
+        ("verifying", "-1 second"),
+    ] {
+        let s = admin_synthesis(a, h1.agent, status, "group", g, None).await;
+        admin_job(a, s, h1.agent, "running", "-1 hour").await;
+        set_job(
+            a,
+            s,
+            &format!("attempts = max_attempts, lease_expires_at = now() + interval '{lease}'"),
+        )
+        .await;
+        ids.push(s);
+    }
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    assert_eq!(claim_next(&w).await, None, "none of them runs again");
+    let (state, attempts, error) = job_state(a, ids[0]).await;
+    assert_eq!((state.as_str(), attempts), ("failed", 3));
+    assert!(error.unwrap_or_default().contains("lease"));
+    let (status, reason) = synthesis_end(a, ids[0]).await;
+    assert_eq!(status, "failed");
+    assert!(reason.unwrap_or_default().contains("last attempt"));
+    assert_eq!(job_state(a, ids[1]).await.0, "complete");
+    assert_eq!(
+        synthesis_end(a, ids[1]).await,
+        ("complete".to_string(), None)
+    );
+    assert_eq!(job_state(a, ids[2]).await.0, "running");
+    assert_eq!(synthesis_end(a, ids[2]).await.0, "running");
+    assert_eq!(synthesis_end(a, ids[3]).await.0, "failed");
+    // The claim marked the two it ended, and only those, for their events.
+    let mut taken = std::collections::BTreeSet::new();
+    while let Some(id) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT synthesis_id FROM public.episcience_queue_take_failure()",
+    )
+    .fetch_optional(&w)
+    .await
+    .unwrap()
+    {
+        assert!(taken.insert(id), "taken once");
+    }
+    assert_eq!(taken, [ids[0], ids[3]].into());
+}
+
+/// A job finished `failed` marks its synthesis failed, with a reason that
+/// never carries the job's error text; a synthesis that reached its own end
+/// keeps it, and a job finished `complete` changes no synthesis. Kills: the
+/// synthesis left `pending`, a finished one overwritten, the raw error shown.
+#[tokio::test]
+async fn a_failed_job_marks_an_unfinished_synthesis_failed() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    let ended = Some("the job ended before the synthesis was finished");
+    for (before, state, error, after, reason) in [
+        (
+            "pending",
+            "failed",
+            Some("expired"),
+            "failed",
+            Some("expired: the job was more than 24 hours old"),
+        ),
+        ("pending", "failed", Some("authority: raw"), "failed", ended),
+        ("running", "failed", None, "failed", ended),
+        ("verifying", "failed", None, "failed", ended),
+        ("complete", "failed", Some("late"), "complete", None),
+        ("rejected", "failed", Some("late"), "rejected", None),
+        ("running", "complete", None, "running", None),
+    ] {
+        let s = admin_synthesis(a, h1.agent, before, "group", h1.personal_group, None).await;
+        admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+        let (job, _, token) = claim_next(&w).await.expect("claimed");
+        assert_eq!(job, s);
+        finish(&w, s, token, state, error).await;
+        assert_eq!(
+            synthesis_end(a, s).await,
+            (after.to_string(), reason.map(str::to_string)),
+            "{before} after {state} ({error:?})"
+        );
+    }
+}
+
+/// A synthesis the queue marked failed is handed out for its event once, and
+/// again when the transaction that took it did not commit. One that had
+/// reached its own end is never handed out. Kills: the mark set whether or not
+/// the synthesis was marked, the mark not cleared.
+#[tokio::test]
+async fn a_failure_the_queue_recorded_is_taken_once() {
+    const TAKE: &str = "SELECT synthesis_id, principal_id, failure_reason \
+                          FROM public.episcience_queue_take_failure()";
+    type Taken = Option<(Uuid, Option<Uuid>, Option<String>)>;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    for (before, state) in [
+        ("pending", "failed"),
+        ("failed", "failed"),
+        ("rejected", "failed"),
+        ("running", "complete"),
+    ] {
+        let s = admin_synthesis(a, h1.agent, before, "group", h1.personal_group, None).await;
+        admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+        let (_, _, token) = claim_next(&w).await.expect("claimed");
+        finish(&w, s, token, state, Some("raw")).await;
+        let want = (before == "pending").then(|| {
+            (
+                s,
+                Some(h1.agent),
+                Some("the job ended before the synthesis was finished".to_string()),
+            )
+        });
+        let mut tx = w.begin().await.unwrap();
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&mut *tx).await.unwrap();
+        assert_eq!(taken, want, "{before}");
+        tx.rollback().await.unwrap();
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&w).await.unwrap();
+        assert_eq!(taken, want, "{before}: not taken before the commit");
+        let taken: Taken = sqlx::query_as(TAKE).fetch_optional(&w).await.unwrap();
+        assert_eq!(taken, None, "{before}: once");
+    }
+}
+
+/// The 5047 undo sends a job left `running` back to the queue: the 5037 claim
+/// it restores never takes a `running` one. Kills: the reset dropped.
+#[tokio::test]
+async fn the_5047_undo_puts_running_jobs_back() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let s = admin_synthesis(a, h1.agent, "running", "group", h1.personal_group, None).await;
+    admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    assert_eq!(claim_next(&w).await.expect("claimed").0, s);
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5050-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5050 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5048-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5048 is undone next");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5047-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5047-undo");
+    let claimed: Option<Uuid> =
+        sqlx::query_scalar("SELECT job_id FROM public.episcience_queue_claim('old')")
+            .fetch_optional(&w)
+            .await
+            .unwrap();
+    assert_eq!(claimed, Some(s));
+}
+
+/// A PUBLIC synthesis whose prerequisite stopped being public is narrowed as it
+/// is marked failed (5035's publish rule), its job row with it, on both ways a
+/// job ends `failed`. And a synthesis whose row cannot be updated at all stops
+/// neither its own job's end nor the queue: the job still ends, and the next
+/// principal's job is handed out. Kills: the per-row sub-block removed from the
+/// clean-up (every claim would raise) or from the finish (the job would stay
+/// `running`).
+#[tokio::test]
+async fn a_synthesis_that_cannot_be_marked_failed_does_not_stop_the_queue() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let h2 = principal(a, "h2").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    sqlx::raw_sql(
+        "CREATE TABLE public.test_blocked (id uuid);
+         GRANT SELECT ON public.test_blocked TO PUBLIC;
+         CREATE FUNCTION public.test_block() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF EXISTS (SELECT 1 FROM public.test_blocked b WHERE b.id = NEW.id) THEN
+                 RAISE EXCEPTION 'test: this row cannot be updated';
+             END IF;
+             RETURN NEW;
+         END $$;
+         CREATE TRIGGER test_block BEFORE UPDATE ON public.syntheses
+             FOR EACH ROW EXECUTE FUNCTION public.test_block();",
+    )
+    .execute(a)
+    .await
+    .expect("a row that cannot be updated");
+
+    for blocked in [false, true] {
+        for cut_off in [false, true] {
+            let what = format!("blocked {blocked}, cut off {cut_off}");
+            let pre =
+                admin_synthesis(a, h1.agent, "complete", "public", h1.personal_group, None).await;
+            let s = Uuid::now_v7();
+            episcience_db::SynthesisRepository::create_pending(
+                a,
+                s,
+                "narrowed input",
+                h1.agent,
+                None,
+                &[pre],
+                "p",
+                "m",
+                episcience_core::Ownership::new(
+                    h1.personal_group,
+                    episcience_core::Visibility::Public,
+                ),
+            )
+            .await
+            .unwrap();
+            admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+            let (job, _, token) = claim_next(&w).await.expect("claimed");
+            assert_eq!(job, s, "{what}");
+            sqlx::query("UPDATE syntheses SET visibility = 'group' WHERE id = $1")
+                .bind(pre)
+                .execute(a)
+                .await
+                .expect("narrow the prerequisite");
+            if blocked {
+                sqlx::query("INSERT INTO public.test_blocked VALUES ($1)")
+                    .bind(s)
+                    .execute(a)
+                    .await
+                    .unwrap();
+            }
+            let next =
+                admin_synthesis(a, h2.agent, "pending", "group", h2.personal_group, None).await;
+            admin_job(a, next, h2.agent, "queued", "-1 minute").await;
+            if cut_off {
+                set_job(
+                    a,
+                    s,
+                    "attempts = max_attempts, lease_expires_at = now() - interval '1 second'",
+                )
+                .await;
+            } else {
+                finish(&w, s, token, "failed", Some("x")).await;
+            }
+            let (job, _, token) = claim_next(&w).await.expect("the queue goes on");
+            assert_eq!(job, next, "{what}");
+            finish(&w, next, token, "complete", None).await;
+            assert_eq!(job_state(a, s).await.0, "failed", "{what}");
+            let (status, vis, job_vis): (String, String, String) = sqlx::query_as(
+                "SELECT s.status, s.visibility, j.visibility \
+                   FROM syntheses s JOIN synthesis_jobs j ON j.id = s.id WHERE s.id = $1",
+            )
+            .bind(s)
+            .fetch_one(a)
+            .await
+            .unwrap();
+            let want = if blocked {
+                ("pending", "public", "public")
+            } else {
+                ("failed", "group", "group")
+            };
+            assert_eq!((&*status, &*vis, &*job_vis), want, "{what}");
+        }
+    }
+}
+
+/// The claim takes principals in turn: with three jobs of A due before the one
+/// of B, B's runs second, and a retried or deferred job of A keeps the turn A
+/// used. Kills: the claim ordered by due time alone, the turn given back by a
+/// retry or a defer.
+#[tokio::test]
+async fn the_claim_takes_principals_in_turn() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let pa = principal(a, "a").await;
+    let pb = principal(a, "b").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    let mk = |p: Principal, due: &'static str| async move {
+        let s = admin_synthesis(a, p.agent, "pending", "group", p.personal_group, None).await;
+        admin_job(a, s, p.agent, "queued", due).await;
+        s
+    };
+    let a1 = mk(pa, "-9 minutes").await;
+    let a2 = mk(pa, "-8 minutes").await;
+    let a3 = mk(pa, "-7 minutes").await;
+    let b1 = mk(pb, "-1 minute").await;
+    let b2 = mk(pb, "-30 seconds").await;
+
+    let (j, _, t) = claim_next(&w).await.unwrap();
+    assert_eq!(j, a1, "nobody has had a turn: the earliest due");
+    // Put back at once, twice due first, and A has still had its turn.
+    sqlx::query("SELECT public.episcience_queue_retry($1, $2, interval '0', 'x')")
+        .bind(a1)
+        .bind(t)
+        .execute(&w)
+        .await
+        .unwrap();
+    set_job(a, a1, "scheduled_at = now() - interval '1 hour'").await;
+    let (j, _, t) = claim_next(&w).await.unwrap();
+    assert_eq!(j, b1, "B's turn, behind A's backlog");
+    sqlx::query("SELECT public.episcience_queue_defer($1, $2, interval '0', 'x')")
+        .bind(b1)
+        .bind(t)
+        .execute(&w)
+        .await
+        .unwrap();
+    set_job(a, b1, "scheduled_at = now() - interval '2 hours'").await;
+    let mut order = vec![];
+    for _ in 0..5 {
+        order.push(claim_next(&w).await.expect("due").0);
+    }
+    assert_eq!(
+        order,
+        vec![a1, b1, a2, b2, a3],
+        "in turn, then what is left"
+    );
+}
+
+/// A job is not claimed while a prerequisite of its synthesis has an open job
+/// (queued, put back by a defer, or running), and is once that job ended,
+/// `failed` included. Past the 24-hour age cap it is claimed regardless, so
+/// that the worker can end it. Kills: the hold dropped, the hold reading the
+/// prerequisite's status (a deferred one is `failed` between two tries), a
+/// failed prerequisite holding for good, a held job that never expires.
+#[tokio::test]
+async fn a_job_waits_for_its_prerequisites_jobs() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let g = h1.personal_group;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    let pre = admin_synthesis(a, h1.agent, "pending", "group", g, None).await;
+    admin_job(a, pre, h1.agent, "queued", "1 hour").await;
+    let s = Uuid::now_v7();
+    episcience_db::SynthesisRepository::create_pending(
+        a,
+        s,
+        "the next step",
+        h1.agent,
+        None,
+        &[pre],
+        "p",
+        "m",
+        episcience_core::Ownership::new(g, episcience_core::Visibility::Group),
+    )
+    .await
+    .expect("a synthesis with a prerequisite");
+    admin_job(a, s, h1.agent, "queued", "-1 hour").await;
+
+    assert_eq!(claim_next(&w).await, None, "the prerequisite is queued");
+    set_job(a, pre, "scheduled_at = now()").await;
+    let (j, _, t) = claim_next(&w).await.unwrap();
+    assert_eq!(j, pre);
+    assert_eq!(claim_next(&w).await, None, "the prerequisite is running");
+    sqlx::query("UPDATE syntheses SET status = 'failed' WHERE id = $1")
+        .bind(pre)
+        .execute(a)
+        .await
+        .unwrap();
+    sqlx::query("SELECT public.episcience_queue_defer($1, $2, interval '1 hour', 'limit')")
+        .bind(pre)
+        .bind(t)
+        .execute(&w)
+        .await
+        .unwrap();
+    assert_eq!(claim_next(&w).await, None, "the prerequisite is deferred");
+
+    set_job(a, s, "created_at = now() - interval '24 hours 6 minutes'").await;
+    let (j, _, t) = claim_next(&w).await.expect("past the age cap");
+    assert_eq!(j, s);
+    sqlx::query("SELECT public.episcience_queue_retry($1, $2, interval '0', 'x')")
+        .bind(s)
+        .bind(t)
+        .execute(&w)
+        .await
+        .unwrap();
+    set_job(a, s, "created_at = now()").await;
+    assert_eq!(claim_next(&w).await, None, "held again");
+
+    set_job(a, pre, "scheduled_at = now()").await;
+    let (j, _, t) = claim_next(&w).await.unwrap();
+    assert_eq!(j, pre);
+    finish(&w, pre, t, "failed", Some("x")).await;
+    let (j, _, _) = claim_next(&w).await.expect("released");
+    assert_eq!(j, s);
 }
 
 // ─── T-J3: who may execute what ─────────────────────────────────────────────
@@ -275,20 +860,33 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
     let db = TestDb::fresh().await;
     let a = &db.admin;
     // (signature, which of app / worker / maint may execute it)
-    let expected: [(&str, [bool; 3]); 9] = [
+    let expected: [(&str, [bool; 3]); 13] = [
         (
             "episcience_members_all_public(text,uuid)",
             [true, true, false],
         ),
-        ("episcience_queue_claim(text)", [false, true, false]),
         (
-            "episcience_queue_finish(uuid,text,text)",
+            "episcience_queue_claim(text,interval)",
             [false, true, false],
         ),
         (
-            "episcience_queue_retry(uuid,interval,text)",
+            "episcience_queue_renew(uuid,uuid,interval)",
             [false, true, false],
         ),
+        (
+            "episcience_queue_finish(uuid,uuid,text,text)",
+            [false, true, false],
+        ),
+        (
+            "episcience_queue_retry(uuid,uuid,interval,text)",
+            [false, true, false],
+        ),
+        (
+            "episcience_queue_defer(uuid,uuid,interval,text)",
+            [false, true, false],
+        ),
+        ("episcience_queue_hold(uuid,uuid)", [false, true, false]),
+        ("episcience_queue_take_failure()", [false, true, false]),
         (
             "episcience_owner_worklist(text,integer)",
             [false, true, false],
@@ -328,7 +926,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
     for (pool, sql, who) in [
         (
             &app,
-            "SELECT * FROM public.episcience_queue_claim('x')",
+            "SELECT * FROM public.episcience_queue_claim('x', interval '1 minute')",
             "app",
         ),
         (
@@ -343,7 +941,7 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
         ),
         (
             &maint,
-            "SELECT * FROM public.episcience_queue_claim('x')",
+            "SELECT * FROM public.episcience_queue_claim('x', interval '1 minute')",
             "maint",
         ),
         (

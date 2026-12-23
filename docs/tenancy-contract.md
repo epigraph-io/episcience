@@ -15,7 +15,7 @@ Nothing outside the list may be referenced; everything on it is asserted.
 | Boot probe (`episcience_db::tenancy_contract::probe`) | the server and the MCP binary, right after connecting and before serving | the process exits non-zero, listing every failed item |
 | `episcience-migrate verify` | the function above plus ledger consistency | non-zero exit (the deploy guard) |
 | CI (`kernel_contract` tests) | all of the above against the schema the **pinned** kernel rev builds, plus a negative case per item except C1 (see the residuals register) | red build |
-| Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the same suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
+| Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the whole test suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
 
 The preamble and `verify` fail with `kernel contract v1: <item> failed: …`; the
 boot probe fails with `tenancy contract v1 probe failed: <item>: expected …`
@@ -150,7 +150,7 @@ and bound to the calling principal, never consulted for access.
 | Class | Tables | Pair |
 |---|---|---|
 | ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
-| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation) |
+| DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation). The insert guard reads the parent `FOR SHARE` (5045, 5050), so an insert and a change of the parent wait for each other. A refinement is a ROOT: its insert waits for the parent synthesis the same way, but a later narrowing of the parent is not carried to it; the next maintenance sweep (or its next status change) narrows it |
 | CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only. That `attach_figure` and its upload take a public claim only from a caller who may write the claim's owner group is a rule of the application (`figures.rs::refuse_another_teams_public_claim`), not of the database |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |
 
@@ -242,7 +242,8 @@ default privileges are revoked first):
 
 `episcience_queue` and `episcience_maint_ops` hold no table privilege: their
 whole authority is EXECUTE on the maintenance-owned definers. The closed
-definer set (owner `epigraph_maintenance`, `search_path` pinned, EXECUTE
+definer set (owner `epigraph_maintenance`, `search_path` pinned, `lock_timeout`
+set only where the table says so, EXECUTE
 revoked from PUBLIC and granted to exactly one role):
 
 | Definer | Migration | EXECUTE | Does |
@@ -250,11 +251,14 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_maint_backfill_owners`, `episcience_maint_backfill_reverse` | 5034 | `episcience_maint_ops` | the one-shot legacy re-own and its manifest-bound reverse |
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
-| `episcience_queue_claim`, `_finish`, `_retry` | 5037 | `episcience_queue` | take the next due job (`SKIP LOCKED`); `running -> complete / failed`; `running -> queued` later, within the attempt limit; never a second job row |
+| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
+| `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
+| `episcience_queue_take_failure` | 5047 | `episcience_queue` | hands out one synthesis that the claim or the finish marked failed (its id, the job's principal and workflow run, the reason), once, for its `synthesis.failed` event |
+| `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
-| `episcience_maint_sweep_narrowed` | 5037 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest |
+| `episcience_maint_sweep_narrowed` | 5037, 5050 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it) |
 | `episcience_maint_unpublishable_public` | 5039 | `episcience_maint_ops` | every public synthesis or sample that is not publishable (ids only), by the sweep's own helpers: right after a sweep, exactly the rows it could not narrow. `episcience-maint tick` exits 3 while any remains, so the maintenance unit fails and alerts on every run until an operator acts |
 
 Each countersignature stores the hash of its own signature (the link the next
@@ -274,7 +278,8 @@ parity), or may write no group; each stage's writes run in their own
 transaction stamped as that principal, after re-resolving it and checking the
 synthesis' owner group is still writable; an authority refusal ends the job
 `failed: authority` and is never retried. The queue moves only through the
-5037 definers, and no job row is created for an existing synthesis: the
+5037 and 5047 definers, the write that records a run's failure holds the job's
+claim (`episcience_queue_hold`), and no job row is created for an existing synthesis: the
 stage-6 retries and the staleness rechecks come from the owner worklist, each
 item stamped as its own principal. Kernel PROV edges (the five planned
 predicate / target shapes only) and their events are written in process on
@@ -297,12 +302,13 @@ exact USING and WITH CHECK of every policy's class) principal guards or the sign
 from the above, that holds a row owned by the world or seed sentinel, or
 whose countersignature links are not whole (a row without its link hash, a
 stored hash that is not the hash of its signature, a link to a hash no
-countersignature of the same claim carries), listing every finding.
+countersignature of the same claim carries), or that holds a derived row
+whose pair is not its parent's, listing every finding.
 `episcience-migrate backfill-signature-hashes` fills the link hashes an older
 writer left out (rows written before 5037, by the previous binary while it
 still runs, or in an `e1e-undo` window); it runs as the migration owner
 because the hash is computed outside SQL.
-5036 to 5045 set a transaction-local lock timeout: on a busy table they give
+5036 to 5050 set a transaction-local lock timeout: on a busy table they give
 up (nothing applied) instead of queueing the service behind them; re-run. Ratchets R1-R5
 (`crates/episcience-db/tests/{tenancy_coverage,owner_scoped_writes,policy_arms,privilege_matrix,definers}.rs`)
 pin the same model from the tests' side; a future EpiScience table must be
@@ -392,8 +398,10 @@ function `create_shared_evidence_factor()` (from the hand-applied
 migration lint's only kernel-object allowlist entry, admitted at that version
 only. With it the kernel no longer derives `shared_evidence` factors from
 `analysis --provides_evidence--> claim` edges (residuals register); its
-compensating undo, on an explicit decision only, is
-`docs/runbooks/5040-undo.sql`.
+undo, on an explicit decision only, is `docs/runbooks/5040-undo.sql`. The undo
+only un-records 5040 and leaves the trigger off: kernel migration 217 took the
+application role's INSERT on `factors`, so a restored trigger would fail the
+second evidence edge from one analysis.
 
 ## Residuals register
 
@@ -436,9 +444,9 @@ it.
 | Signer key kind on the application role | closed: the boot probe asserts the application role's SELECT on `agents.key_kind` under C13 | closed |
 | Deploy-window completions | between the expand step and the contract step, a public synthesis that takes a non-public member of its OWN group (a member of another group is refused, as after the contract step) is not narrowed until 5035's data step runs (minutes; its kernel edges and events are still withheld by stage 6's publishability check) | the contract step |
 | Rollback to the pre-ownership binary | that binary reads samples, protocols and blobs with no ownership filter (and countersignatures by claim), so a row written as `group` in one of those tables becomes readable by every token holder after a rollback; `docs/runbooks/e1c-rollback-vocabulary.sql` prints the per-table count first, for the operator to decide on before starting that binary | operator decision at rollback time |
-| Stranded running jobs | the worker stops between jobs on SIGTERM, but a job cut off mid-stage (a kill, a crash, a stop timeout), or one whose `finish` / `retry` call still fails transiently after four tries, stays `running`, and the claim definer never picks a running job up again; its stage transactions rolled back. (A transient database failure of the authority checks or of a stage's session is retried like any transient failure, never taken as an authority refusal) | an operator puts it back (a privileged `running -> queued`); a worker-side reclaim definer if it recurs |
+| Stranded running jobs (CLOSED) | a job cut off mid-stage (a kill, a crash, a stop timeout), or one whose `finish` / `retry` call still fails transiently after four tries, stays `running` until its lease is out; its open stage transaction rolled back. (A transient database failure of the authority checks or of a stage's session is retried like any transient failure, never taken as an authority refusal) | closed by 5047: the claim definer takes a running job past its lease again, or ends it once its attempts are used, and the worker then publishes the synthesis' failure |
 | Unstamped novelty reads (CLOSED) | the worker used to score novelty on its unstamped application pool, where the candidate's job row is owner-private, so it found no prior and scored every synthesis as fully novel (fail safe, no leak) | closed in the request-stamping batch: stage 7 reads on the stamped stage transaction as the job principal (a reader other than the job principal is refused). Syntheses scored by the worker before the fix keep their stored score until rescored |
-| Shared-evidence factors after the detach | 5040 removed the legacy EpiScience trigger that derived kernel `shared_evidence` factors from `analysis --provides_evidence--> claim` edges; nothing maintains those factors now (existing rows stay) | a kernel-owned derivation, if the factors are wanted (`docs/runbooks/5040-undo.sql` restores the legacy trigger on request) |
+| Shared-evidence factors after the detach | 5040 removed the legacy EpiScience trigger that derived kernel `shared_evidence` factors from `analysis --provides_evidence--> claim` edges; nothing maintains those factors now (existing rows stay) | a kernel-owned derivation, if the factors are wanted (the legacy trigger cannot come back: it fails edge writes since kernel migration 217) |
 | Contract test gap | C1 (a missing kernel role) is not exercised by a test: the kernel roles are cluster-scoped and shared with other workloads, and dropping or renaming one would break them. It is asserted by 5033 and the boot probe | review |
 
 Dropped blob upload follow-ups: dropped (operator 2026-11-30, backlog 77f9bea2).

@@ -59,7 +59,8 @@ impl SynthesisEmbeddingsRepository {
     /// Nearest syntheses to `query_embedding` among those `viewer` can read
     /// (public, or owned by one of the viewer's groups: the kernel's
     /// `Viewer::splice` on the synthesis row). Stale rows only when
-    /// `include_stale`.
+    /// `include_stale`; deleted, failed and rejected rows never (a row can
+    /// keep the vector it had before it reached one of those states).
     pub async fn search<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         query_embedding: &[f32],
@@ -74,7 +75,8 @@ impl SynthesisEmbeddingsRepository {
                     1 - (se.embedding <=> $1::vector) AS score
              FROM synthesis_embeddings se
              JOIN syntheses s ON s.id = se.synthesis_id
-             WHERE ($4 OR s.stale_since IS NULL)
+             WHERE s.status NOT IN ('deleted', 'failed', 'rejected')
+               AND ($4 OR s.stale_since IS NULL)
                AND (1 - (se.embedding <=> $1::vector)) >= $2
                /* {VISIBILITY:s} */
              ORDER BY se.embedding <=> $1::vector

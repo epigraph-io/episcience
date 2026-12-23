@@ -17,8 +17,30 @@ pub enum SynthesisError {
     ComposeAnchorViolation { cluster_id: Uuid },
     #[error("LLM call budget exceeded: limit {limit}")]
     CostBudgetExceeded { limit: u32 },
+    /// The calls left of the budget cannot finish this attempt, so it stops
+    /// before the first of them.
+    #[error(
+        "LLM call budget exceeded: limit {limit}, {spent} calls already made and at least {needed} more needed"
+    )]
+    BudgetTooSmall { limit: u32, spent: u32, needed: u32 },
     #[error("LLM error: {0}")]
     Llm(String),
+    /// The job's own input can never run (a query over
+    /// [`crate::synthesis::MAX_STORED_QUERY_BYTES`], a public synthesis naming a
+    /// workflow its principal cannot link to): terminal, decided before any model
+    /// call. Submission refuses the same input; this covers a job queued
+    /// before it did, or whose workflow has gone since.
+    #[error("the synthesis cannot run: {0}")]
+    InvalidRequest(String),
+    /// The provider cannot serve ANY request now: a usage or rate limit
+    /// (`retry_after_secs` is `Some`) or an outage (`None`). It says nothing
+    /// about the request, so the worker puts the job back without using one of
+    /// its attempts. Kept apart from [`Self::Llm`], a failure of this one call.
+    #[error("LLM error: {message}")]
+    Unavailable {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     /// The model (or a safety classifier in front of it) declined to answer:
     /// the provider's `LlmError::Refusal`, carrying its message. A refusal
     /// depends on the prompt's content, so it is terminal for the whole job,

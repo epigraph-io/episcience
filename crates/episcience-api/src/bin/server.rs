@@ -162,7 +162,7 @@ async fn main() {
 
     // The embedder `POST /syntheses/search` embeds queries with (the worker's
     // provider/model, so scores are comparable).
-    let embedder = episcience_api::providers::embedder_from_env();
+    let embedder = episcience_api::providers::embedder_from_env().service;
 
     // ─── ElnState: the stamped handle is the only database access ────────────
     let state = ElnState {

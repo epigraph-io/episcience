@@ -4,12 +4,14 @@
 //! pick the same models from the same variables.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider, OpenAiProvider};
 use epigraph_interfaces::LlmProvider;
 use epigraph_service::llm::{AnthropicClient, MockLlmClient};
 
 use crate::clients::claude_cli::ClaudeCliProvider;
+use crate::clients::time_limit::TimeLimited;
 
 /// Embedding dimension used by the synthesis pipeline.
 ///
@@ -21,10 +23,18 @@ pub const SYNTHESIS_EMBEDDING_DIM: usize = 1536;
 /// Embedding model name written to `synthesis_embeddings.embedding_model`.
 pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 
+/// The name mock vectors are stored under, whatever
+/// `EPISCIENCE_EMBEDDING_MODEL` says, so they can be told apart.
+pub const MOCK_EMBEDDING_MODEL: &str = "mock";
+
 /// The model both real LLM modes run on when their variable
 /// (`EPISCIENCE_LLM_MODEL` for `claude_cli`, `ANTHROPIC_MODEL` for
 /// `anthropic`) is unset or empty.
 pub const DEFAULT_LLM_MODEL: &str = "claude-sonnet-5-6";
+
+/// `anthropic` mode: the time limit of one call, in seconds, unless
+/// `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` sets another.
+const DEFAULT_ANTHROPIC_TIMEOUT_SECS: u64 = 180;
 
 /// `configured`, else [`DEFAULT_LLM_MODEL`]; an empty value counts as unset.
 pub(crate) fn model_or_default(configured: Option<String>) -> String {
@@ -74,13 +84,18 @@ fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider>
             // Always an explicit model: with `None` the kernel client falls
             // back to `ENRICHMENT_MODEL`, then to a default of its own.
             let model = model_or_default(var("ANTHROPIC_MODEL"));
+            let limit = var("EPISCIENCE_ANTHROPIC_TIMEOUT_SECS")
+                .and_then(|s| s.parse().ok())
+                .filter(|s| *s > 0)
+                .unwrap_or(DEFAULT_ANTHROPIC_TIMEOUT_SECS);
             match AnthropicClient::new(key.to_string(), Some(model)) {
                 Ok(c) => {
                     tracing::info!(
                         model = %c.model_name(),
+                        timeout_secs = limit,
                         "Using AnthropicClient for synthesis LLM",
                     );
-                    Arc::new(c)
+                    Arc::new(TimeLimited::new(c, Duration::from_secs(limit)))
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -101,9 +116,40 @@ fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider>
     }
 }
 
+/// The synthesis embedder and the model name its vectors are stored under.
+pub struct SynthesisEmbedder {
+    /// The provider.
+    pub service: Arc<dyn EmbeddingService>,
+    /// What `synthesis_embeddings.embedding_model` records:
+    /// `EPISCIENCE_EMBEDDING_MODEL` (default [`DEFAULT_EMBEDDING_MODEL`]) for
+    /// the real provider, always [`MOCK_EMBEDDING_MODEL`] for the mock.
+    pub model: String,
+}
+
+impl SynthesisEmbedder {
+    fn mock() -> Self {
+        Self {
+            service: Arc::new(MockProvider::new(EmbeddingConfig::openai(
+                SYNTHESIS_EMBEDDING_DIM,
+            ))),
+            model: MOCK_EMBEDDING_MODEL.to_string(),
+        }
+    }
+
+    /// Whether the vectors are the mock's (hashes, not meanings).
+    pub fn is_mock(&self) -> bool {
+        self.model == MOCK_EMBEDDING_MODEL
+    }
+}
+
 /// The synthesis embedder: `EPISCIENCE_EMBED_MODE=openai` with
 /// `OPENAI_API_KEY`, else the mock provider.
-pub fn embedder_from_env() -> Arc<dyn EmbeddingService> {
+pub fn embedder_from_env() -> SynthesisEmbedder {
+    embedder_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// [`embedder_from_env`] over any variable source (see [`llm_from_lookup`]).
+fn embedder_from_lookup(var: impl Fn(&str) -> Option<String>) -> SynthesisEmbedder {
     // ─── Embedder ─────────────────────────────────────────────────────────────
     //
     // OpenAiProvider only does live API calls when the `openai` feature is
@@ -112,8 +158,8 @@ pub fn embedder_from_env() -> Arc<dyn EmbeddingService> {
     // (Stage 2 prunes all neighbours), but for a dev smoke run it's noisy —
     // default to MockProvider unless explicitly opted in AND an API key is
     // present.
-    let embed_mode = std::env::var("EPISCIENCE_EMBED_MODE").unwrap_or_default();
-    let openai_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+    let embed_mode = var("EPISCIENCE_EMBED_MODE").unwrap_or_default();
+    let openai_key = var("OPENAI_API_KEY").unwrap_or_default();
     match (embed_mode.as_str(), openai_key.as_str()) {
         ("openai", key) if !key.is_empty() => {
             let cfg = EmbeddingConfig::openai(SYNTHESIS_EMBEDDING_DIM);
@@ -123,36 +169,30 @@ pub fn embedder_from_env() -> Arc<dyn EmbeddingService> {
                         dim = SYNTHESIS_EMBEDDING_DIM,
                         "Using OpenAiProvider for synthesis embeddings",
                     );
-                    Arc::new(p)
+                    SynthesisEmbedder {
+                        service: Arc::new(p),
+                        model: var("EPISCIENCE_EMBEDDING_MODEL")
+                            .unwrap_or_else(|| DEFAULT_EMBEDDING_MODEL.to_string()),
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
                         "OpenAiProvider init failed; falling back to MockProvider",
                     );
-                    Arc::new(MockProvider::new(EmbeddingConfig::openai(
-                        SYNTHESIS_EMBEDDING_DIM,
-                    )))
+                    SynthesisEmbedder::mock()
                 }
             }
         }
         _ => {
-            tracing::info!(
+            tracing::warn!(
                 dim = SYNTHESIS_EMBEDDING_DIM,
-                "Using MockProvider for synthesis embeddings \
+                "Using MockProvider for synthesis embeddings: search ranks on hashes, not meaning \
              (set EPISCIENCE_EMBED_MODE=openai + OPENAI_API_KEY for real embeddings)"
             );
-            Arc::new(MockProvider::new(EmbeddingConfig::openai(
-                SYNTHESIS_EMBEDDING_DIM,
-            )))
+            SynthesisEmbedder::mock()
         }
     }
-}
-
-/// `EPISCIENCE_EMBEDDING_MODEL`, else [`DEFAULT_EMBEDDING_MODEL`].
-pub fn embedding_model_from_env() -> String {
-    std::env::var("EPISCIENCE_EMBEDDING_MODEL")
-        .unwrap_or_else(|_| DEFAULT_EMBEDDING_MODEL.to_string())
 }
 
 #[cfg(test)]
@@ -226,5 +266,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Mock vectors are always labelled `mock`: with the mode unset, with the
+    /// key missing or empty, and with a model name configured. The real
+    /// provider keeps the configured name or the default. Kills: a label read
+    /// from the environment alone.
+    #[test]
+    fn mock_vectors_are_never_labelled_with_a_real_model() {
+        let embedder = |vars: &[(&str, &str)]| {
+            embedder_from_lookup(|name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).to_string())
+            })
+        };
+        let named = ("EPISCIENCE_EMBEDDING_MODEL", "text-embedding-3-small");
+        for vars in [
+            vec![],
+            vec![named],
+            vec![("EPISCIENCE_EMBED_MODE", "openai"), named],
+            vec![
+                ("EPISCIENCE_EMBED_MODE", "openai"),
+                ("OPENAI_API_KEY", ""),
+                named,
+            ],
+            vec![("OPENAI_API_KEY", "not-a-key"), named],
+        ] {
+            let e = embedder(&vars);
+            assert_eq!(e.model, "mock", "{vars:?}");
+            assert!(e.is_mock());
+        }
+        let real = [
+            ("EPISCIENCE_EMBED_MODE", "openai"),
+            ("OPENAI_API_KEY", "not-a-key"),
+        ];
+        assert_eq!(embedder(&real).model, "text-embedding-3-small");
+        let configured = [real[0], real[1], ("EPISCIENCE_EMBEDDING_MODEL", "other")];
+        assert_eq!(embedder(&configured).model, "other");
+        assert!(!embedder(&configured).is_mock());
     }
 }

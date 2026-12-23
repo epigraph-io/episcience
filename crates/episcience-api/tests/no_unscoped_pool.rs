@@ -16,7 +16,9 @@
 //! until KE-1 retires `ENGINE_POOL`.
 //!
 //! Two narrower rules pin the worker (E1f): every transaction it opens is a
-//! stage session's (`session.begin()`, which stamps and re-checks authority),
+//! stage session's (`session.begin()`, which stamps and re-checks authority;
+//! the failures the queue ended itself are announced in `jobs/announce.rs`, on
+//! a stamped transaction that sees public rows only),
 //! and every statement it runs on `RESOLVE_POOL` calls an EpiScience
 //! maintenance-owned definer (the queue and the worklist): the unstamped pool
 //! never reads or writes an EpiScience table directly.
@@ -26,7 +28,7 @@ use regex::Regex;
 
 /// `(file, count, why)`.
 const REGISTER: &[(&str, usize, &str)] = &[
-    ("crates/episcience-api/src/bin/episcience-worker.rs", 2, "RESOLVE_POOL + ENGINE_POOL: the worker builds its two unstamped pools (resolve/parity/queue definers; the engine, V1-engine-takes-pool until KE-1)"),
+    ("crates/episcience-api/src/jobs/pools.rs", 2, "RESOLVE_POOL + ENGINE_POOL: the worker's two unstamped pools (resolve/parity/queue definers; the engine, V1-engine-takes-pool until KE-1)"),
     ("crates/episcience-api/src/jobs/session.rs", 2, "RESOLVE_POOL: the owner session's per-stage re-resolve (Viewer::resolve on a plain pool, kernel parity)"),
     ("crates/episcience-api/src/jobs/synthesis_job.rs", 4, "ENGINE_POOL: the handler's pool field and constructor, handed to the pipeline for the engine's recall and belief reads (stages 1-2, V1-engine-takes-pool until KE-1). Novelty (stage 7) runs on the stamped stage transaction"),
     ("crates/episcience-api/src/jobs/worker.rs", 4, "RESOLVE_POOL (Viewer::resolve, the operator-link parity read, the queue and worklist definers; the field and Worker::new take it) + ENGINE_POOL (the belief recheck)"),
@@ -159,7 +161,7 @@ fn the_workers_unstamped_statements_are_definer_calls_only() {
     );
     assert!(
         Regex::new(
-            r"(?s)let q = sqlx::query\(sql\)\.bind\(job\);.*?q\.execute\(&self\.resolve_pool\)"
+            r"(?s)let q = sqlx::query\(sql\)\.bind\(job\.job_id\)\.bind\(job\.claim_token\);.*?q\.execute\(&self\.resolve_pool\)"
         )
         .unwrap()
         .is_match(&src),

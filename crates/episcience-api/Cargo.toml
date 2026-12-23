@@ -92,6 +92,9 @@ jsonwebtoken-kernel.workspace = true
 # LLM provider crates carry their own client).
 reqwest = { workspace = true }
 wiremock = "0.6"
+# Calls the router directly, to see a response body's chunks
+# (tests/stored_files_test.rs). Already in the lockfile through axum.
+tower = { version = "0.5", features = ["util"] }
 axum-test = "14"
 epigraph-engine.workspace = true
 epigraph-embeddings.workspace = true

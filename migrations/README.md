@@ -62,8 +62,8 @@ reason every object an EpiScience migration creates or references is
   function `create_shared_evidence_factor()` (created by the hand-applied
   `001_initial_schema.sql`, never by the kernel); a no-op on a database built
   from the baseline, which never had them. The migration lint's only
-  kernel-object allowlist. Undo (operator request only):
-  `docs/runbooks/5040-undo.sql`.
+  kernel-object allowlist. Undo (operator request only; it un-records 5040 and
+  does not restore the trigger): `docs/runbooks/5040-undo.sql`.
 - `5041_syntheses_skill_wiki_article.sql` — widens the
   `syntheses_skill_name_known` CHECK to the `wiki_article` skill (wiki Phase
   B). Every registered skill must be accepted by this CHECK:
@@ -98,6 +98,32 @@ reason every object an EpiScience migration creates or references is
   blob's pair. (5044 is reserved for another change.) No existing row changes.
   Undo (operator request only; refuses while a link exists; the step before
   `5043-undo.sql`): `docs/runbooks/5045-undo.sql`.
+- `5046_queue_defer.sql` — the queue definer `episcience_queue_defer`: a
+  running job back to the queue with its attempt returned, for a usage limit or
+  a model outage. No existing row changes. Undo (operator request only; the
+  step before `5045-undo.sql`): `docs/runbooks/5046-undo.sql`.
+- `5047_queue_leases.sql` — a queue claim is a lease with a token (three
+  nullable columns, the mark `failure_unannounced` and two indexes on
+  `synthesis_jobs`); the queue definers are replaced and take the token;
+  `episcience_queue_renew`, `_hold` and `_take_failure` are new. The claim takes
+  principals in turn and holds a job while a prerequisite's job is open; a job
+  that ends `failed` marks an unfinished synthesis failed. The earlier worker
+  claims nothing after it. No existing row changes. Undo (operator request
+  only; the step before `5046-undo.sql`): `docs/runbooks/5047-undo.sql`.
+- `5048_deleted_synthesis_keeps_text.sql` — `syntheses_check` and
+  `syntheses_check1` accept a `deleted` row that kept its narrative and
+  completion time, so a completed synthesis can be soft-deleted; every other
+  status keeps the 5032 rule. No row changes. Undo (operator request only;
+  refuses while a deleted synthesis carries its text; the step before
+  `5047-undo.sql`): `docs/runbooks/5048-undo.sql`.
+- `5050_derived_rows_follow_parent.sql` — the insert guards of 5035 read the
+  parent whose pair they copy `FOR SHARE`, so an insert and a change of its
+  parent wait for each other; `episcience_derived_pair_mismatches()` (INVOKER)
+  counts the derived rows whose pair is not their parent's; the narrowing sweep
+  also narrows those left public under a group parent, and `verify` refuses
+  while any row differs. No row changes in the migration. (5049 is
+  unused.) Undo (operator request only; the step before
+  `5048-undo.sql`): `docs/runbooks/5050-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -176,7 +202,8 @@ episcience-migrate status
 # contract v1 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
-# tenancy table, no sentinel-owned row. Non-zero exit = do not deploy.
+# tenancy table, no sentinel-owned row, every derived row in its parent's
+# pair. Non-zero exit = do not deploy.
 episcience-migrate verify
 ```
 

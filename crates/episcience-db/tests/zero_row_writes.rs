@@ -26,8 +26,8 @@ const REGISTER: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/episcience-db/src/repos/synthesis.rs",
-        "mark_failed",
-        "conditional on a non-terminal status: a late failure never overwrites complete/deleted/rejected",
+        "mark_waiting",
+        "conditional on `running`: a synthesis deleted while its job ran stays deleted",
     ),
     (
         "crates/episcience-db/src/repos/synthesis.rs",

@@ -3,6 +3,10 @@
 //! principal. It replaces the retired event poll (`belief.updated` over the
 //! kernel's HTTP events API with a service credential): the worker drives it
 //! from the `staleness_check` worklist instead.
+//!
+//! Retiring a claim (superseding or retracting it) leaves its cached belief
+//! as it was, so the recheck also asks which cited claims are no longer
+//! current ([`retired_cited_claims`]).
 
 use epigraph_db::Viewer;
 use epigraph_engine::belief_query::BeliefQueryError;
@@ -69,6 +73,36 @@ pub async fn recheck_beliefs(
         }
     }
     Ok(out)
+}
+
+/// The claims synthesis `synthesis_id` cites (its clusters' members, the set
+/// stage 6 writes `WAS_DERIVED_FROM` edges from) that are no longer current,
+/// among those `viewer` can read. A claim narrowed out of the viewer's reach
+/// is left out: unknown, as for [`recheck_beliefs`].
+///
+/// # Errors
+/// [`SynthesisError::Db`] when the read fails.
+pub async fn retired_cited_claims(
+    conn: &mut sqlx::PgConnection,
+    viewer: &Viewer,
+    synthesis_id: Uuid,
+) -> Result<Vec<Uuid>, SynthesisError> {
+    let sql = viewer.splice(
+        "SELECT c.id FROM claims c
+          WHERE c.id IN (SELECT unnest(k.member_claim_ids)
+                           FROM synthesis_clusters k WHERE k.synthesis_id = $1)
+            AND c.is_current IS FALSE
+            /* {VISIBILITY:c} */
+          ORDER BY c.id",
+        2,
+    );
+    let mut q = sqlx::query_scalar::<_, Uuid>(&sql).bind(synthesis_id);
+    if let Some(groups) = viewer.group_bind() {
+        q = q.bind(groups);
+    }
+    q.fetch_all(conn)
+        .await
+        .map_err(|e| SynthesisError::Db(e.to_string()))
 }
 
 #[cfg(test)]

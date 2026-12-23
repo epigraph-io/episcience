@@ -529,6 +529,22 @@ pub const EXTERNAL_BLOBS_VERSION: i64 = 5043;
 /// (slot 5044 is reserved for another change).
 pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 
+/// `episcience_queue_defer`: a job back to the queue with its attempt
+/// returned.
+pub const QUEUE_DEFER_VERSION: i64 = 5046;
+
+/// The queue's claim leases and tokens, its turns by principal, and the hold
+/// for prerequisites.
+pub const QUEUE_LEASES_VERSION: i64 = 5047;
+
+/// `syntheses_check` / `syntheses_check1` relaxed for `deleted` rows: a
+/// completed synthesis can be soft-deleted.
+pub const DELETED_KEEPS_TEXT_VERSION: i64 = 5048;
+
+/// The insert guards lock the parent they copy a pair from, and the sweep
+/// narrows derived rows left public under a group parent (5049 is unused).
+pub const DERIVED_ROWS_VERSION: i64 = 5050;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -546,6 +562,8 @@ pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 /// 5. The countersignature links ([`crate::countersign_links::findings`]):
 ///    every row carries the hash of its own signature, and every chained
 ///    hash is the hash of a countersignature of the same claim.
+/// 6. The derived rows ([`crate::catalog::derived_pair_findings`]): each
+///    carries its parent's ownership pair.
 ///
 /// # Errors
 /// [`LedgerError::Refused`] naming the first failed check.
@@ -623,6 +641,13 @@ pub async fn verify(conn: &mut PgConnection) -> Result<(), LedgerError> {
             links.join("\n  ")
         )));
     }
+    let derived = crate::catalog::derived_pair_findings(conn).await?;
+    if !derived.is_empty() {
+        return Err(LedgerError::Refused(format!(
+            "verify: derived rows do not carry their parent's pair:\n  {}",
+            derived.join("\n  ")
+        )));
+    }
     Ok(())
 }
 
@@ -652,7 +677,11 @@ mod tests {
                 WIKI_SKILL_NAME_VERSION,
                 WIKI_ARTICLE_COLUMNS_VERSION,
                 EXTERNAL_BLOBS_VERSION,
-                BLOB_CLAIMS_VERSION
+                BLOB_CLAIMS_VERSION,
+                QUEUE_DEFER_VERSION,
+                QUEUE_LEASES_VERSION,
+                DELETED_KEEPS_TEXT_VERSION,
+                DERIVED_ROWS_VERSION
             ]
         );
     }

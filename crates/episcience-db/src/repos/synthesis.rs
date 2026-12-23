@@ -1,5 +1,7 @@
 use epigraph_db::Viewer;
-use episcience_core::synthesis::{SubgraphSnapshot, Synthesis, SynthesisStatus, Visibility};
+use episcience_core::synthesis::{
+    SubgraphSnapshot, Synthesis, SynthesisStatus, SynthesisSummary, Visibility,
+};
 use episcience_core::Ownership;
 use sqlx::postgres::PgQueryResult;
 use sqlx::Row;
@@ -20,6 +22,17 @@ pub enum RowLiveness {
     Complete,
     Deleted,
     Rejected,
+}
+
+/// What [`SynthesisRepository::charge_llm_call`] answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallCharge {
+    /// The call is on the row: make it.
+    Charged,
+    /// The synthesis has made every call it may.
+    AtCeiling,
+    /// The row is not live, so nothing was charged.
+    NotLive(RowLiveness),
 }
 
 impl RowLiveness {
@@ -71,6 +84,9 @@ impl SynthesisRepository {
     /// API and MCP processes hold none), so a new row claims none; the worker
     /// records the real one with [`Self::record_llm_usage`].
     pub const LLM_UNRECORDED: &'static str = "unrecorded";
+
+    /// The most prerequisites one synthesis may name.
+    pub const MAX_PREREQUISITES: usize = 10;
 
     /// Insert a pending synthesis. ROOT row: the caller declares its pair
     /// (`owner`); the author is `agent_id` (the calling principal). The
@@ -199,15 +215,17 @@ impl SynthesisRepository {
     }
 
     /// The synthesis if `viewer` can read it (public, or owned by one of the
-    /// viewer's groups; the kernel's `Viewer::splice`). An invisible
-    /// synthesis is reported exactly like a missing one.
+    /// viewer's groups; the kernel's `Viewer::splice`). An invisible or
+    /// soft-deleted synthesis is reported exactly like a missing one: a
+    /// deleted row keeps its text (5048), which no read may return.
     pub async fn get_readable<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
         viewer: &Viewer,
     ) -> Result<Synthesis, DbError> {
         let sql = viewer.splice(
-            "SELECT s.* FROM syntheses s WHERE s.id = $1 /* {VISIBILITY:s} */",
+            "SELECT s.* FROM syntheses s
+              WHERE s.id = $1 AND s.status <> 'deleted' /* {VISIBILITY:s} */",
             2,
         );
         let mut q = sqlx::query(&sql).bind(id);
@@ -231,7 +249,8 @@ impl SynthesisRepository {
         viewer: &Viewer,
     ) -> Result<bool, DbError> {
         let sql = viewer.splice(
-            "SELECT EXISTS (SELECT 1 FROM syntheses s WHERE s.id = $1 /* {VISIBILITY:s} */)",
+            "SELECT EXISTS (SELECT 1 FROM syntheses s
+                             WHERE s.id = $1 AND s.status <> 'deleted' /* {VISIBILITY:s} */)",
             2,
         );
         let mut q = sqlx::query_scalar::<_, bool>(&sql).bind(id);
@@ -264,7 +283,9 @@ impl SynthesisRepository {
     ///
     /// `include_stale = false` (the default for the REST/MCP surface) hides
     /// rows whose `stale_since IS NOT NULL`. `skill_name = Some(..)` filters
-    /// to syntheses produced by the named skill.
+    /// to syntheses produced by the named skill. The narrative and the
+    /// snapshot are not read. The caller bounds `limit` and `offset`
+    /// (Postgres refuses a negative one).
     pub async fn list_readable_by<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         viewer: &Viewer,
@@ -272,9 +293,14 @@ impl SynthesisRepository {
         offset: i64,
         include_stale: bool,
         skill_name: Option<&str>,
-    ) -> Result<Vec<Synthesis>, DbError> {
+    ) -> Result<Vec<SynthesisSummary>, DbError> {
         let sql = viewer.splice(
-            "SELECT s.* FROM syntheses s
+            "SELECT s.id, s.query, s.agent_id, s.status, s.parent_synthesis_id,
+                    s.narrative_format, s.clustering_method, s.llm_provider, s.llm_model,
+                    s.llm_call_count, s.prereq_synthesis_ids, s.created_at, s.completed_at,
+                    s.stale_since, s.stale_reason, s.content_hash, s.visibility,
+                    s.owner_group_id, s.failure_reason, s.autonomy_level
+               FROM syntheses s
               WHERE s.status != 'deleted'
                 AND ($3 OR s.stale_since IS NULL)
                 AND ($4::text IS NULL OR s.skill_name = $4)
@@ -292,7 +318,7 @@ impl SynthesisRepository {
             q = q.bind(groups);
         }
         let rows = q.fetch_all(executor).await?;
-        rows.iter().map(row_to_synthesis).collect()
+        rows.iter().map(row_to_summary).collect()
     }
 
     /// Set the status of a synthesis `viewer` may edit. `NotFound` when the
@@ -399,7 +425,8 @@ impl SynthesisRepository {
         expect_rows(res, 1, "synthesis", id)
     }
 
-    /// Worker, Stage 1: move synthesis `id` to `running` unless it is
+    /// Worker, Stage 1: move synthesis `id` to `running`, dropping the reason
+    /// an earlier attempt failed with, unless it is
     /// `complete`, `rejected` or `deleted`, so a queue retry never restarts
     /// a row the user deleted nor re-runs one a job already finished (a
     /// rejected row rerun would be refined a second time). `Live` when the
@@ -410,7 +437,7 @@ impl SynthesisRepository {
         id: Uuid,
     ) -> Result<RowLiveness, DbError> {
         let res = sqlx::query(
-            "UPDATE syntheses SET status = 'running'
+            "UPDATE syntheses SET status = 'running', failure_reason = NULL
              WHERE id = $1 AND status NOT IN ('complete', 'deleted', 'rejected')",
         )
         .bind(id)
@@ -516,14 +543,60 @@ impl SynthesisRepository {
         expect_rows(res, 1, "synthesis", id)
     }
 
-    /// Record the LLM that ran synthesis `id`: the provider's `name()`, the
+    /// Charge synthesis `id` one model call, before it is made, so that a run
+    /// cut off at any point leaves its calls on the row. The addition and the
+    /// `ceiling` check are one statement: two workers on one synthesis lose no
+    /// call and cannot pass the ceiling together.
+    ///
+    /// # Errors
+    /// [`DbError::NotFound`] when the row is absent; a database failure.
+    pub async fn charge_llm_call(
+        conn: &mut sqlx::PgConnection,
+        id: Uuid,
+        ceiling: u32,
+    ) -> Result<CallCharge, DbError> {
+        let res = sqlx::query(
+            "UPDATE syntheses SET llm_call_count = llm_call_count + 1
+             WHERE id = $1
+               AND llm_call_count < $2
+               AND status NOT IN ('complete', 'deleted', 'rejected')",
+        )
+        .bind(id)
+        .bind(i32::try_from(ceiling).unwrap_or(i32::MAX))
+        .execute(&mut *conn)
+        .await?;
+        if res.rows_affected() == 1 {
+            return Ok(CallCharge::Charged);
+        }
+        Ok(match Self::lock_live(conn, id).await? {
+            RowLiveness::Live => CallCharge::AtCeiling,
+            seen => CallCharge::NotLive(seen),
+        })
+    }
+
+    /// Take back one [`Self::charge_llm_call`]: the provider turned the call
+    /// away, so nothing was paid for. Returns whether a row was written.
+    pub async fn refund_llm_call<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<bool, DbError> {
+        let res = sqlx::query(
+            "UPDATE syntheses SET llm_call_count = llm_call_count - 1
+             WHERE id = $1 AND llm_call_count > 0",
+        )
+        .bind(id)
+        .execute(executor)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Record the LLM that ran synthesis `id`: the provider's `name()` and the
     /// model the attempt's own calls ran on (the worker passes its
-    /// per-attempt `ArcLlm::model_name()`, never a process-wide value), and
-    /// the calls the run made. Per ATTEMPT, not cumulative: a job retry
-    /// starts a fresh pipeline whose counter is 0.
+    /// per-attempt `ArcLlm::model_name()`, never a process-wide value). They
+    /// are the latest attempt's; the number of calls is kept by
+    /// [`Self::charge_llm_call`].
     /// The worker records every attempt that built its pipeline, after
-    /// stage 6 and on a failure (one that made no model call records 0), so
-    /// the row names the latest attempt.
+    /// stage 6 and on a failure.
     ///
     /// Conditional, like [`Self::mark_failed`]: a row that is `complete`,
     /// `rejected` or `deleted` keeps its columns, so a job still running
@@ -538,48 +611,90 @@ impl SynthesisRepository {
         id: Uuid,
         provider: &str,
         model: &str,
-        call_count: u32,
     ) -> Result<bool, DbError> {
-        let calls = i32::try_from(call_count).unwrap_or(i32::MAX);
         let res = sqlx::query(
             "UPDATE syntheses
-             SET llm_provider = $2, llm_model = $3, llm_call_count = $4
+             SET llm_provider = $2, llm_model = $3
              WHERE id = $1
                AND status NOT IN ('complete', 'deleted', 'rejected')",
         )
         .bind(id)
         .bind(provider)
         .bind(model)
-        .bind(calls)
         .execute(executor)
         .await?;
         Ok(res.rows_affected() == 1)
     }
 
     /// Mark a synthesis failed unless it already reached a terminal state.
-    /// Conditional on purpose (a late failure never overwrites `complete`,
-    /// `rejected` or `deleted`: a `failed` row is restarted by the job's
-    /// retry), so 0 rows is a legitimate outcome: registered in
-    /// `zero_row_writes.rs`.
+    /// Returns whether this call failed it: `false` when it was already
+    /// `complete`, `rejected`, `deleted` or `failed` (a late failure overwrites
+    /// none of them), and then there is no failure to announce.
     pub async fn mark_failed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
         reason: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         // NOTE: the table has CHECK ((status='complete') = (completed_at IS
-        // NOT NULL)), so a `failed` row keeps `completed_at` NULL.
-        sqlx::query(
+        // NOT NULL)) for every row not `deleted`, so a `failed` row keeps `completed_at` NULL.
+        let res = sqlx::query(
             "UPDATE syntheses
              SET status = 'failed',
                  failure_reason = $2
              WHERE id = $1
-               AND status NOT IN ('complete', 'deleted', 'rejected')",
+               AND status NOT IN ('complete', 'deleted', 'rejected', 'failed')",
         )
         .bind(id)
         .bind(reason)
         .execute(executor)
         .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
+    /// Worker: put a synthesis in progress back to `pending`, because its job
+    /// goes back to the queue (the model could not answer, or the attempt
+    /// failed and another follows). Conditional: a row the user deleted
+    /// meanwhile stays deleted, so 0 rows is legitimate (registered in
+    /// `zero_row_writes.rs`).
+    pub async fn mark_waiting<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query(
+            "UPDATE syntheses SET status = 'pending'
+             WHERE id = $1 AND status IN ('running', 'verifying')",
+        )
+        .bind(id)
+        .execute(executor)
+        .await?;
         Ok(())
+    }
+
+    /// The `(id, query, narrative)` of synthesis `id`'s prerequisites that are
+    /// complete, in the order the row names them, for the compose stage. The
+    /// audience rule is the seed filter's: a public synthesis gets public
+    /// prerequisites only, a group synthesis also those of its own owner group.
+    pub async fn prerequisite_narratives<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<Vec<(Uuid, String, String)>, DbError> {
+        Ok(sqlx::query_as(
+            "SELECT p.id, p.query, p.narrative
+               FROM syntheses s
+              CROSS JOIN LATERAL unnest(s.prereq_synthesis_ids) WITH ORDINALITY AS x(id, ord)
+               JOIN syntheses p ON p.id = x.id
+              WHERE s.id = $1
+                AND p.status = 'complete'
+                AND p.narrative IS NOT NULL
+                AND (p.visibility = 'public'
+                     OR (s.visibility = 'group' AND p.owner_group_id = s.owner_group_id))
+              ORDER BY x.ord
+              LIMIT $2",
+        )
+        .bind(id)
+        .bind(Self::MAX_PREREQUISITES as i64)
+        .fetch_all(executor)
+        .await?)
     }
 
     /// Mark a synthesis stale. Idempotent (`WHERE stale_since IS NULL`): an
@@ -602,7 +717,9 @@ impl SynthesisRepository {
     }
 }
 
-fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
+fn status_and_visibility(
+    row: &sqlx::postgres::PgRow,
+) -> Result<(SynthesisStatus, Visibility), DbError> {
     let status = row
         .get::<String, _>("status")
         .parse::<SynthesisStatus>()
@@ -611,6 +728,37 @@ fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
         .get::<String, _>("visibility")
         .parse::<Visibility>()
         .map_err(|e| DbError::Serialization(format!("invalid visibility: {e}")))?;
+    Ok((status, visibility))
+}
+
+fn row_to_summary(row: &sqlx::postgres::PgRow) -> Result<SynthesisSummary, DbError> {
+    let (status, visibility) = status_and_visibility(row)?;
+    Ok(SynthesisSummary {
+        id: row.get("id"),
+        query: row.get("query"),
+        agent_id: row.get("agent_id"),
+        status,
+        parent_synthesis_id: row.get("parent_synthesis_id"),
+        narrative_format: row.get("narrative_format"),
+        clustering_method: row.get("clustering_method"),
+        llm_provider: row.get("llm_provider"),
+        llm_model: row.get("llm_model"),
+        llm_call_count: row.get("llm_call_count"),
+        prereq_synthesis_ids: row.get("prereq_synthesis_ids"),
+        created_at: row.get("created_at"),
+        completed_at: row.get("completed_at"),
+        stale_since: row.get("stale_since"),
+        stale_reason: row.get("stale_reason"),
+        content_hash: row.get("content_hash"),
+        visibility,
+        owner_group_id: row.get("owner_group_id"),
+        failure_reason: row.get("failure_reason"),
+        autonomy_level: row.get("autonomy_level"),
+    })
+}
+
+fn row_to_synthesis(row: &sqlx::postgres::PgRow) -> Result<Synthesis, DbError> {
+    let (status, visibility) = status_and_visibility(row)?;
 
     let snap_json: serde_json::Value = row.get("subgraph_snapshot");
     let subgraph_snapshot: SubgraphSnapshot = serde_json::from_value(snap_json.clone())

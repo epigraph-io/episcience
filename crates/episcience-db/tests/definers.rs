@@ -35,8 +35,12 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
             "episcience_propagate_blob_tenancy",
             "episcience_propagate_parent_tenancy",
             "episcience_queue_claim",
+            "episcience_queue_defer",
             "episcience_queue_finish",
+            "episcience_queue_hold",
+            "episcience_queue_renew",
             "episcience_queue_retry",
+            "episcience_queue_take_failure",
         ]
     );
     let db = TestDb::fresh().await;
@@ -62,14 +66,15 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
 /// `verify` refuses each drift and names it. Kills, one per case: an extra
 /// definer, a definer owned by the migration superuser, a queue definer
 /// executable by the application role or by PUBLIC, a definer whose
-/// `search_path` is not pinned, a definer turned INVOKER (a missing member
+/// `search_path` is not pinned, the claim without its lock timeout, a definer
+/// with one it does not declare, a definer turned INVOKER (a missing member
 /// of the set), a BEFORE ROW guard made a maintenance-owned definer (R5b),
 /// FORCE dropped, row security disabled, an extra table grant, the ledger
 /// schema opened, a sentinel-owned row, a definer left with the default
 /// PUBLIC EXECUTE, the propagation run from a BEFORE ROW trigger.
 #[tokio::test]
 async fn verify_refuses_each_catalog_drift_and_names_it() {
-    let cases: [(&str, &[&str]); 14] = [
+    let cases: [(&str, &[&str]); 16] = [
         (
             // The propagation recreated without its REVOKE: the default ACL
             // (EXECUTE for PUBLIC). Its expected grantee set is empty, so only
@@ -92,12 +97,12 @@ async fn verify_refuses_each_catalog_drift_and_names_it() {
             &["R5: episcience_extra() is SECURITY DEFINER but not in the definer set"],
         ),
         (
-            "ALTER FUNCTION public.episcience_queue_claim(text) OWNER TO CURRENT_USER",
-            &["R5: episcience_queue_claim(text) is owned by"],
+            "ALTER FUNCTION public.episcience_queue_claim(text, interval) OWNER TO CURRENT_USER",
+            &["R5: episcience_queue_claim(text,interval) is owned by"],
         ),
         (
-            "GRANT EXECUTE ON FUNCTION public.episcience_queue_finish(uuid, text, text) TO episcience_rw",
-            &["R5: episcience_queue_finish(uuid,text,text) is executable by"],
+            "GRANT EXECUTE ON FUNCTION public.episcience_queue_finish(uuid, uuid, text, text) TO episcience_rw",
+            &["R5: episcience_queue_finish(uuid,uuid,text,text) is executable by"],
         ),
         (
             "GRANT EXECUTE ON FUNCTION public.episcience_maint_sweep_narrowed() TO PUBLIC",
@@ -111,8 +116,16 @@ async fn verify_refuses_each_catalog_drift_and_names_it() {
             &["R5: episcience_owner_worklist(text,integer) pins []"],
         ),
         (
-            "ALTER FUNCTION public.episcience_queue_retry(uuid, interval, text) SECURITY INVOKER",
-            &["R5: episcience_queue_retry(uuid,interval,text) is missing or not SECURITY DEFINER"],
+            "ALTER FUNCTION public.episcience_queue_claim(text, interval) RESET lock_timeout",
+            &["R5: episcience_queue_claim(text,interval) pins [\"search_path=public, pg_temp\"], not"],
+        ),
+        (
+            "ALTER FUNCTION public.episcience_queue_renew(uuid, uuid, interval) SET lock_timeout = '1s'",
+            &["R5: episcience_queue_renew(uuid,uuid,interval) pins"],
+        ),
+        (
+            "ALTER FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text) SECURITY INVOKER",
+            &["R5: episcience_queue_retry(uuid,uuid,interval,text) is missing or not SECURITY DEFINER"],
         ),
         (
             "ALTER FUNCTION public.episcience_author_is_principal() SECURITY DEFINER; \

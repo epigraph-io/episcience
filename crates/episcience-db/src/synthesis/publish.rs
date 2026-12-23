@@ -6,12 +6,13 @@
 //!
 //! 1. **Plans** PROV-O provenance edges (`stage6_plan_edges_conn`) — one
 //!    `WAS_DERIVED_FROM` per cited claim, one `REFINES` for the parent
-//!    synthesis (if any), one `COMPOSED_OF` per prerequisite synthesis, and
-//!    one `ATTRIBUTED_TO` for the owning agent. Rows go into
+//!    synthesis (if any), one `COMPOSED_OF` per prerequisite synthesis whose
+//!    text the narrative was composed with, and one `ATTRIBUTED_TO` for the
+//!    owning agent. Rows go into
 //!    `synthesis_provo_edges` with `written_at IS NULL`.
 //!
-//! 2. **Embeds** the narrative head ([`narrative_head`]) — first paragraph or
-//!    first 1000 chars; the handler embeds it with no transaction open and
+//! 2. **Embeds** the narrative head ([`narrative_head`]) — the first 1000
+//!    bytes after the leading headings; the handler embeds it with no transaction open and
 //!    stores it in `synthesis_embeddings`.
 //!
 //! 3. **Hashes** the canonical (query, snapshot, narrative) tuple
@@ -71,8 +72,8 @@ pub const MAX_EMBEDDING_BATCH: usize = 500;
 ///   (`target_kind = "claim"`)
 /// - optional `REFINES` to `parent_synthesis_id`
 ///   (`target_kind = "synthesis"`)
-/// - one `COMPOSED_OF` per element of `prereq_synthesis_ids`
-///   (`target_kind = "synthesis"`)
+/// - one `COMPOSED_OF` per element of `used_prereq_ids`, the prerequisites
+///   whose text the narrative was composed with (`target_kind = "synthesis"`)
 /// - one `ATTRIBUTED_TO` to `owner_agent_id`
 ///   (`target_kind = "agent"`)
 /// - optional `REFINES` to `workflow_run_id`
@@ -87,11 +88,11 @@ pub async fn stage6_plan_edges_conn(
     synthesis_id: Uuid,
     cited_claim_ids: &[Uuid],
     parent_synthesis_id: Option<Uuid>,
-    prereq_synthesis_ids: &[Uuid],
+    used_prereq_ids: &[Uuid],
     owner_agent_id: Uuid,
     workflow_run_id: Option<Uuid>,
 ) -> Result<(), SynthesisError> {
-    let mut edges = Vec::with_capacity(cited_claim_ids.len() + prereq_synthesis_ids.len() + 3);
+    let mut edges = Vec::with_capacity(cited_claim_ids.len() + used_prereq_ids.len() + 3);
     for &claim_id in cited_claim_ids {
         edges.push(ProvenanceEdge {
             predicate: "WAS_DERIVED_FROM".into(),
@@ -106,7 +107,7 @@ pub async fn stage6_plan_edges_conn(
             target_id: parent,
         });
     }
-    for &prereq in prereq_synthesis_ids {
+    for &prereq in used_prereq_ids {
         edges.push(ProvenanceEdge {
             predicate: "COMPOSED_OF".into(),
             target_kind: "synthesis".into(),
@@ -138,25 +139,41 @@ pub async fn stage6_plan_edges_conn(
 // 6b — the narrative head
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// The text stage 6 embeds: the first paragraph of `narrative` (split on a
-/// blank line), cut to at most 1000 bytes on a character boundary.
+/// The most text stage 6 embeds, in bytes.
+const NARRATIVE_HEAD_MAX_BYTES: usize = 1000;
+
+/// The text stage 6 embeds: `narrative` without its leading headings and
+/// blank lines, across paragraphs, cut to at most
+/// [`NARRATIVE_HEAD_MAX_BYTES`] on a character boundary. A narrative of
+/// nothing but headings is embedded as it is.
+///
+/// Changing what this returns makes the stored vectors incomparable with new
+/// ones: `episcience-migrate recompute-embeddings` (`docs/deploy.md`).
 pub fn narrative_head(narrative: &str) -> &str {
-    // Take the first paragraph (split on blank line) or the whole narrative
-    // if it has no paragraph break, then truncate to ≤1000 bytes.
-    let head = narrative.split("\n\n").next().unwrap_or(narrative);
-    // `head.len().min(1000)` is byte-based; but slicing a string by bytes
-    // can split a multi-byte UTF-8 codepoint. Use a char-boundary-safe cut.
-    let cut = head.len().min(1000);
-    if head.is_char_boundary(cut) {
-        &head[..cut]
-    } else {
-        // Walk back to the previous char boundary. At most 3 bytes for UTF-8.
-        let mut c = cut;
-        while c > 0 && !head.is_char_boundary(c) {
-            c -= 1;
+    let mut body = narrative;
+    while let Some(line) = body.split_inclusive('\n').next() {
+        if !line.trim().is_empty() && !is_atx_heading(line) {
+            break;
         }
-        &head[..c]
+        body = &body[line.len()..];
     }
+    if body.is_empty() {
+        body = narrative;
+    }
+    let mut cut = body.len().min(NARRATIVE_HEAD_MAX_BYTES);
+    while !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &body[..cut]
+}
+
+/// Whether `line` is a Markdown heading: one to six `#`, then a space or the
+/// end of the line.
+fn is_atx_heading(line: &str) -> bool {
+    let line = line.trim();
+    let rest = line.trim_start_matches('#');
+    (1..=6).contains(&(line.len() - rest.len()))
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -213,6 +230,16 @@ pub async fn is_publishable<'e, E>(executor: E, id: Uuid) -> Result<bool, Synthe
 where
     E: sqlx::PgExecutor<'e>,
 {
+    publishable(executor, id)
+        .await
+        .map_err(|e| SynthesisError::Db(e.to_string()))
+}
+
+/// [`is_publishable`] with the database's own error.
+async fn publishable<'e, E>(executor: E, id: Uuid) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     let ok: Option<bool> = sqlx::query_scalar(
         "SELECT s.visibility = 'public'
             AND s.status <> 'deleted'
@@ -221,8 +248,7 @@ where
     )
     .bind(id)
     .fetch_optional(executor)
-    .await
-    .map_err(|e| SynthesisError::Db(e.to_string()))?;
+    .await?;
     Ok(ok.unwrap_or(false))
 }
 
@@ -435,9 +461,52 @@ pub async fn stage6_write_edges_conn(
 /// Publish a `synthesis.*` event in process, on `conn`, only when the
 /// synthesis is public AND publishable (asked on the same connection): the
 /// kernel `events` table is readable without a group check and the payload
-/// carries the query text. Best effort, like the HTTP path it replaces
-/// (`publish_or_log_conn` runs under a SAVEPOINT and logs a failure).
-/// Returns whether an event was written.
+/// carries the query text. Returns whether an event was written; `false`
+/// means the synthesis is not public.
+///
+/// Both statements run under a SAVEPOINT, so after an error the caller's
+/// transaction is usable and holds no part of the event: the caller decides
+/// whether to go on or to roll back.
+///
+/// # Errors
+/// The database error of either statement, or of the savepoint.
+pub async fn try_publish_synthesis_event_conn(
+    conn: &mut sqlx::PgConnection,
+    synthesis_id: Uuid,
+    event_type: &str,
+    actor: Option<Uuid>,
+    payload: &serde_json::Value,
+) -> Result<bool, epigraph_db::DbError> {
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    let published = async {
+        if !publishable(&mut *sp, synthesis_id).await? {
+            return Ok(false);
+        }
+        epigraph_db::EventRepository::insert_on(&mut *sp, event_type, actor, payload).await?;
+        Ok(true)
+    }
+    .await;
+    match published {
+        Ok(written) => {
+            sp.commit().await?;
+            if !written {
+                tracing::debug!(event_type, %synthesis_id, "event withheld: synthesis is not public");
+            }
+            Ok(written)
+        }
+        Err(e) => {
+            // If this fails too, the caller's next statement says so.
+            if let Err(rb) = sp.rollback().await {
+                tracing::warn!(event_type, %synthesis_id, error = %rb, "the event's savepoint was not rolled back");
+            }
+            Err(e)
+        }
+    }
+}
+
+/// [`try_publish_synthesis_event_conn`], best effort: a failure is logged and
+/// the event is not written, whatever the cause. For an event published with
+/// the write it reports, which must not fail because of it.
 pub async fn publish_synthesis_event_conn(
     conn: &mut sqlx::PgConnection,
     synthesis_id: Uuid,
@@ -445,20 +514,13 @@ pub async fn publish_synthesis_event_conn(
     actor: Option<Uuid>,
     payload: &serde_json::Value,
 ) -> bool {
-    match is_publishable(&mut *conn, synthesis_id).await {
-        Ok(true) => {}
-        Ok(false) => {
-            tracing::debug!(event_type, %synthesis_id, "event withheld: synthesis is not public");
-            return false;
-        }
+    match try_publish_synthesis_event_conn(conn, synthesis_id, event_type, actor, payload).await {
+        Ok(written) => written,
         Err(e) => {
-            tracing::warn!(event_type, %synthesis_id, error = %e, "event withheld: publishability check failed");
-            return false;
+            tracing::warn!(event_type, %synthesis_id, error = %e, "event not published");
+            false
         }
     }
-    epigraph_db::EventRepository::publish_or_log_conn(&mut *conn, event_type, actor, payload)
-        .await
-        .is_some()
 }
 
 /// Stage 6e — Mark the synthesis complete, on the caller's connection:
@@ -495,6 +557,38 @@ pub async fn stage6_mark_complete_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The head is the text under the title, across paragraphs. Kills: the
+    /// first paragraph alone (the title), one heading skipped of two, and a
+    /// hashtag taken for a heading.
+    #[test]
+    fn the_narrative_head_skips_leading_headings_and_spans_paragraphs() {
+        assert_eq!(
+            narrative_head("# Title\n\n## Section\n\nFirst.\n\n## Next\n\nSecond.\n"),
+            "First.\n\n## Next\n\nSecond.\n"
+        );
+        assert_eq!(narrative_head("# Title\r\nBody"), "Body");
+        assert_eq!(narrative_head("#hashtag first"), "#hashtag first");
+        assert_eq!(narrative_head("####### seven"), "####### seven");
+        assert_eq!(
+            narrative_head("No heading.\n\nMore."),
+            "No heading.\n\nMore."
+        );
+        assert_eq!(narrative_head("# Only a title\n"), "# Only a title\n");
+        assert_eq!(narrative_head(""), "");
+    }
+
+    /// The cap applies to the text after the headings and never splits a
+    /// character. Kills: a cap counted from the title, and a cut at byte 1000
+    /// whatever is there.
+    #[test]
+    fn the_narrative_head_is_capped_on_a_character_boundary() {
+        let body = format!("a{}", "\u{e9}".repeat(900));
+        let narrative = format!("# Title\n\n{body}");
+        let head = narrative_head(&narrative);
+        assert_eq!(head.len(), 999);
+        assert!(body.starts_with(head));
+    }
 
     /// The in-process writer's shape set is exactly the five (predicate,
     /// target kind) pairs stage 6 plans (brief E1f requirement 4: the fixed

@@ -45,65 +45,99 @@ use crate::ledger::{EPISCIENCE_TABLES, LEDGER_SCHEMA};
 
 /// One maintenance-owned definer: its signature (as `regprocedure` renders
 /// it without the schema) and the one EpiScience role that may EXECUTE it
-/// (`None`: a trigger function nobody calls directly).
+/// (`None`: a trigger function nobody calls directly), and the lock timeout it
+/// sets for itself, as `proconfig` spells it (`None`: the caller's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Definer {
     pub signature: &'static str,
     pub execute: Option<&'static str>,
+    pub lock_timeout: Option<&'static str>,
 }
 
 /// The closed definer set (brief 7.4, plus `episcience_members_all_public`:
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 12] = [
+pub const DEFINERS: [Definer; 16] = [
     Definer {
         signature: "episcience_members_all_public(text,uuid)",
         execute: Some("episcience_rw"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_maint_backfill_owners(uuid,boolean)",
         execute: Some("episcience_maint_ops"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_maint_backfill_reverse(jsonb)",
         execute: Some("episcience_maint_ops"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_propagate_parent_tenancy()",
         execute: None,
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_propagate_blob_tenancy()",
         execute: None,
+        lock_timeout: None,
     },
     Definer {
-        signature: "episcience_queue_claim(text)",
+        signature: "episcience_queue_claim(text,interval)",
         execute: Some("episcience_queue"),
+        lock_timeout: Some("lock_timeout=1s"),
     },
     Definer {
-        signature: "episcience_queue_finish(uuid,text,text)",
+        signature: "episcience_queue_defer(uuid,uuid,interval,text)",
         execute: Some("episcience_queue"),
+        lock_timeout: None,
     },
     Definer {
-        signature: "episcience_queue_retry(uuid,interval,text)",
+        signature: "episcience_queue_finish(uuid,uuid,text,text)",
         execute: Some("episcience_queue"),
+        lock_timeout: Some("lock_timeout=1s"),
+    },
+    Definer {
+        signature: "episcience_queue_hold(uuid,uuid)",
+        execute: Some("episcience_queue"),
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_queue_renew(uuid,uuid,interval)",
+        execute: Some("episcience_queue"),
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_queue_retry(uuid,uuid,interval,text)",
+        execute: Some("episcience_queue"),
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_queue_take_failure()",
+        execute: Some("episcience_queue"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_owner_worklist(text,integer)",
         execute: Some("episcience_queue"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_countersign_chain_head(uuid)",
         execute: Some("episcience_rw"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_maint_sweep_narrowed()",
         execute: Some("episcience_maint_ops"),
+        lock_timeout: None,
     },
     Definer {
         signature: "episcience_maint_unpublishable_public()",
         execute: Some("episcience_maint_ops"),
+        lock_timeout: None,
     },
 ];
 
@@ -208,8 +242,7 @@ pub async fn definer_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
     )
     .fetch_all(&mut *conn)
     .await?;
-    let expected: BTreeMap<&str, Option<&str>> =
-        DEFINERS.iter().map(|d| (d.signature, d.execute)).collect();
+    let expected: BTreeMap<&str, &Definer> = DEFINERS.iter().map(|d| (d.signature, d)).collect();
     let mut seen = BTreeSet::new();
     for r in &rows {
         let sig: String = r.get("sig");
@@ -229,12 +262,13 @@ pub async fn definer_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
                 "R5: {sig} is owned by {owner}, not {DEFINER_OWNER}"
             ));
         }
-        if config != [PINNED_SEARCH_PATH.to_string()] {
-            out.push(format!(
-                "R5: {sig} pins {config:?}, not [{PINNED_SEARCH_PATH}]"
-            ));
+        let want_config: Vec<&str> = std::iter::once(PINNED_SEARCH_PATH)
+            .chain(want.lock_timeout)
+            .collect();
+        if config != want_config {
+            out.push(format!("R5: {sig} pins {config:?}, not {want_config:?}"));
         }
-        let want_exec: Vec<String> = want.iter().map(|w| w.to_string()).collect();
+        let want_exec: Vec<String> = want.execute.iter().map(|w| w.to_string()).collect();
         if default_acl {
             out.push(format!(
                 "R5: {sig} keeps the default EXECUTE for PUBLIC (never revoked)"
@@ -401,6 +435,38 @@ pub async fn sentinel_findings(conn: &mut PgConnection) -> Result<Vec<String>, s
         }
     }
     Ok(out)
+}
+
+/// Every derived row carries its parent's ownership pair (5050's
+/// `episcience_derived_pair_mismatches`): one finding per child table and
+/// parent that has rows in another pair. The helper counts what the session can
+/// see, so a session that does not see every row is itself a finding.
+pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    let sees_every_row: bool =
+        sqlx::query_scalar("SELECT public.episcience_session_is_privileged()")
+            .fetch_one(&mut *conn)
+            .await?;
+    if !sees_every_row {
+        return Ok(vec![
+            "derived rows: this session does not see every row (connect as the migration owner)"
+                .into(),
+        ]);
+    }
+    let rows: Vec<(String, String, uuid::Uuid, String, i64, i64)> = sqlx::query_as(
+        "SELECT child_table, parent_table, parent_id, parent_visibility, n_rows, n_public
+           FROM public.episcience_derived_pair_mismatches()",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(child, parent, id, visibility, n, public)| {
+            format!(
+                "derived rows: {n} {child} rows ({public} public) differ from the pair of \
+                 their {visibility} parent {parent} {id}"
+            )
+        })
+        .collect())
 }
 
 /// The two bypass arms every policy expression opens with, as Postgres 16

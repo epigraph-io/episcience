@@ -34,9 +34,12 @@ pub struct SearchRequest {
     pub include_stale: bool,
 }
 
-fn default_limit() -> usize {
+pub(crate) fn default_limit() -> usize {
     20
 }
+
+/// The most hits one synthesis search returns (REST and MCP).
+pub(crate) const MAX_LIMIT: usize = 100;
 
 fn default_min_score() -> f64 {
     0.0
@@ -65,7 +68,7 @@ async fn search(
     let hits = SynthesisEmbeddingsRepository::search(
         &mut *conn,
         &embedding,
-        req.limit,
+        req.limit.clamp(1, MAX_LIMIT),
         req.min_score,
         &viewer,
         req.include_stale,

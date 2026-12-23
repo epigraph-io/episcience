@@ -67,6 +67,12 @@ use crate::providers::model_or_default;
 /// `EPISCIENCE_CLAUDE_TIMEOUT_SECS`.
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
 
+/// How often the CLI itself repeats a failed API call. Its default (10) takes
+/// about 180 seconds, so an outage would run into [`DEFAULT_TIMEOUT_SECS`] and
+/// look like a slow answer; three take about 5 and leave the longer wait to the
+/// worker, which pauses the whole queue.
+const CLI_MAX_RETRIES: &str = "3";
+
 /// Flags that cut the `claude -p` child off from the invoking user's Claude
 /// Code configuration, so the worker's model never holds the operator's
 /// authority:
@@ -118,7 +124,7 @@ impl ClaudeCliProvider {
 
     /// [`Self::from_env`] over any variable source, so tests need not change
     /// the process environment other tests share.
-    pub(crate) fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
         Self {
             binary: var("EPISCIENCE_CLAUDE_BIN")
                 .filter(|s| !s.is_empty())
@@ -181,26 +187,8 @@ impl ClaudeCliProvider {
             message: "claude -p produced no JSON envelope on stdout".to_string(),
         })?;
 
-        let is_error = envelope
-            .get("is_error")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let subtype = envelope
-            .get("subtype")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("");
-        if is_error || subtype != "success" {
-            // A max-turns / usage-limit stop surfaces here; report a rate/usage
-            // limit as `RateLimited` so a caller can back off. (The synthesis
-            // pipeline has no backoff and treats it as terminal for the prompt.)
-            if subtype.contains("limit") || subtype.contains("rate") {
-                return Err(LlmError::RateLimited {
-                    retry_after_secs: 60,
-                });
-            }
-            return Err(LlmError::RequestFailed {
-                message: format!("claude -p returned non-success envelope (subtype={subtype:?})"),
-            });
+        if let Some(e) = failed_call(&envelope) {
+            return Err(e);
         }
 
         // Signal 1 is decided BEFORE any JSON is parsed or extracted, so a
@@ -324,6 +312,87 @@ impl ClaudeCliProvider {
             message: format!("claude -p `result` is not JSON: {last_strict_err}. Raw: {trimmed}"),
         })
     }
+}
+
+/// [`envelope_error`], reporting to [`call_model`] a call for which the CLI
+/// was served nothing.
+///
+/// [`call_model`]: crate::clients::call_model
+fn failed_call(envelope: &serde_json::Value) -> Option<LlmError> {
+    let error = envelope_error(envelope)?;
+    if served_nothing(envelope) {
+        crate::clients::call_model::report_not_served();
+    }
+    Some(error)
+}
+
+/// Whether the envelope shows that no API request of the call was served: no
+/// cost, no model used, no tokens. One `claude -p` run can make several
+/// requests, so it can end in an error after an answer, or in the middle of
+/// one; its envelope then carries usage (measured on claude 2.1.354, where a
+/// run whose every request was refused reports zeros). An answer broken off
+/// early can show in the input tokens alone. A figure that is missing shows
+/// nothing.
+fn served_nothing(envelope: &serde_json::Value) -> bool {
+    let tokens = |key: &str| envelope["usage"][key].as_u64();
+    envelope["total_cost_usd"].as_f64() == Some(0.0)
+        && envelope["modelUsage"]
+            .as_object()
+            .is_some_and(serde_json::Map::is_empty)
+        && tokens("input_tokens") == Some(0)
+        && tokens("output_tokens") == Some(0)
+}
+
+/// The error an envelope reports, `None` for a success envelope.
+///
+/// A failed API call is `is_error: true` with `terminal_reason: "api_error"`,
+/// `subtype: "success"`, the HTTP status in `api_error_status` (null when no
+/// connection was made) and the CLI's own error line, never model text, in
+/// `result` (measured on claude 2.1.356, which then exits 1 with nothing on
+/// stderr). It maps to:
+/// - 429: [`LlmError::RateLimited`];
+/// - no connection, a sign-in or permission failure (401, 403) or a server
+///   error (5xx): [`LlmError::NotAvailable`], since no request would succeed;
+/// - any other status: [`LlmError::RequestFailed`], a fault of this request.
+fn envelope_error(envelope: &serde_json::Value) -> Option<LlmError> {
+    let text = |key: &str| {
+        envelope
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    let is_error = envelope
+        .get("is_error")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let subtype = text("subtype");
+    if !is_error && subtype == "success" {
+        return None;
+    }
+    let status = envelope
+        .get("api_error_status")
+        .and_then(serde_json::Value::as_u64);
+    let detail: String = text("result").chars().take(200).collect();
+    if status == Some(429) || subtype.contains("limit") || subtype.contains("rate") {
+        // The error type has no text field, and the CLI may name the reset time.
+        tracing::warn!(detail, "claude -p reports a usage or rate limit");
+        return Some(LlmError::RateLimited {
+            retry_after_secs: 60,
+        });
+    }
+    if status.is_none() && text("terminal_reason") != "api_error" {
+        return Some(LlmError::RequestFailed {
+            message: format!("claude -p returned non-success envelope (subtype={subtype:?})"),
+        });
+    }
+    let message = match status {
+        Some(s) => format!("claude -p: API status {s}: {detail}"),
+        None => format!("claude -p: no API connection: {detail}"),
+    };
+    Some(match status {
+        None | Some(401 | 403 | 500..=599) => LlmError::NotAvailable(message),
+        Some(_) => LlmError::RequestFailed { message },
+    })
 }
 
 /// Parse one candidate text: strictly first (a candidate that is valid as
@@ -555,6 +624,7 @@ impl ClaudeCliProvider {
         let mut cmd = Command::new(spawn_path(&self.binary));
         cmd.args(Self::build_args(prompt, &self.model, schema));
         cmd.current_dir(workdir.path());
+        cmd.env("CLAUDE_CODE_MAX_RETRIES", CLI_MAX_RETRIES);
         // Never let the CLI block on an interactive stdin prompt.
         cmd.stdin(std::process::Stdio::null());
         // On timeout the `output()` future is dropped: kill the child with it,
@@ -571,6 +641,15 @@ impl ClaudeCliProvider {
             })?;
 
         if !output.status.success() {
+            // The CLI reports a failed API call in the envelope, not on stderr.
+            if let Some(e) = last_envelope(&String::from_utf8_lossy(&output.stdout))
+                .as_ref()
+                .and_then(failed_call)
+            {
+                return Err(e);
+            }
+            // Without an envelope nothing shows whether a request was served, so
+            // the call counts, a limit read off stderr included.
             let stderr = String::from_utf8_lossy(&output.stderr);
             let lower = stderr.to_lowercase();
             if lower.contains("rate limit")
@@ -2051,6 +2130,118 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// A failed API call as claude 2.1.356 reports it: exit 1, nothing on
+    /// stderr, the cause in the envelope. Whatever serves no request at all is
+    /// reported as such; a fault of the request, and a failure that is no API
+    /// error, stay ordinary. The child is told to repeat a call three times.
+    /// Kills: reading stderr only, and a 400 taken for an outage.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_api_call_is_classified_from_the_envelope() {
+        let dir = tempfile::tempdir().expect("fake dir");
+        let script = dir.path().join("fake-claude");
+        let d = dir.path().display().to_string();
+        write_fake_claude(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf %s \"$CLAUDE_CODE_MAX_RETRIES\" > '{d}/retries'\ncat '{d}/envelope'\nexit 1\n"
+            ),
+        );
+        let p = test_provider(&script.display().to_string(), "claude-sonnet-5-6");
+        for (status, reason, want) in [
+            (Some(429), "api_error", "limited"),
+            (Some(529), "api_error", "down"),
+            (Some(500), "api_error", "down"),
+            (Some(401), "api_error", "down"),
+            (None, "api_error", "down"),
+            (Some(400), "api_error", "failed"),
+            (None, "max_turns", "failed"),
+        ] {
+            let envelope = serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": true,
+                "api_error_status": status, "terminal_reason": reason,
+                "result": "API Error: fake",
+            });
+            std::fs::write(dir.path().join("envelope"), envelope.to_string()).unwrap();
+            let got = match p.complete_json("q").await.expect_err("an error") {
+                LlmError::RateLimited { .. } => "limited",
+                LlmError::NotAvailable(m) => {
+                    assert!(m.contains("API Error: fake"), "{m}");
+                    "down"
+                }
+                LlmError::RequestFailed { .. } => "failed",
+                other => panic!("{status:?}: {other:?}"),
+            };
+            assert_eq!(got, want, "{status:?} {reason}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("retries")).unwrap(),
+            "3"
+        );
+    }
+
+    /// A failed call is reported as not served only when its envelope shows
+    /// that. The figures are those claude 2.1.354 reports when every request is
+    /// refused, when a request is refused after an answered turn, and when an
+    /// answer breaks off (with and without a cost); the rest leave one figure
+    /// out or set it alone. Kills: reading the error alone, dropping any one
+    /// figure from the rule, and taking a missing figure for a zero.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_call_is_not_served_only_when_its_envelope_shows_it() {
+        let dir = tempfile::tempdir().expect("fake dir");
+        let script = dir.path().join("fake-claude");
+        let d = dir.path().display().to_string();
+        write_fake_claude(
+            &script,
+            &format!("#!/bin/sh\ncat '{d}/envelope'\necho 'HTTP 429' >&2\nexit 1\n"),
+        );
+        let p = test_provider(&script.display().to_string(), "claude-sonnet-5-6");
+        let none = serde_json::json!({});
+        let used = serde_json::json!({"claude-sonnet-5-6": {"outputTokens": 700}});
+        let zero = serde_json::json!({"input_tokens": 0, "output_tokens": 0});
+        let some = serde_json::json!({"input_tokens": 900, "output_tokens": 700});
+        let started = serde_json::json!({"input_tokens": 900, "output_tokens": 0});
+        let output = serde_json::json!({"input_tokens": 0, "output_tokens": 1});
+        let null = serde_json::Value::Null;
+        for (status, cost, models, usage, not_served) in [
+            (Some(429), Some(0.0), &none, &zero, true),
+            (Some(529), Some(0.0), &none, &zero, true),
+            (None, Some(0.0), &none, &zero, true),
+            (Some(429), Some(0.0088), &used, &some, false),
+            (Some(529), Some(0.0088), &used, &some, false),
+            (None, Some(0.0052), &used, &some, false),
+            (None, Some(0.0), &none, &started, false),
+            (Some(529), Some(0.0), &none, &output, false),
+            (Some(529), Some(0.0), &used, &zero, false),
+            (Some(529), Some(0.0088), &none, &zero, false),
+            (Some(529), None, &none, &zero, false),
+            (Some(529), Some(0.0), &null, &zero, false),
+            (Some(529), Some(0.0), &none, &null, false),
+        ] {
+            let envelope = serde_json::json!({
+                "type": "result", "subtype": "success", "is_error": true,
+                "api_error_status": status, "terminal_reason": "api_error",
+                "result": "API Error: fake", "total_cost_usd": cost,
+                "modelUsage": models, "usage": usage,
+            });
+            std::fs::write(dir.path().join("envelope"), envelope.to_string()).unwrap();
+            let (out, said) = crate::clients::call_model::capture(p.complete_json("q")).await;
+            assert!(
+                matches!(
+                    out,
+                    Err(LlmError::RateLimited { .. } | LlmError::NotAvailable(_))
+                ),
+                "{envelope}: {out:?}"
+            );
+            assert_eq!(said.not_served, not_served, "{envelope}");
+        }
+        std::fs::write(dir.path().join("envelope"), "").unwrap();
+        let (out, said) = crate::clients::call_model::capture(p.complete_json("q")).await;
+        assert!(matches!(out, Err(LlmError::RateLimited { .. })), "{out:?}");
+        assert!(!said.not_served, "a limit read off stderr shows nothing");
     }
 
     /// A provider over a fake `claude` that prints whatever envelope is in

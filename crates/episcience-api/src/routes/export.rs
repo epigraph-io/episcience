@@ -29,7 +29,13 @@ struct ClaimEntry {
     labels: Vec<String>,
     created_at: chrono::DateTime<Utc>,
     agent_name: String,
+    /// No longer current: superseded, retracted or a duplicate.
+    retired: bool,
 }
+
+/// The line printed under a retired entry's header. A notebook keeps such an
+/// entry, but a reader must not take it for the current record.
+const RETIRED_MARK: &str = "RETIRED: superseded, retracted or a duplicate; not the current record";
 
 /// The width of a text line: A4 less the two margins.
 const TEXT_WIDTH: f32 = 170.0;
@@ -106,6 +112,14 @@ fn render_entry(
         *y -= Mm(5.0);
     }
 
+    if entry.retired {
+        for rl in &wrap(RETIRED_MARK, Font::Bold, 9.0, TEXT_WIDTH) {
+            new_page_if_needed(doc, layer, y, page_bottom, margin_top);
+            layer.use_text(rl, 9.0, margin_left, *y, fonts.get(Font::Bold));
+            *y -= Mm(4.0);
+        }
+    }
+
     // Claim ID + truth value + labels (mono)
     let labels_str = if entry.labels.is_empty() {
         String::from("none")
@@ -133,7 +147,9 @@ fn render_entry(
     *y -= Mm(4.0);
 }
 
-const EXPORT_MAX_ROWS: i64 = 1000;
+/// The most claims one export holds. A larger selection is refused, never cut:
+/// the header states the whole period and the hash covers every entry.
+const EXPORT_MAX_ROWS: usize = 1000;
 
 async fn export_notebook_pdf(
     State(state): State<ElnState>,
@@ -146,9 +162,11 @@ async fn export_notebook_pdf(
         .ok_or_else(|| ApiError::Validation("invalid 'from' date".into()))
         .map(|dt| Utc.from_utc_datetime(&dt))?;
 
-    let to_dt = params
+    // The start of the day after 'to', exclusive: all of the last day counts.
+    let end_dt = params
         .to
-        .and_hms_opt(23, 59, 59)
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
         .ok_or_else(|| ApiError::Validation("invalid 'to' date".into()))
         .map(|dt| Utc.from_utc_datetime(&dt))?;
 
@@ -171,10 +189,11 @@ async fn export_notebook_pdf(
     let sql = viewer.splice(
         r#"
         SELECT c.id, c.content, c.agent_id, c.truth_value, c.labels, c.created_at,
+               NOT c.is_current AS retired,
                COALESCE(a.display_name, c.agent_id::text) AS agent_name
         FROM claims c
         LEFT JOIN agents a ON a.id = c.agent_id
-        WHERE c.created_at >= $1 AND c.created_at <= $2
+        WHERE c.created_at >= $1 AND c.created_at < $2
           AND ($3::uuid IS NULL OR c.agent_id = $3)
           AND ($4::text IS NULL OR c.labels @> ARRAY[$4::text])
           /* {VISIBILITY:c} */
@@ -185,10 +204,10 @@ async fn export_notebook_pdf(
     );
     let mut q = sqlx::query(&sql)
         .bind(from_dt)
-        .bind(to_dt)
+        .bind(end_dt)
         .bind(params.agent_id)
         .bind(params.label.as_deref())
-        .bind(EXPORT_MAX_ROWS);
+        .bind(EXPORT_MAX_ROWS as i64 + 1);
     if let Some(groups) = viewer.group_bind() {
         q = q.bind(groups);
     }
@@ -197,6 +216,12 @@ async fn export_notebook_pdf(
         .await
         .map_err(|e| ApiError::Internal(format!("query failed: {e}")))?;
     drop(conn);
+    if rows.len() > EXPORT_MAX_ROWS {
+        return Err(ApiError::Validation(format!(
+            "more than {EXPORT_MAX_ROWS} claims match, the most one export holds; \
+             narrow the dates, or add 'agent_id' or 'label'"
+        )));
+    }
 
     let entries: Vec<ClaimEntry> = rows
         .iter()
@@ -209,6 +234,7 @@ async fn export_notebook_pdf(
                 labels,
                 created_at: row.get("created_at"),
                 agent_name: row.get("agent_name"),
+                retired: row.get("retired"),
             }
         })
         .collect();
@@ -220,6 +246,9 @@ async fn export_notebook_pdf(
         hash_input.push_str(&entry.content);
         hash_input.push_str(&entry.truth_value.to_string());
         hash_input.push_str(&entry.created_at.to_rfc3339());
+        if entry.retired {
+            hash_input.push_str(RETIRED_MARK);
+        }
     }
     let content_hash = ContentHasher::hash(hash_input.as_bytes());
     let hash_hex = hex::encode(content_hash);
@@ -333,6 +362,7 @@ mod tests {
             labels: vec!["β-sheet".into()],
             created_at: Utc::now(),
             agent_name: "Zoë Łuk".into(),
+            retired: false,
         };
         let mut y = Mm(277.0);
         render_entry(
@@ -352,6 +382,74 @@ mod tests {
             "— Zoë Łuk",
         ] {
             assert!(text.contains(want), "{want:?} not in {text:?}");
+        }
+    }
+
+    fn entry(content: &str) -> ClaimEntry {
+        ClaimEntry {
+            id: Uuid::nil(),
+            content: content.into(),
+            truth_value: 0.5,
+            labels: vec![],
+            created_at: Utc::now(),
+            agent_name: "A".into(),
+            retired: false,
+        }
+    }
+
+    fn render(e: &ClaimEntry) -> Vec<u8> {
+        let (doc, page, layer) = PdfDocument::new("t", Mm(210.0), Mm(297.0), "Layer 1");
+        let fonts = Fonts::embed(&doc).unwrap();
+        let mut layer = doc.get_page(page).get_layer(layer);
+        let mut y = Mm(277.0);
+        render_entry(
+            &mut layer,
+            &doc,
+            e,
+            &fonts,
+            Mm(20.0),
+            &mut y,
+            Mm(30.0),
+            Mm(277.0),
+        );
+        doc.save_to_bytes().unwrap()
+    }
+
+    /// A retired claim says so on the page, above its text; a current one does
+    /// not. Kills: the mark dropped, printed on every entry, or put last.
+    #[test]
+    fn a_retired_entry_is_marked() {
+        use crate::pdf_text::tests::extract;
+        let mut e = entry("the old reading");
+        assert!(!extract(&render(&e)).join(" ").contains("RETIRED"));
+        e.retired = true;
+        let text = extract(&render(&e)).join(" ");
+        let mark = text.find(RETIRED_MARK).expect("the mark is printed");
+        assert!(mark < text.find("the old reading").expect("the text is kept"));
+    }
+
+    /// 500 characters without a space, in the text, the author and a label,
+    /// stay between the margins with none lost. Kills: a line broken only at
+    /// spaces, for any of the three.
+    #[test]
+    fn a_long_unbroken_string_stays_inside_the_margins() {
+        use crate::pdf_text::{tests::extract, width};
+        let mut e = entry(&"W".repeat(500));
+        e.agent_name = "M".repeat(500);
+        e.labels = vec!["Q".repeat(500)];
+        let lines = extract(&render(&e));
+        for (ch, font, size) in [
+            ('W', Font::Regular, 9.0),
+            ('M', Font::Bold, 10.0),
+            ('Q', Font::Mono, 8.0),
+        ] {
+            let of: Vec<&String> = lines.iter().filter(|l| l.contains(ch)).collect();
+            let printed: usize = of.iter().map(|l| l.matches(ch).count()).sum();
+            assert_eq!(printed, 500, "{ch}");
+            for l in of {
+                // Every line starts at the left margin (20 mm).
+                assert!(20.0 + width(l, font, size) <= 190.0 + 1e-3, "{l}");
+            }
         }
     }
 

@@ -35,7 +35,7 @@ pub struct WikiPageRow {
     pub stale_since: Option<DateTime<Utc>>,
 }
 
-/// One generation of a page (any status).
+/// One generation of a page (any status but `deleted`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, sqlx::FromRow)]
 pub struct WikiVersion {
     pub synthesis_id: Uuid,
@@ -49,7 +49,7 @@ pub struct WikiVersion {
 pub struct WikiPageDetail {
     pub page: WikiPageRow,
     pub narrative: String,
-    /// Every generation for the page's key, newest first, any status.
+    /// Every generation for the page's key, newest first, any status but `deleted`.
     pub history: Vec<WikiVersion>,
 }
 
@@ -154,6 +154,7 @@ impl WikiRepository {
               WHERE s.owner_group_id = $1
                 AND s.wiki_key = $2
                 AND s.skill_name = $3
+                AND s.status <> 'deleted'
                 /* {VISIBILITY:s} */
               ORDER BY s.created_at DESC, s.id DESC",
             4,
