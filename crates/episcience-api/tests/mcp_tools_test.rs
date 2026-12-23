@@ -272,6 +272,74 @@ async fn synthesize_returns_queued_when_no_wait() {
     cleanup_synthesis(&pool, id).await;
 }
 
+/// `synthesize` refuses input the pipeline cannot use as invalid params, with
+/// nothing written: a query over the limit, an unknown `traversal_config`
+/// field, an out-of-range value. A partial config is accepted and queued as
+/// sent. Kills: the MCP path skipping the checks the REST route makes.
+#[tokio::test]
+async fn synthesize_refuses_unusable_input_and_writes_nothing() {
+    let pool = connect().await;
+    let me = testdb::principal(&pool, "agent").await;
+    let (server, _) = build_server(pool.clone()).await;
+    let caller = as_caller(&server, me.agent).await;
+    let args = |query: String, traversal_config: Option<serde_json::Value>| {
+        Parameters(SynthesizeArgs {
+            query,
+            traversal_config,
+            parent_synthesis_id: None,
+            prereq_synthesis_ids: vec![],
+            wait_for_completion: false,
+            timeout_seconds: 0,
+            visibility: "group".to_string(),
+            owner_group_id: None,
+        })
+    };
+    let oversize = "q".repeat(episcience_core::synthesis::MAX_QUERY_BYTES + 1);
+    for (a, says) in [
+        (args(oversize, None), "the limit is"),
+        (
+            args("q".into(), Some(serde_json::json!({"max_hop": 1}))),
+            "max_hop",
+        ),
+        (
+            args("q".into(), Some(serde_json::json!({"max_hops": 200}))),
+            "max_hops",
+        ),
+    ] {
+        let e = server
+            .synthesize(a, caller.clone())
+            .await
+            .expect_err("refused");
+        assert_eq!(e.code, rmcp::model::ErrorCode::INVALID_PARAMS, "{e:?}");
+        assert!(e.message.contains(says), "{e:?}");
+    }
+    let mine: i64 = sqlx::query_scalar("SELECT count(*) FROM syntheses WHERE agent_id = $1")
+        .bind(me.agent)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mine, 0, "a refusal writes nothing");
+
+    let partial = serde_json::json!({"max_hops": 1});
+    let ok = server
+        .synthesize(args("q".into(), Some(partial.clone())), caller)
+        .await
+        .expect("a partial config is accepted");
+    let id: Uuid = body_json(&ok)["synthesis_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let queued: serde_json::Value =
+        sqlx::query_scalar("SELECT payload->'traversal_config' FROM synthesis_jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, partial);
+    cleanup_synthesis(&pool, id).await;
+}
+
 // ─── Test 2 (skipped per spec) ───────────────────────────────────────────────
 //
 // `synthesize_with_wait_returns_complete_after_poll` would require either a

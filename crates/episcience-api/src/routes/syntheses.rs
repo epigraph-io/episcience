@@ -23,7 +23,7 @@ use axum::{
 use serde::Deserialize;
 use uuid::Uuid;
 
-use episcience_core::synthesis::{Cluster, StalenessEvent, Synthesis, SynthesisStatus};
+use episcience_core::synthesis::{Cluster, StalenessEvent, Synthesis, SynthesisStatus, Visibility};
 use episcience_core::wiki::WIKI_SKILL_NAME;
 use episcience_core::Ownership;
 use episcience_db::errors::DbError;
@@ -34,13 +34,17 @@ use episcience_db::{
 
 use crate::auth::tenancy::{child_ownership, root_ownership, RequestedVisibility, SHARES_RETIRED};
 use crate::errors::ApiError;
-use crate::jobs::synthesis_job::SynthesisJobPayload;
+use crate::jobs::synthesis_job::{check_public_workflow, check_submission, SynthesisJobPayload};
 use crate::middleware::{AuthContext, CallerViewer};
 use crate::state::ElnState;
 
 #[derive(Debug, Deserialize)]
 pub struct CreateSynthesisRequest {
+    /// At most `episcience_core::synthesis::MAX_QUERY_BYTES` (422 over it).
     pub query: String,
+    /// Any subset of `TraversalConfig`'s fields; an omitted one keeps the
+    /// skill's value, else the default. An unknown field or an invalid value
+    /// is a 422.
     #[serde(default)]
     pub traversal_config: Option<serde_json::Value>,
     #[serde(default)]
@@ -66,7 +70,8 @@ pub struct CreateSynthesisRequest {
     /// job will emit a `REFINES target_kind="workflow"` provo edge and include
     /// the id in `synthesis.complete` / `synthesis.failed` events so the
     /// triggering workflow can correlate the result. Omit for direct REST /
-    /// MCP calls.
+    /// MCP calls. On a `public` synthesis it must name a workflow the caller
+    /// can read (422), because publishing writes an edge to it.
     #[serde(default)]
     pub workflow_run_id: Option<Uuid>,
     /// Autonomy level that produced this synthesis: "co_pilot" | "autopilot" | "autonomous".
@@ -86,9 +91,10 @@ const DEFAULT_SKILL_NAME: &str = "baseline";
 
 /// Internal helper shared by `create_synthesis` and `refine_synthesis`.
 /// Generates an id, inserts the synthesis row + job row on the caller's
-/// `write_as` transaction, and returns the new id. All caller-side
-/// validation (e.g. parent readability) runs earlier in the same
-/// transaction; the caller commits.
+/// `write_as` transaction, and returns the new id. Refuses (422) an oversize
+/// query, an invalid `traversal_config` and, for a public synthesis, an
+/// unreadable workflow; the rest of the caller-side validation (e.g. parent
+/// readability) runs earlier in the same transaction. The caller commits.
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_synthesis(
     tx: &mut sqlx::PgConnection,
@@ -102,6 +108,13 @@ async fn enqueue_synthesis(
     workflow_run_id: Option<Uuid>,
     autonomy_level: Option<&str>,
 ) -> Result<Uuid, ApiError> {
+    check_submission(query, traversal_config.as_ref()).map_err(ApiError::Validation)?;
+    if let (Some(workflow), Visibility::Public) = (workflow_run_id, owner.visibility) {
+        check_public_workflow(&mut *tx, workflow)
+            .await
+            .map_err(|e| ApiError::Internal(format!("read the workflow: {e}")))?
+            .map_err(ApiError::Validation)?;
+    }
     let id = Uuid::now_v7();
     let payload = SynthesisJobPayload {
         synthesis_id: id,

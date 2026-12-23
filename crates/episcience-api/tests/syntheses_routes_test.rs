@@ -225,6 +225,118 @@ async fn post_syntheses_empty_query_returns_422() {
     );
 }
 
+/// Input the pipeline cannot use is refused at submission (422) with nothing
+/// written, on create and on refine: a query over the limit, an unknown
+/// `traversal_config` field, an out-of-range value, and (public only) a
+/// `workflow_run_id` that names no workflow the caller can read: absent, or
+/// another group's, with the same message. The boundary query, a partial
+/// config, and a group synthesis naming that workflow are accepted. Kills:
+/// any check missing from either route, one that writes first, and a workflow
+/// check that ignores the visibility or tells the two unreadable cases apart.
+#[tokio::test]
+async fn unusable_input_is_refused_at_submission_and_writes_nothing() {
+    let pool = connect().await;
+    let server = build_test_server(pool.clone()).await;
+    let me = testdb::principal(&pool, "submitter").await;
+    let other = testdb::principal(&pool, "other").await;
+    let (hn, hv) = bearer(&mint_test_jwt(me.agent));
+    let limit = episcience_core::synthesis::MAX_QUERY_BYTES;
+    let theirs = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
+         VALUES ($1, $2, 'a goal', 'group', $3)",
+    )
+    .bind(theirs)
+    .bind(format!("wf-{theirs}"))
+    .bind(other.personal_group)
+    .execute(&pool)
+    .await
+    .expect("another group's workflow");
+    let absent = Uuid::now_v7();
+    let mine = || async {
+        sqlx::query_scalar::<_, Uuid>("SELECT id FROM syntheses WHERE agent_id = $1 ORDER BY id")
+            .bind(me.agent)
+            .fetch_all(&pool)
+            .await
+            .expect("my syntheses")
+    };
+
+    let resp = server
+        .post("/api/v1/eln/syntheses")
+        .add_header(hn.clone(), hv.clone())
+        .json(&serde_json::json!({
+            "query": "q".repeat(limit),
+            "traversal_config": {"max_hops": 1},
+            "workflow_run_id": absent,
+        }))
+        .await;
+    assert_eq!(resp.status_code(), 202, "{}", resp.text());
+    let parent: Uuid = resp.json::<serde_json::Value>()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(mine().await, vec![parent]);
+
+    let refine = format!("/api/v1/eln/syntheses/{parent}/refine");
+    let mut workflow_refusals = Vec::new();
+    for (path, body, says) in [
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q".repeat(limit + 1)}),
+            "the limit is",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "traversal_config": {"max_hop": 1}}),
+            "max_hop",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "traversal_config": {"relevance_prune": 2}}),
+            "relevance_prune",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": absent}),
+            "names no workflow",
+        ),
+        (
+            "/api/v1/eln/syntheses",
+            serde_json::json!({"query": "q", "visibility": "public", "workflow_run_id": theirs}),
+            "names no workflow",
+        ),
+        (
+            refine.as_str(),
+            serde_json::json!({"query": "q".repeat(limit + 1)}),
+            "the limit is",
+        ),
+        (
+            refine.as_str(),
+            serde_json::json!({"traversal_config": {"max_hop": 1}}),
+            "max_hop",
+        ),
+    ] {
+        let resp = server
+            .post(path)
+            .add_header(hn.clone(), hv.clone())
+            .json(&body)
+            .await;
+        let text = resp.text();
+        assert_eq!(resp.status_code(), 422, "{path} ({says}): {text}");
+        assert!(text.contains(says), "{path}: {text}");
+        if says == "names no workflow" {
+            workflow_refusals.push(
+                text.replace(&absent.to_string(), "ID")
+                    .replace(&theirs.to_string(), "ID"),
+            );
+        }
+    }
+    assert_eq!(workflow_refusals[0], workflow_refusals[1]);
+    assert_eq!(mine().await, vec![parent], "a refusal writes nothing");
+    cleanup_synthesis(&pool, parent).await;
+}
+
 // ──────────────────────────────────────────────────────────────────────────────
 // Test 4: no auth header → 401
 // ──────────────────────────────────────────────────────────────────────────────

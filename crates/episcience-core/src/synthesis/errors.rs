@@ -19,6 +19,13 @@ pub enum SynthesisError {
     CostBudgetExceeded { limit: u32 },
     #[error("LLM error: {0}")]
     Llm(String),
+    /// The job's own input can never run (a query over
+    /// [`crate::synthesis::MAX_QUERY_BYTES`], a public synthesis naming a
+    /// workflow its principal cannot read): terminal, decided before any model
+    /// call. Submission refuses the same input; this covers a job queued
+    /// before it did, or whose workflow has gone since.
+    #[error("the synthesis cannot run: {0}")]
+    InvalidRequest(String),
     /// The provider cannot serve ANY request now: a usage or rate limit
     /// (`retry_after_secs` is `Some`) or an outage (`None`). It says nothing
     /// about the request, so the worker puts the job back without using one of

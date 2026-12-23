@@ -42,6 +42,63 @@ pub struct TraversalConfig {
     pub max_subgraph_size: usize,
 }
 
+/// A caller's `traversal_config` as submitted: every field optional, any other
+/// name refused.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TraversalOverrides {
+    max_hops: Option<u8>,
+    edge_types: Option<Vec<EdgeType>>,
+    follow_via_paper: Option<bool>,
+    relevance_prune: Option<f64>,
+    max_subgraph_size: Option<usize>,
+}
+
+impl TraversalConfig {
+    /// The most hops a caller may ask for.
+    pub const MAX_HOPS: u8 = 10;
+    /// The largest subgraph a caller may ask for.
+    pub const MAX_SUBGRAPH_SIZE: usize = 10_000;
+
+    /// This config with the fields `json` names replaced; a field it omits
+    /// (or sets to null) keeps this config's value.
+    ///
+    /// # Errors
+    /// What is wrong with `json`: not an object, a field this config does not
+    /// have, a value of the wrong type or out of range.
+    pub fn with_overrides(self, json: &serde_json::Value) -> Result<Self, String> {
+        if !json.is_object() {
+            return Err("traversal_config must be a JSON object".into());
+        }
+        let o = TraversalOverrides::deserialize(json)
+            .map_err(|e| format!("invalid traversal_config: {e}"))?;
+        if o.max_hops.is_some_and(|h| h > Self::MAX_HOPS) {
+            return Err(format!(
+                "invalid traversal_config: max_hops must be at most {}",
+                Self::MAX_HOPS
+            ));
+        }
+        if o.relevance_prune.is_some_and(|r| !(0.0..=1.0).contains(&r)) {
+            return Err("invalid traversal_config: relevance_prune must be between 0 and 1".into());
+        }
+        if o.max_subgraph_size
+            .is_some_and(|n| !(1..=Self::MAX_SUBGRAPH_SIZE).contains(&n))
+        {
+            return Err(format!(
+                "invalid traversal_config: max_subgraph_size must be between 1 and {}",
+                Self::MAX_SUBGRAPH_SIZE
+            ));
+        }
+        Ok(Self {
+            max_hops: o.max_hops.unwrap_or(self.max_hops),
+            edge_types: o.edge_types.unwrap_or(self.edge_types),
+            follow_via_paper: o.follow_via_paper.unwrap_or(self.follow_via_paper),
+            relevance_prune: o.relevance_prune.unwrap_or(self.relevance_prune),
+            max_subgraph_size: o.max_subgraph_size.unwrap_or(self.max_subgraph_size),
+        })
+    }
+}
+
 impl Default for TraversalConfig {
     fn default() -> Self {
         Self {
@@ -160,6 +217,79 @@ mod tests {
                         .map(|t| (*dst, *t))
                 })
                 .collect()
+        }
+    }
+
+    /// A named field replaces the base's, every omitted one keeps the BASE's
+    /// value. Kills: requiring all five fields, and merging over
+    /// `TraversalConfig::default()`.
+    #[test]
+    fn overrides_replace_only_the_fields_they_name() {
+        let base = TraversalConfig {
+            max_hops: 3,
+            edge_types: vec![EdgeType::Methodology],
+            follow_via_paper: false,
+            relevance_prune: 0.55,
+            max_subgraph_size: 77,
+        };
+        let got = base
+            .with_overrides(&serde_json::json!({"max_hops": 1}))
+            .expect("a partial config");
+        assert_eq!(got.max_hops, 1);
+        assert_eq!(got.edge_types, vec![EdgeType::Methodology]);
+        assert!(!got.follow_via_paper);
+        assert_eq!(got.relevance_prune, 0.55);
+        assert_eq!(got.max_subgraph_size, 77);
+    }
+
+    #[test]
+    fn overrides_refuse_unknown_fields_wrong_types_and_out_of_range_values() {
+        for (bad, named) in [
+            (serde_json::json!({"max_hop": 1}), "max_hop"),
+            (serde_json::json!({"max_hops": "1"}), "invalid type"),
+            (serde_json::json!({"max_hops": 11}), "max_hops"),
+            (serde_json::json!({"edge_types": ["Refutes"]}), "Refutes"),
+            (
+                serde_json::json!({"relevance_prune": 1.5}),
+                "relevance_prune",
+            ),
+            (
+                serde_json::json!({"relevance_prune": -0.1}),
+                "relevance_prune",
+            ),
+            (
+                serde_json::json!({"max_subgraph_size": 0}),
+                "max_subgraph_size",
+            ),
+            (
+                serde_json::json!({"max_subgraph_size": 10_001}),
+                "max_subgraph_size",
+            ),
+            (serde_json::json!([1]), "object"),
+            (serde_json::json!("max_hops"), "object"),
+        ] {
+            let e = TraversalConfig::default()
+                .with_overrides(&bad)
+                .expect_err(&bad.to_string());
+            assert!(e.contains(named), "{bad}: {e}");
+        }
+    }
+
+    /// Submission accepts what the shipped skills themselves use.
+    #[test]
+    fn every_shipped_config_is_within_the_accepted_ranges() {
+        let shipped: Vec<TraversalConfig> = crate::synthesis::skills::registered_names()
+            .filter_map(crate::synthesis::skills::load_by_name)
+            .filter_map(|s| s.traversal_config())
+            .chain([TraversalConfig::default()])
+            .collect();
+        assert!(shipped.len() > 1, "some skill ships a config");
+        for cfg in shipped {
+            let json = serde_json::to_value(&cfg).unwrap();
+            let back = TraversalConfig::default()
+                .with_overrides(&json)
+                .expect("a shipped config is accepted");
+            assert_eq!(serde_json::to_value(&back).unwrap(), json);
         }
     }
 

@@ -25,6 +25,7 @@ use episcience_core::Ownership;
 use episcience_db::{SynthesisJobsRepository, SynthesisRepository};
 
 use crate::auth::tenancy::{child_ownership, root_ownership, RequestedVisibility};
+use crate::jobs::synthesis_job::check_submission;
 use crate::mcp::errors::{from_api, internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::{from_refusal, EpiscienceServer};
 use crate::middleware::AuthContext;
@@ -42,13 +43,14 @@ pub(crate) const POLL_TIMEOUT_CAP_SECS: u64 = 600;
 pub struct SynthesizeArgs {
     /// Natural-language query for synthesis (e.g. "consensus on DNA origami
     /// thermal stability").
-    #[schemars(description = "Natural-language query for synthesis")]
+    #[schemars(description = "Natural-language query for synthesis (at most 16384 bytes)")]
     pub query: String,
 
-    /// Optional traversal config override. If omitted the worker uses
-    /// pipeline defaults.
+    /// Optional traversal config override: any subset of `TraversalConfig`'s
+    /// fields. An omitted field (or config) keeps the pipeline default; an
+    /// unknown field or an invalid value is refused.
     #[schemars(
-        description = "Optional traversal config (TraversalConfig JSON); omit for pipeline defaults"
+        description = "Optional traversal config: any of max_hops, edge_types, follow_via_paper, relevance_prune, max_subgraph_size; an omitted field keeps the pipeline default"
     )]
     #[serde(default)]
     pub traversal_config: Option<serde_json::Value>,
@@ -232,14 +234,16 @@ pub(crate) struct EnqueueSpec<'a> {
 /// `synthesis_jobs` row on the caller's stamped transaction `tx`, so either
 /// both land or neither (the worker never sees an orphaned synthesis row
 /// without a job). Mirrors `routes/syntheses.rs::enqueue_synthesis`. The row
-/// is authored by, and the job acts as, the authenticated caller. Returns the
-/// new synthesis id; the caller commits.
+/// is authored by, and the job acts as, the authenticated caller. An oversize
+/// query or an invalid `traversal_config` is refused as invalid params.
+/// Returns the new synthesis id; the caller commits.
 pub(crate) async fn enqueue(
     tx: &mut PgConnection,
     server: &EpiscienceServer,
     auth: &AuthContext,
     spec: EnqueueSpec<'_>,
 ) -> Result<Uuid, McpError> {
+    check_submission(spec.query, spec.traversal_config.as_ref()).map_err(invalid_params)?;
     let id = Uuid::now_v7();
     let mut payload = serde_json::json!({
         "synthesis_id": id,

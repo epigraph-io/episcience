@@ -2237,6 +2237,147 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
 }
 
+/// Set one field of synthesis `id`'s queued payload.
+async fn set_payload(a: &PgPool, id: Uuid, field: &str, value: serde_json::Value) {
+    let n = sqlx::query(
+        "UPDATE synthesis_jobs SET payload = jsonb_set(payload, ARRAY[$2::text], $3) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(field)
+    .bind(value)
+    .execute(a)
+    .await
+    .expect("set the payload field")
+    .rows_affected();
+    assert_eq!(n, 1);
+}
+
+/// A public workflow row.
+async fn workflow(a: &PgPool, owner: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id)
+         VALUES ($1, $2, 'a goal', 'public', $3)",
+    )
+    .bind(id)
+    .bind(format!("wf-{id}"))
+    .bind(owner)
+    .execute(a)
+    .await
+    .expect("seed a workflow");
+    id
+}
+
+/// A queued job that can never run to the end costs NO model call and is not
+/// retried: a query over the limit (whatever the row's visibility), and a
+/// public synthesis whose workflow does not exist (its edge to it would be
+/// refused only at publishing, after every call). Kills: either check missing
+/// from the worker, one placed after stage 4, and one that is retried.
+#[tokio::test]
+async fn a_job_that_can_never_run_fails_before_any_model_call() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let oversize = "q".repeat(episcience_core::synthesis::MAX_QUERY_BYTES + 1);
+    for (visibility, field, value, says) in [
+        (
+            Visibility::Group,
+            "query",
+            serde_json::json!(oversize),
+            "the limit is",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(Uuid::now_v7()),
+            "names no workflow",
+        ),
+    ] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
+        set_payload(a, s, field, value).await;
+        let llm = Arc::new(RefusingLlm::default());
+        let w = worker(&db, llm.clone()).await;
+        match w.run_once().await.unwrap() {
+            JobOutcome::Failed { job, reason } => {
+                assert_eq!(job, s);
+                assert!(reason.contains(says), "{reason}");
+            }
+            other => panic!("{field}: expected a final failure, got {other:?}"),
+        }
+        assert_eq!(*llm.calls.lock().unwrap(), 0, "{field}: no model call");
+        assert_eq!(job(a, s).await.2, 1, "{field}: one attempt");
+        assert_eq!(status(a, s).await.0, "failed");
+    }
+}
+
+/// The workflow check refuses only what publishing would: a public synthesis
+/// naming a real workflow publishes its edge to it, and a group synthesis
+/// (whose edges are deferred) completes whatever it names. Kills: a check that
+/// ignores the visibility, or that refuses every workflow id.
+#[tokio::test]
+async fn a_synthesis_whose_workflow_does_not_block_it_completes() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let real = workflow(a, h1.personal_group).await;
+    for (visibility, named, edges) in [
+        (Visibility::Public, real, 1_i64),
+        (Visibility::Group, Uuid::now_v7(), 0),
+    ] {
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
+        set_payload(a, s, "workflow_run_id", serde_json::json!(named)).await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+        let written: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM edges WHERE source_id = $1 AND target_id = $2 AND target_type = 'workflow'",
+        )
+        .bind(s)
+        .bind(named)
+        .fetch_one(a)
+        .await
+        .unwrap();
+        assert_eq!(written, edges);
+    }
+}
+
+/// `{"max_hops": 1}` takes effect: the run's recorded traversal config has it,
+/// with every other field from the row's skill. Kills: dropping a partial
+/// config, and filling its gaps from the schema default.
+#[tokio::test]
+async fn a_partial_traversal_config_is_applied_over_the_skills() {
+    use episcience_core::synthesis::skills::load_by_name;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE syntheses SET skill_name = 'literature' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    set_payload(a, s, "traversal_config", serde_json::json!({"max_hops": 1})).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    let mut want = load_by_name("literature")
+        .and_then(|k| k.traversal_config())
+        .expect("the skill has a config");
+    assert_ne!(want.max_hops, 1);
+    want.max_hops = 1;
+    assert_eq!(
+        recorded_config(a, s).await,
+        serde_json::to_value(want).unwrap()
+    );
+}
+
+/// The traversal config the run of synthesis `id` recorded in its snapshot.
+async fn recorded_config(a: &PgPool, id: Uuid) -> serde_json::Value {
+    sqlx::query_scalar("SELECT subgraph_snapshot->'traversal_config' FROM syntheses WHERE id = $1")
+        .bind(id)
+        .fetch_one(a)
+        .await
+        .expect("the recorded traversal config")
+}
+
 /// A panic in a stage ends that job, not the worker: `failed` after one
 /// attempt and one model call, the synthesis row `failed` with a reason that
 /// does not quote the panic message, and the same worker goes on to run the

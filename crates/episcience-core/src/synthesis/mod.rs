@@ -19,6 +19,26 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// The longest query a synthesis may carry, in bytes. The compose call sends
+/// the query with every cluster summary as one process argument, which Linux
+/// caps at 128 KiB; the narration calls do not carry it, so an oversize query
+/// would fail only after they were all paid for.
+pub const MAX_QUERY_BYTES: usize = 16 * 1024;
+
+/// Refuse a query over [`MAX_QUERY_BYTES`].
+///
+/// # Errors
+/// The message to report, naming both sizes.
+pub fn check_query_len(query: &str) -> Result<(), String> {
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(format!(
+            "query is {} bytes; the limit is {MAX_QUERY_BYTES}",
+            query.len()
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SynthesisStatus {

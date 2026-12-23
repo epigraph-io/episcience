@@ -49,6 +49,7 @@ use chrono::Utc;
 use epigraph_embeddings::EmbeddingService;
 use epigraph_interfaces::{LlmError, LlmProvider};
 use epigraph_jobs::{JobError, JobResult, JobResultMetadata};
+use episcience_core::synthesis::check_query_len;
 use episcience_core::synthesis::errors::SynthesisError;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};
 use episcience_db::repos::synthesis::RowLiveness;
@@ -70,9 +71,10 @@ use crate::jobs::session::{SessionError, StageSession, StageTx};
 pub struct SynthesisJobPayload {
     pub synthesis_id: Uuid,
     pub query: String,
-    /// JSON form of `episcience_core::synthesis::traversal::TraversalConfig`.
-    /// `None` means "use defaults"; an unparseable JSON value also falls back
-    /// to defaults (we don't fail the job on a malformed knob).
+    /// The fields of `episcience_core::synthesis::traversal::TraversalConfig`
+    /// the caller sets; an omitted one keeps the skill's value, else the
+    /// default ([`resolve_traversal_config`]). Submission refuses an unknown
+    /// field or an invalid value ([`check_submission`]).
     pub traversal_config: Option<serde_json::Value>,
     pub agent_id: Uuid,
     pub parent_synthesis_id: Option<Uuid>,
@@ -508,6 +510,49 @@ pub async fn refinement_principal(
     .flatten())
 }
 
+/// The checks every enqueue path (REST and MCP) makes on a request before it
+/// writes anything: the query's length and the `traversal_config`'s fields and
+/// ranges.
+///
+/// # Errors
+/// The message to report to the caller.
+pub fn check_submission(
+    query: &str,
+    traversal_config: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    check_query_len(query)?;
+    if let Some(json) = traversal_config {
+        TraversalConfig::default().with_overrides(json)?;
+    }
+    Ok(())
+}
+
+/// Refuse a `workflow_run_id` that names no workflow the session behind
+/// `conn` can read (missing and unreadable get the same message). Only for a
+/// PUBLIC synthesis: publishing writes its `REFINES` edge to the workflow as
+/// that principal, and the kernel refuses an edge to a workflow the writer
+/// cannot read. Any other synthesis defers its edges, so it can complete.
+///
+/// # Errors
+/// The outer error is the read's; the inner one the message to report.
+pub async fn check_public_workflow(
+    conn: &mut sqlx::PgConnection,
+    workflow_run_id: Uuid,
+) -> Result<Result<(), String>, sqlx::Error> {
+    let readable: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM workflows WHERE id = $1)")
+            .bind(workflow_run_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(if readable {
+        Ok(())
+    } else {
+        Err(format!(
+            "workflow_run_id {workflow_run_id} names no workflow the caller can read"
+        ))
+    })
+}
+
 /// Convert a [`SynthesisError`] into a `JobError`.
 ///
 /// A refusal ([`SynthesisError::Refused`]: the model or a safety classifier
@@ -515,7 +560,8 @@ pub async fn refinement_principal(
 /// `failed` without a retry: a re-run re-sends the same prompts, pays for
 /// them again and gets the same refusal. So does a panic
 /// ([`SynthesisError::Panicked`]): a re-run repeats the model calls up to the
-/// same defect.
+/// same defect. So does input that can never run
+/// ([`SynthesisError::InvalidRequest`]).
 ///
 /// Most other synthesis errors are transient (LLM transport, malformed JSON,
 /// DB blip, edge-service hiccup) so they map to `ProcessingFailed`, which the
@@ -524,13 +570,41 @@ pub async fn refinement_principal(
 /// permanent once we have observed which retries are useful in production.
 fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
-        SynthesisError::Refused(_) | SynthesisError::Panicked => JobError::PermanentFailure {
+        SynthesisError::Refused(_)
+        | SynthesisError::Panicked
+        | SynthesisError::InvalidRequest(_) => JobError::PermanentFailure {
             message: e.to_string(),
         },
         e => JobError::ProcessingFailed {
             message: e.to_string(),
         },
     }
+}
+
+/// The worker's own check, before any model call, that `payload` can run to the
+/// end: what submission refuses now may have been queued before it did, and a
+/// workflow can go away while the job waits.
+async fn check_runnable(
+    conn: &mut sqlx::PgConnection,
+    payload: &SynthesisJobPayload,
+) -> Result<(), StageError> {
+    check_query_len(&payload.query).map_err(SynthesisError::InvalidRequest)?;
+    let Some(workflow) = payload.workflow_run_id else {
+        return Ok(());
+    };
+    let public: bool =
+        sqlx::query_scalar("SELECT visibility = 'public' FROM syntheses WHERE id = $1")
+            .bind(payload.synthesis_id)
+            .fetch_one(&mut *conn)
+            .await
+            .map_err(db_err)?;
+    if public {
+        check_public_workflow(conn, workflow)
+            .await
+            .map_err(db_err)?
+            .map_err(SynthesisError::InvalidRequest)?;
+    }
+    Ok(())
 }
 
 /// Resolve `syntheses.skill_name` for `id` into a concrete skill. Unknown
@@ -597,30 +671,29 @@ pub use episcience_db::synthesis::novelty::select_novelty_backend;
 
 /// Resolve the effective traversal config for this run.
 ///
-/// Precedence (highest first):
-/// 1. Payload's explicit `traversal_config` (if present and parseable as
-///    `TraversalConfig`).
+/// Per field, precedence (highest first):
+/// 1. The payload's `traversal_config`, for each field it names.
 /// 2. Skill's `traversal_config()` override (skills with strong domain
 ///    opinions return `Some(_)`; baseline returns `None`).
 /// 3. `TraversalConfig::default()` — the schema default.
 ///
-/// A malformed payload config falls through to step 2, not to step 3 —
-/// rejecting an unparseable payload as a "no opinion" lets the skill
-/// have a say. This mirrors how the job handler already treats
-/// unparseable payloads as defaults (it does not fail the job).
+/// Submission refuses a malformed config ([`check_submission`]). One already
+/// queued is ignored as a whole, with a warning, rather than failing the job.
 pub fn resolve_traversal_config(
     payload_cfg: Option<&serde_json::Value>,
     skill: &dyn episcience_core::synthesis::skill::SynthesisSkill,
 ) -> TraversalConfig {
-    if let Some(json) = payload_cfg {
-        if let Ok(cfg) = serde_json::from_value::<TraversalConfig>(json.clone()) {
-            return cfg;
+    let base = skill.traversal_config().unwrap_or_default();
+    let Some(json) = payload_cfg else {
+        return base;
+    };
+    match base.clone().with_overrides(json) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            tracing::warn!(error = %e, "ignoring a queued job's traversal_config");
+            base
         }
     }
-    if let Some(cfg) = skill.traversal_config() {
-        return cfg;
-    }
-    TraversalConfig::default()
 }
 
 impl SynthesisJobHandler {
@@ -713,6 +786,7 @@ impl SynthesisJobHandler {
                 }
                 RowLiveness::Deleted => return Err(no_longer_live(synthesis_id, "deleted")),
             }
+            check_runnable(&mut tx, payload).await?;
             let skill = resolve_skill_for_row(&mut *tx, synthesis_id)
                 .await
                 .map_err(|e| db_err(format!("{e:?}")))?;
