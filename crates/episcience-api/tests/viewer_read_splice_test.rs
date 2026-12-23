@@ -26,10 +26,12 @@ use episcience_api::mcp::list_countersignatures::ListCountersignaturesArgs;
 use episcience_api::mcp::EpiscienceServer;
 use episcience_api::middleware::{AuthContext, JwtConfig};
 use episcience_api::state::ElnState;
+use episcience_db::NotebookRepository;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::Extensions;
 use sqlx::PgPool;
 use std::sync::Arc;
+use std::time::Duration;
 use testdb::{Principal, TestDb};
 use uuid::Uuid;
 
@@ -302,6 +304,67 @@ async fn fulltext_search_leaves_out_retired_claims_unless_asked() {
         ),
         all
     );
+}
+
+/// A limit below 1 answers one hit and one above the maximum answers the
+/// maximum. Kills: a negative LIMIT reaching Postgres (500), and no maximum.
+#[tokio::test]
+async fn fulltext_search_clamps_its_limit() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    copy_claim(&db.admin, c.h1_public.id, "clamp", 101, "now()").await;
+    for (limit, want) in [("-1", 1), ("0", 1), ("100000", 100)] {
+        let resp = search(&server, c.h1.agent, &[("q", "copy"), ("limit", limit)]).await;
+        assert_eq!(resp.status_code(), StatusCode::OK, "limit {limit}");
+        assert_eq!(
+            resp.json::<Vec<serde_json::Value>>().len(),
+            want,
+            "limit {limit}"
+        );
+    }
+}
+
+/// A search that cannot finish is stopped at its own time limit and answered
+/// 503, and the limit does not stay on the connection. Kills: no time limit
+/// (the request hangs until the lock goes), a limit set outside a transaction
+/// (it does nothing), and one left on the pooled session.
+#[tokio::test]
+async fn a_fulltext_search_is_stopped_at_its_time_limit() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+
+    let mut lock = db.admin.begin().await.unwrap();
+    sqlx::query("LOCK TABLE claims IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let limit = Duration::from_millis(NotebookRepository::SEARCH_TIMEOUT_MS.into());
+    let resp = tokio::time::timeout(limit * 3, search(&server, c.h1.agent, &[("q", &c.word)]))
+        .await
+        .expect("the search ends by itself while the table is locked");
+    assert_eq!(resp.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.text().contains("took too long"), "{}", resp.text());
+    lock.rollback().await.unwrap();
+
+    let app = testdb::app_db_for(&db.admin).await;
+    let viewer = testdb::viewer_of(&db.admin, c.h1.agent).await;
+    let mut conn = app.read_as(&viewer).await.unwrap();
+    let setting = "SELECT current_setting('statement_timeout')";
+    let before: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let hits = NotebookRepository::fulltext_search(&mut conn, &viewer, &c.word, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 3, "the search runs once the lock is gone");
+    let after: String = sqlx::query_scalar(setting)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
 }
 
 /// The export keeps a retired claim, and its hash covers the mark: retiring

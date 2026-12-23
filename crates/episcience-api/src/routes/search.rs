@@ -6,6 +6,7 @@ use uuid::Uuid;
 
 use crate::errors::ApiError;
 use crate::state::ElnState;
+use episcience_db::errors::DbError;
 use episcience_db::NotebookRepository;
 
 #[derive(Deserialize)]
@@ -18,6 +19,9 @@ pub struct FullTextParams {
     #[serde(default)]
     pub include_retired: bool,
 }
+
+/// The most hits one search returns.
+const MAX_LIMIT: i64 = 100;
 
 fn default_limit() -> i64 {
     20
@@ -47,9 +51,16 @@ async fn fulltext_search(
         &viewer,
         &params.q,
         params.include_retired,
-        params.limit.min(100),
+        params.limit.clamp(1, MAX_LIMIT),
     )
-    .await?;
+    .await
+    .map_err(|e| match e {
+        // 57014: the search's own time limit cancelled it.
+        DbError::Sqlx(sqlx::Error::Database(d)) if d.code().as_deref() == Some("57014") => {
+            ApiError::ServiceUnavailable("the search took too long and was stopped".into())
+        }
+        other => other.into(),
+    })?;
 
     Ok(Json(
         results
