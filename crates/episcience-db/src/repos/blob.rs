@@ -597,6 +597,22 @@ async fn place_staged(blob_dir: &Path, staged: &mut StagedBlob) -> Result<(), Db
             .map_err(|e| DbError::Io(format!("blob rename failed: {e}")))?;
         staged.guard.disarm();
     }
+    sync_dirs(blob_dir, dir).await
+}
+
+/// Flush the directory entries that name a stored file, up to `blob_dir`, so
+/// that a committed upload keeps its file across a power loss. Also for a file
+/// that was already there: the upload that placed it may not have got here yet.
+async fn sync_dirs(blob_dir: &Path, dir: &Path) -> Result<(), DbError> {
+    for d in dir.ancestors().take(3) {
+        let synced = async { tokio::fs::File::open(d).await?.sync_all().await };
+        synced
+            .await
+            .map_err(|e| DbError::Io(format!("blob directory sync failed: {e}")))?;
+        if d == blob_dir {
+            break;
+        }
+    }
     Ok(())
 }
 
