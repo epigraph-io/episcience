@@ -428,6 +428,31 @@ mod tests {
         assert!(mark < text.find("the old reading").expect("the text is kept"));
     }
 
+    /// 500 characters without a space, in the text, the author and a label,
+    /// stay between the margins with none lost. Kills: a line broken only at
+    /// spaces, for any of the three.
+    #[test]
+    fn a_long_unbroken_string_stays_inside_the_margins() {
+        use crate::pdf_text::{tests::extract, width};
+        let mut e = entry(&"W".repeat(500));
+        e.agent_name = "M".repeat(500);
+        e.labels = vec!["Q".repeat(500)];
+        let lines = extract(&render(&e));
+        for (ch, font, size) in [
+            ('W', Font::Regular, 9.0),
+            ('M', Font::Bold, 10.0),
+            ('Q', Font::Mono, 8.0),
+        ] {
+            let of: Vec<&String> = lines.iter().filter(|l| l.contains(ch)).collect();
+            let printed: usize = of.iter().map(|l| l.matches(ch).count()).sum();
+            assert_eq!(printed, 500, "{ch}");
+            for l in of {
+                // Every line starts at the left margin (20 mm).
+                assert!(20.0 + width(l, font, size) <= 190.0 + 1e-3, "{l}");
+            }
+        }
+    }
+
     #[test]
     fn test_date_range_guard() {
         // 366-day range should be > 365
