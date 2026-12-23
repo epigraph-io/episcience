@@ -24,6 +24,7 @@
 //! the typed id directly. A parse failure means the upstream library returned
 //! a malformed id and is treated as a validation error.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use epigraph_db::{ScopedPool, Viewer};
@@ -399,6 +400,9 @@ pub async fn stage2_persist(
     Ok(())
 }
 
+/// The most clusters [`stage3_plan`] makes (each costs one narrate call).
+pub const MAX_CLUSTERS: usize = 12;
+
 /// Stage 3 — Cluster, the pure half (no `LlmClient` / `EdgeProvider`
 /// needed): the clusters of `snapshot`, without inserting them.
 ///
@@ -409,7 +413,8 @@ pub async fn stage2_persist(
 ///   `Supersedes`                →  0.0
 ///
 /// Runs [`clustering::cluster_signed`] (positive Louvain + post-hoc
-/// `Contradicts` separation + merge-cap at 12) over the snapshot's claim ids.
+/// `Contradicts` separation + merge-cap at [`MAX_CLUSTERS`], the most similar
+/// clusters by `embeddings` first) over the snapshot's claim ids.
 /// For each resulting member set, builds a [`Cluster`] with empty `title` /
 /// `summary` (Stage 4 narrates them) and counts of within-cluster positive vs
 /// negative edges. The worker stores them with [`stage3_persist`].
@@ -417,6 +422,7 @@ pub fn stage3_plan(
     synthesis_id: Uuid,
     snapshot: &SubgraphSnapshot,
     edges_with_types: &[(Uuid, Uuid, EdgeType)],
+    embeddings: &HashMap<Uuid, Vec<f32>>,
 ) -> Vec<Cluster> {
     let signed: Vec<(Uuid, Uuid, f64)> = edges_with_types
         .iter()
@@ -431,7 +437,7 @@ pub fn stage3_plan(
         })
         .collect();
 
-    let raw = clustering::cluster_signed(&snapshot.claim_ids, &signed, 12);
+    let raw = clustering::cluster_signed(&snapshot.claim_ids, &signed, embeddings, MAX_CLUSTERS);
 
     let mut clusters = Vec::new();
     for (i, members) in raw.into_iter().enumerate() {
@@ -606,6 +612,36 @@ pub async fn fetch_claim_contents<'e, E: sqlx::PgExecutor<'e>>(
         .await
         .map_err(|e| SynthesisError::Db(format!("fetch_claim_contents: {e}")))?;
     Ok(rows)
+}
+
+/// The stored embeddings of `ids`, for [`stage3_plan`], read AS `viewer` like
+/// [`fetch_claim_contents`]. A claim that is invisible to `viewer`, or has no
+/// usable embedding, is missing from the map.
+///
+/// # Errors
+/// [`SynthesisError::Db`] when the read fails.
+pub async fn fetch_claim_embeddings<'e, E: sqlx::PgExecutor<'e>>(
+    executor: E,
+    viewer: &Viewer,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, Vec<f32>>, SynthesisError> {
+    let sql = viewer.splice(
+        "SELECT c.id, c.embedding::text FROM claims c \
+         WHERE c.id = ANY($1) AND c.embedding IS NOT NULL /* {VISIBILITY:c} */",
+        2,
+    );
+    let mut q = sqlx::query_as::<_, (Uuid, String)>(&sql).bind(ids);
+    if let Some(groups) = viewer.group_bind() {
+        q = q.bind(groups);
+    }
+    let rows = q
+        .fetch_all(executor)
+        .await
+        .map_err(|e| SynthesisError::Db(format!("fetch_claim_embeddings: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, text)| Some((id, parse_pgvector(&text)?)))
+        .collect())
 }
 
 // Stages 4-5 need an LLM to invoke the model and parse responses; the kernel
@@ -2274,5 +2310,44 @@ mod tests {
         assert!(!prompt.contains("{{CLUSTER_3}}"), "{prompt}");
         assert!(!prompt.contains("<<<CLUSTER:"), "{prompt}");
         assert!(!prompt.to_lowercase().contains("verbatim"), "{prompt}");
+    }
+
+    /// 24 claims of two topics whose ids alternate, no edges: the plan is
+    /// within the cap and no cluster holds both topics.
+    #[test]
+    fn stage3_plan_keeps_two_interleaved_topics_apart() {
+        let ids: Vec<Uuid> = (1..=24).map(Uuid::from_u128).collect();
+        let embeddings: HashMap<Uuid, Vec<f32>> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let noise = 0.01 * i as f32;
+                let v = if i % 2 == 0 {
+                    [1.0, noise]
+                } else {
+                    [noise, 1.0]
+                };
+                (*id, v.to_vec())
+            })
+            .collect();
+        let snapshot = SubgraphSnapshot {
+            claim_ids: ids.clone(),
+            edge_ids: vec![],
+            belief_intervals: vec![],
+            traversal_config: serde_json::json!({}),
+            captured_at: chrono::Utc::now(),
+        };
+        let clusters = stage3_plan(Uuid::new_v4(), &snapshot, &[], &embeddings);
+        assert!(clusters.len() <= MAX_CLUSTERS, "{}", clusters.len());
+        let placed: usize = clusters.iter().map(|c| c.member_claim_ids.len()).sum();
+        assert_eq!(placed, 24);
+        for c in &clusters {
+            let topics: std::collections::HashSet<u128> = c
+                .member_claim_ids
+                .iter()
+                .map(|id| id.as_u128() % 2)
+                .collect();
+            assert_eq!(topics.len(), 1, "mixed: {:?}", c.member_claim_ids);
+        }
     }
 }

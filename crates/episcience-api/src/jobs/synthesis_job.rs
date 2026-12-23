@@ -25,8 +25,8 @@
 //!
 //! Phase 2 v1 ships with [`EmptyEdgeProvider`], a stub that returns no
 //! neighbours. With it, Stage 2 traversal degenerates to "seed claims only"
-//! and Stage 3 clustering treats every claim as its own cluster (capped at
-//! 12 by `cluster_signed`). Phase 4 / B-CKL will replace it with a real
+//! and Stage 3 clustering starts from every claim as its own cluster (above
+//! 12, `cluster_signed` merges the most similar by embedding). Phase 4 / B-CKL will replace it with a real
 //! provider backed by the upstream `claim_relationships` table or the
 //! epigraph HTTP API.
 //!
@@ -37,9 +37,9 @@
 //! Recovering the metadata would require either storing `(src, dst, type)`
 //! triples in the snapshot (schema change) or re-querying the edge provider
 //! per claim pair (N² calls). Phase 2 v1 takes the simple path: pass an
-//! empty edge list to `stage3_plan`, which means clusters are
-//! purely-id-based and every claim becomes its own singleton (still capped
-//! at 12). Phase 4 / B-CKL track #43 will revisit.
+//! empty edge list to `stage3_plan`, which means every claim starts as its
+//! own singleton; above 12 claims, `stage3_plan` merges them by the similarity
+//! of their stored embeddings. Phase 4 / B-CKL track #43 will revisit.
 
 use std::fmt;
 use std::sync::Arc;
@@ -858,7 +858,20 @@ impl SynthesisJobHandler {
 
         // 6. Stage 3 — Cluster. Phase 2 v1: empty edge tuples (module docs).
         let edges_with_types: Vec<(Uuid, Uuid, EdgeType)> = Vec::new();
-        let clusters = pipeline::stage3_plan(synthesis_id, &snapshot, &edges_with_types);
+        //    Above the cluster cap the claims' embeddings decide which share a
+        //    cluster; they are read as the owner on the stamped session, so a
+        //    group claim the engine pool cannot see is placed by content too.
+        let embeddings = if snapshot.claim_ids.len() > pipeline::MAX_CLUSTERS {
+            let mut tx = session.begin().await?;
+            let read = pipeline::fetch_claim_embeddings(&mut *tx, &owner, &snapshot.claim_ids);
+            let read = read.await?;
+            tx.commit().await.map_err(db_err)?;
+            read
+        } else {
+            Default::default()
+        };
+        let clusters =
+            pipeline::stage3_plan(synthesis_id, &snapshot, &edges_with_types, &embeddings);
         {
             let mut tx = begin_live(session, synthesis_id).await?;
             pipeline::stage3_persist(&mut tx, synthesis_id, &clusters).await?;
