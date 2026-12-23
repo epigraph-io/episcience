@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use episcience_core::synthesis::clustering;
 use episcience_core::synthesis::errors::SynthesisError;
-use episcience_core::synthesis::links::{strip_unsourced_links, Sourced};
+use episcience_core::synthesis::links::{is_space, strip_unsourced_links, Sourced};
 use episcience_core::synthesis::traversal::{self, EdgeProvider, EdgeType, TraversalConfig};
 use episcience_core::synthesis::verifier::{self, VerificationReason};
 use episcience_core::synthesis::{BeliefIntervalEntry, Cluster, SubgraphSnapshot};
@@ -1095,12 +1095,12 @@ fn splice_compose_placeholders(
         }
         seen[i] = true;
         out.push_str(&narrative[last..whole.start()]);
-        if out.ends_with(|c: char| !c.is_ascii_whitespace()) {
+        if out.ends_with(|c| !is_space(c)) {
             out.push(' ');
         }
         out.push_str(&clusters[i].summary);
         last = whole.end();
-        if narrative[last..].starts_with(|c: char| !c.is_ascii_whitespace()) {
+        if narrative[last..].starts_with(|c| !is_space(c)) {
             out.push(' ');
         }
     }
@@ -2653,6 +2653,8 @@ mod tests {
             ("{{CLUSTER_1}}", "a//b [c](d)", "a//b [c](d)"),
             ("[a]{{CLUSTER_1}}", "(/\\x.test/i) b", "[a] (/\\x.test/i) b"),
             ("//{{CLUSTER_1}}@x.test/", "x.y", "// x.y @ x.test/"),
+            ("{{CLUSTER_1}}\u{c}x.test/", "http:", "http: \u{c}x.test/"),
+            ("\u{c}{{CLUSTER_1}}", "m@ok.test", "\u{c} m@ok.test"),
         ] {
             let c = compose_cluster(summary);
             let mut p = scripted_pipeline(vec![composed(reply)], 20);

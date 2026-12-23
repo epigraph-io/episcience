@@ -13,7 +13,8 @@
 //!
 //! - no `//`, no `www.` and none of the [`SCHEMES`] with its `:` has anything
 //!   but a space, a tab or a line end after it, inside a longer word too;
-//! - no `@` stands between a character and a dotted name;
+//! - no `@` stands between a character and a dotted name with a part, after
+//!   its first, that starts with a letter;
 //! - none of `![`, `](`, `]:` and `[[`, no `<` that could open a tag and no
 //!   `&` that starts a character reference is left, except the forms that
 //!   [`strip_unsourced_links`] names.
@@ -308,7 +309,7 @@ impl Out {
 
 /// The white space that ends an address for every reader. Some read on over
 /// others, such as a no-break space.
-fn is_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
@@ -489,7 +490,8 @@ fn step(read: &[Read], i: usize, after_address: bool) -> Step {
     if is(i, '/') && is(i + 1, '/') && !in_a_path {
         let host_end = run(i + 2, &|c| !ends_address(c) && !"/?#".contains(c));
         let host = written(&read[i + 2..host_end]);
-        let name = host.split(':').next().unwrap_or_default();
+        let name = written(&read[i + 2..name_end(read, i + 2)]);
+        let name = name.trim_end_matches(['.', '_', '-']);
         let named = name.starts_with(char::is_alphanumeric) && is_host(name);
         if named || host.contains('@') {
             let to = address_end(read, i + 2);
@@ -830,6 +832,7 @@ mod tests {
         for (text, want) in [
             ("Au(111)//Si(111), //2.5", "Au(111)// Si(111), // 2.5"),
             ("src//lib.rs and //y.z", "src// lib.rs and // y.z"),
+            ("//y.z, (//y.z), //y.z.", "// y.z, (// y.z), // y.z."),
             ("Ga@N.As, x@y.z", "Ga@ N.As, x@ y.z"),
             ("metadata:x, file:a", "metadata: x, file: a"),
             ("C[C@@H](N)C(=O)O", "C[C@@H] (N)C(=O)O"),
