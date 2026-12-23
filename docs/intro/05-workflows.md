@@ -534,14 +534,14 @@ Plus at least one `sample_claims` row (the observation) and one or more `blobs` 
 
 ### Goal
 
-Stand up an operator-built review bot that gates code-review syntheses on a fresh `approved` countersignature from an independent agent, and have the nightly-bug-fix pipeline refuse to mark its PR ready-for-review until the gate has fired. This is the canonical use case for `CodeReviewSkill`'s strict verifier (§13.2) plus the Phase 8 read-side tooling (§15).
+Stand up an operator-built review bot that gates code-review syntheses on an `approved` countersignature from one named, independent agent, and have the nightly-bug-fix pipeline refuse to mark its PR ready-for-review until the gate has fired. This is the canonical use case for `CodeReviewSkill`'s strict verifier (§13.2) plus the Phase 8 read-side tooling (§15).
 
-**This is an operator recipe, not shipped product.** Episcience exposes the building blocks — `list_syntheses(skill_name=...)`, `list_countersignatures(claim_id)`, `countersign(...)`; EpiClaw provides agent identity, scheduling, and a place to put the gate check. The recipe below sketches how to glue them together. Variations (different countersignature meanings as gates, multi-agent quorum, etc.) follow the same shape.
+**This is an operator recipe, not shipped product.** Episcience exposes the building blocks — `list_countersignatures(claim_id)`, `countersign(...)`, and the REST route `GET /api/v1/eln/claims/{claim_id}/countersignatures/verify`; EpiClaw provides agent identity, scheduling, and a place to put the gate check. The recipe below sketches how to glue them together. Variations (different countersignature meanings as gates, multi-agent quorum, etc.) follow the same shape.
 
 ### Pre-conditions
 
 - Workflow D's pre-conditions, plus a working `CodeReviewSkill` synthesis pipeline (one nightly-bug-fix task that fires with `synthesis_skill = "code_review"`).
-- A second registered EpiGraph agent — distinct from the agent that runs the nightly task — that will play the reviewer role. The two agents must have different Ed25519 keypairs; the gate is meaningful only because the signer is *not* the original author. Capture the reviewer agent's UUID as `$REVIEWER`.
+- A second registered EpiGraph agent — distinct from the agent that runs the nightly task — that will play the reviewer role. The two agents must have different Ed25519 keypairs; the gate is meaningful only because the signer is *not* the original author. Capture the reviewer agent's UUID as `$REVIEWER`; the gate accepts that agent's approval and no other. Set it in the gate's own configuration, not from anything the nightly task produces.
 
 ### Recipe
 
@@ -549,7 +549,17 @@ Stand up an operator-built review bot that gates code-review syntheses on a fres
 
 Generate an Ed25519 keypair for the reviewer agent, register it with EpiGraph as a normal agent (`POST /api/v1/agents` per kernel docs), and store its private key in the EpiClaw host's secret store with the same `epigraph-host-key` shape used for the primary host agent. The bot will sign every `countersign` call with this key.
 
-#### 2. Add the bot as a recurring EpiClaw task
+#### 2. Have the nightly task file a review claim
+
+A countersignature signs a kernel claim, and a synthesis narrative is not one: it lives on the `syntheses` row (Workflow C, step 4). So once its code-review synthesis is `complete`, the nightly task files a claim that holds what is to be reviewed, through the kernel's `submit_claim`:
+
+- `content`: the PR URL, the head commit sha, the synthesis id, and the narrative verbatim;
+- `labels`: `["code-review-request"]`;
+- a `visibility` that lets the reviewer countersign: `public`, or a team the reviewer agent can write to.
+
+Capture the returned claim id as `$REVIEW_CLAIM`. `submit_claim` can return an existing similar claim instead of a new one: check that the claim's content is the text just sent. After a new commit on the PR, file a new claim and have it reviewed; an approval covers only the text it signed.
+
+#### 3. Add the bot as a recurring EpiClaw task
 
 In `schedules.toml`, add a high-frequency entry whose agent identity is the reviewer:
 
@@ -559,44 +569,52 @@ id = "code-review-bot"
 interval_ms = 300000   # 5 minutes
 group_folder = "review-bot"
 prompt = """
-Find code_review syntheses needing review and countersign any that pass your check.
+Find code-review requests and countersign any that pass your check.
 
-1. Call mcp__episcience__list_syntheses with skill_name="code_review", status="complete", limit=20.
-2. For each row in the response: call mcp__episcience__list_countersignatures with claim_id=<the synthesis's narrative claim_id>.
-   - If any countersignature has signature_meaning="approved" AND signer_id != my own agent id, skip — already reviewed.
-3. For each not-yet-approved row: fetch the narrative + cluster members, re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
-4. On accept, call mcp__episcience__countersign with the synthesis's narrative claim_id, signature_meaning="approved", and an Ed25519 signature over the canonical message claim_id|signer_id|approved|content.
+1. Call mcp__epigraph__query_claims_by_label with labels ["code-review-request"].
+2. For each claim: call mcp__epigraph__list_countersignatures with its claim_id.
+   - If a countersignature has signature_meaning="approved" AND signer_id = my own agent id, skip: I already reviewed it.
+3. For each claim left: read the synthesis it names with mcp__epigraph__get_synthesis, check that the narrative in the claim is the synthesis's narrative and that the sha is the PR's current head, and re-run the CodeReviewSkill citation + PR-proximity rubric locally on the narrative.
+4. On accept, call mcp__epigraph__countersign with the claim_id, signature_meaning="approved", and an Ed25519 signature over the canonical message claim_id|signer_id|approved|content, where content is the claim's text.
 5. On reject, log the reject reason — do NOT post a countersignature with a reject meaning (signature_meaning is approval-shaped, not vote-shaped).
 """
 ```
 
 Note the bot uses `prompt` only, not `synthesis_skill` — it does not produce syntheses of its own; it reviews other tasks' syntheses. The bot's own task fires no `WorkflowRunHook` synthesis call.
 
-#### 3. Wire the gate into the nightly-bug-fix workflow
+#### 4. Wire the gate into the nightly-bug-fix workflow
 
 The nightly task's final step — currently calling `gh pr ready` — gets an explicit pre-check:
 
 ```bash
 # In the nightly task's implementation section (schedules.toml).
-# $NARRATIVE_CLAIM is the synthesis's narrative claim_id from the just-completed run.
-COUNTERSIGS=$(curl -s -H "Authorization: Bearer $TOKEN" \
-  "$EPISCIENCE_URL/api/v1/eln/claims/$NARRATIVE_CLAIM/countersignatures")
-APPROVED=$(echo "$COUNTERSIGS" \
-  | jq '[.[] | select(.signature_meaning == "approved")] | length')
-if [ "$APPROVED" -lt 1 ]; then
-  echo "Refusing to ready PR: no approved countersignature on $NARRATIVE_CLAIM yet."
+# REVIEW_CLAIM: the claim filed in step 2. REVIEWER: the reviewer agent's id.
+set -euo pipefail
+: "${REVIEW_CLAIM:?}" "${REVIEWER:?}"
+VERIFIED=$(curl -sSf -H "Authorization: Bearer $TOKEN" \
+  "$EPISCIENCE_URL/api/v1/eln/claims/$REVIEW_CLAIM/countersignatures/verify")
+APPROVED=$(jq --arg reviewer "$REVIEWER" '[.[] | select(
+    .signer_id == $reviewer
+    and .signature_meaning == "approved"
+    and .content_hash_valid == true
+    and .signature_valid == true)] | length' <<<"$VERIFIED")
+if [ "$APPROVED" -ge 1 ]; then
+  gh pr ready
+else
+  echo "Refusing to ready PR: $REVIEWER has no valid approval on $REVIEW_CLAIM."
   exit 1
 fi
-gh pr ready
 ```
 
-(The bot runs every 5 minutes; the nightly task should be configured to wait one bot cycle — i.e. allow at least 5 minutes between synthesis completion and the final `gh pr ready` step. The simplest pattern: stage the PR with `gh pr create --draft` early in the task, sleep until the gate passes, then `gh pr ready`.)
+The filter names the reviewer because any agent that can write the claim can countersign it, its author included. It reads the `/verify` route because the plain list only repeats what was stored: `/verify` re-checks each signature against the claim's current content (`content_hash_valid`) and the signer's registered key (`signature_valid`). A failed request or an answer the filter cannot read also stops the script before `gh pr ready`.
 
-#### 4. End-to-end semantic
+(The bot runs every 5 minutes; the nightly task should be configured to wait one bot cycle — i.e. allow at least 5 minutes between filing the review claim and the final `gh pr ready` step. The simplest pattern: stage the PR with `gh pr create --draft` early in the task, sleep until the gate passes, then `gh pr ready`.)
 
-- The nightly task fires, runs, produces a code_review synthesis. The synthesis row's narrative is published as a claim; the synthesis goes `complete` only after `CodeReviewSkill::verify` accepts (default citation rubric + PR-citation proximity ≤120 chars).
-- The review bot, on its 5-minute tick, finds the unsigned synthesis, re-runs the same rubric on the narrative locally (independent verification — the synthesis-side accept could in principle be tampered with; the bot re-derives it), and on accept calls `countersign(claim_id, signature_meaning="approved", ...)`.
-- The nightly task's final step polls `list_countersignatures` for the narrative claim and refuses `gh pr ready` until at least one `approved` row appears.
+#### 5. End-to-end semantic
+
+- The nightly task fires, runs, produces a code_review synthesis. The synthesis goes `complete` only after `CodeReviewSkill::verify` accepts (default citation rubric + PR-citation proximity ≤120 chars). The task then files the review claim.
+- The review bot, on its 5-minute tick, finds the claim, re-runs the same rubric on the narrative locally (independent verification — the synthesis-side accept could in principle be tampered with; the bot re-derives it), and on accept calls `countersign(claim_id, signature_meaning="approved", ...)`.
+- The nightly task's final step polls the claim's `/countersignatures/verify` route and refuses `gh pr ready` until the reviewer's `approved` row appears with both checks true.
 
 What this buys: the merge gate sits on a *cryptographically attested* peer review, not on the same agent's self-assessment. The signer agent's identity is part of the countersignature row (`signer_id`) and the signature is verifiable against the public key in the `agents` table; an auditor can replay the gate after the fact.
 
@@ -604,7 +622,7 @@ What this buys: the merge gate sits on a *cryptographically attested* peer revie
 
 - **No "auto-approve everything" mode.** The bot's local re-run of the rubric is the gate; if the bot's check is just "accept anything that reached `complete`," the countersignature loses meaning. Keep the rubric.
 - **No reject-side semantics.** `signature_meaning` is `approved | witnessed | reviewed | certified | countersigned` — there is no `rejected`. A failed gate is just "no countersignature exists," which is what the nightly task already checks.
-- **No mutual countersignatures.** Two bots countersigning each other's narratives reduces to two single-agent reviews; the kernel does not collapse the chain into a quorum signal automatically. For multi-agent quorum, the nightly gate's check has to count distinct `signer_id` values with `signature_meaning = "approved"`, not just "any row exists."
+- **No mutual countersignatures.** Two bots countersigning each other's narratives reduces to two single-agent reviews; the kernel does not collapse the chain into a quorum signal automatically. For multi-agent quorum, the nightly gate has to name each reviewer and require a valid approval from every one, not count rows.
 
 ### References
 

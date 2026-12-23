@@ -22,7 +22,7 @@ The PR-body-shaped [synthesis skill](#skill-synthesis) registered as `crate::syn
 
 ## countersign-as-merge-gate
 
-The operator recipe in which a downstream merge step (e.g. `gh pr ready`) refuses to proceed until the synthesis narrative carries at least one [countersignature](#countersignature) with `signature_meaning = "approved"` from an agent other than the synthesis's author. The check is a `list_countersignatures` call (HTTP or MCP) on the narrative's `claim_id` followed by a `signer_id`-distinct count. Approval-shaped only — there is no rejected `signature_meaning`; a failed gate is simply the absence of an approved row. The full recipe (review-bot agent, scheduling, gate command) lives in [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
+The operator recipe in which a downstream merge step (e.g. `gh pr ready`) refuses to proceed until a review claim that quotes the synthesis narrative carries a [countersignature](#countersignature) with `signature_meaning = "approved"` from one named reviewer agent. The check reads `GET /api/v1/eln/claims/{claim_id}/countersignatures/verify` and requires that reviewer's `signer_id`, `content_hash_valid` and `signature_valid`. Approval-shaped only — there is no rejected `signature_meaning`; a failed gate is simply the absence of an approved row. The full recipe (review-bot agent, scheduling, gate command) lives in [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
 
 ## countersignature
 
@@ -82,7 +82,7 @@ The capability-audit-tuned [synthesis skill](#skill-synthesis) registered as `cr
 
 ## review-bot
 
-The operator-built Claude agent that drives a [countersign-as-merge-gate](#countersign-as-merge-gate) workflow — a recurring EpiClaw scheduled task that polls `list_syntheses(skill_name=...)` for unsigned candidates, re-runs the relevant skill's rubric locally on each narrative, and on accept calls `countersign(claim_id, signature_meaning="approved", ...)` with a distinct Ed25519 keypair. The bot is not shipped code; episcience exposes the read-side tools the bot needs (see [02-concepts-science.md §15](02-concepts-science.md#15--review-bot-read-side-tooling)) and EpiClaw provides scheduling + agent identity. Full recipe: [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
+The operator-built Claude agent that drives a [countersign-as-merge-gate](#countersign-as-merge-gate) workflow — a recurring EpiClaw scheduled task that finds review claims it has not signed, re-runs the relevant skill's rubric locally on each narrative, and on accept calls `countersign(claim_id, signature_meaning="approved", ...)` with a distinct Ed25519 keypair. The bot is not shipped code; episcience exposes the read-side tools the bot needs (see [02-concepts-science.md §15](02-concepts-science.md#15--review-bot-read-side-tooling)) and EpiClaw provides scheduling + agent identity. Full recipe: [`05-workflows.md` Workflow E](05-workflows.md#workflow-e--countersign-as-merge-gate-review-bot).
 
 ## sample
 
