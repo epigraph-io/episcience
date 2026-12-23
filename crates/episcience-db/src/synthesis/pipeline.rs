@@ -34,6 +34,7 @@ use uuid::Uuid;
 use episcience_core::synthesis::clustering;
 use episcience_core::synthesis::errors::SynthesisError;
 use episcience_core::synthesis::traversal::{self, EdgeProvider, EdgeType, TraversalConfig};
+use episcience_core::synthesis::verifier::{self, VerificationReason};
 use episcience_core::synthesis::{BeliefIntervalEntry, Cluster, SubgraphSnapshot};
 
 use crate::synthesis::llm_schema::NARRATION_TITLE_MAX_CHARS;
@@ -644,6 +645,22 @@ pub async fn fetch_claim_embeddings<'e, E: sqlx::PgExecutor<'e>>(
         .collect())
 }
 
+/// The [`SynthesisError`] a citation rule's `reason` is reported as while
+/// narrating or composing.
+fn citation_error(reason: VerificationReason) -> SynthesisError {
+    match reason {
+        VerificationReason::UncitedMember { claim_id } => SynthesisError::UncitedMember(claim_id),
+        VerificationReason::HallucinatedCitation { claim_id } => {
+            SynthesisError::HallucinatedClaimId(claim_id)
+        }
+        VerificationReason::AbbreviatedCitation {
+            token,
+            claim_id: Some(claim_id),
+        } => SynthesisError::AbbreviatedCitation { token, claim_id },
+        reason => SynthesisError::Validation(format!("citation check: {reason:?}")),
+    }
+}
+
 // Stages 4-5 need an LLM to invoke the model and parse responses; the kernel
 // `LlmProvider` bound (whose `complete_json_schema` carries a schema) lets
 // each stage pass its output schema to a provider that can enforce it.
@@ -796,12 +813,9 @@ where
     ///    empty summary passes every citation rule), and `title` is at most
     ///    200 characters ([`NARRATION_TITLE_MAX_CHARS`]: the column's CHECK
     ///    would otherwise fail the whole job at [`stage4_persist`]);
-    /// 1. every full `[<uuid>]` is a member (a hallucinated citation);
-    /// 2. no bracketed hex token of 6-35 characters is a prefix of a member
-    ///    id (an abbreviated citation such as `[254cbdf2]`, which stage 6
-    ///    never counts as citing that member);
-    /// 3. every member is cited at least once by its full id (the stage-6
-    ///    rubric itself, run on this cluster's summary).
+    /// 1. the stage-6 rubric itself, run on this cluster's summary: no id of a
+    ///    claim outside the cluster, no shortened id, and every member cited at
+    ///    least once by its full id.
     ///
     /// The caller stores the narrated clusters with [`stage4_persist`].
     ///
@@ -824,96 +838,49 @@ where
         contents: &[(Uuid, String)],
     ) -> Result<Cluster, SynthesisError> {
         use episcience_core::synthesis::verifier::{
-            default_citation_rubric, VerificationContext, VerificationOutcome, VerificationReason,
+            default_citation_rubric, VerificationContext, VerificationOutcome,
         };
-        // Compile the citation regex once per call. It looks for `[<uuid>]`
-        // tokens (lowercase hex) in the LLM's summary.
-        let cite_re = regex::Regex::new(r"\[([0-9a-f-]{36})\]").expect("static regex");
-        // Shorter bracketed hex tokens: an abbreviation when one prefixes a
-        // member id. The 6-char floor keeps a year (`[2024]`) or a footnote
-        // (`[1]`) from counting as one.
-        let short_re = regex::Regex::new(r"\[([0-9a-f-]{6,35})\]").expect("static regex");
+        let field = |json: &serde_json::Value, name: &str| {
+            let text = json.get(name).and_then(|v| v.as_str()).unwrap_or("");
+            text.to_string()
+        };
         let section = self
             .skill
             .section(episcience_core::synthesis::skill::SynthesisStage::Narration)
             .unwrap_or("");
         let prompt = build_narrate_prompt(section, c, contents, &self.subgraph_metadata);
-        let member_ids = c.member_claim_ids.clone();
-        let member_strs: Vec<String> = member_ids.iter().map(Uuid::to_string).collect();
-        let cite_re_ref = &cite_re;
-        let short_re_ref = &short_re;
-        let synthesis_id = c.synthesis_id;
         let schema = crate::synthesis::llm_schema::narration_schema();
         let response = self
             .call_llm_with_schema_retry(&prompt, Some(&schema), 1, |json| {
-                for field in ["title", "summary"] {
-                    let present = json
-                        .get(field)
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|t| !t.trim().is_empty());
-                    if !present {
+                let (title, summary) = (field(json, "title"), field(json, "summary"));
+                for (name, text) in [("title", &title), ("summary", &summary)] {
+                    if text.trim().is_empty() {
                         return Err(SynthesisError::Validation(format!(
-                            "narration: missing or blank `{field}`"
+                            "narration: missing or blank `{name}`"
                         )));
                     }
                 }
-                let title_chars = json
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .map_or(0, |t| t.chars().count());
+                let title_chars = title.chars().count();
                 if title_chars > NARRATION_TITLE_MAX_CHARS {
                     return Err(SynthesisError::Validation(format!(
                         "narration: `title` is {title_chars} characters, over the \
                          {NARRATION_TITLE_MAX_CHARS}-character limit"
                     )));
                 }
-                let summary = json.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                for cap in cite_re_ref.captures_iter(summary) {
-                    let id: Uuid = cap[1].parse().map_err(|_| {
-                        // Regex matched a 36-char hex-with-dashes pattern
-                        // that didn't parse as a Uuid — treat as a
-                        // hallucination with sentinel id.
-                        SynthesisError::HallucinatedClaimId(Uuid::nil())
-                    })?;
-                    if !member_ids.contains(&id) {
-                        return Err(SynthesisError::HallucinatedClaimId(id));
-                    }
-                }
-                for cap in short_re_ref.captures_iter(summary) {
-                    let token = &cap[1];
-                    if let Some(i) = member_strs.iter().position(|m| m.starts_with(token)) {
-                        return Err(SynthesisError::AbbreviatedCitation {
-                            token: token.to_string(),
-                            claim_id: member_ids[i],
-                        });
-                    }
-                }
                 let ctx = VerificationContext {
-                    synthesis_id,
+                    synthesis_id: c.synthesis_id,
                     query: "",
-                    narrative: summary,
-                    cluster_member_ids: &member_ids,
+                    narrative: &summary,
+                    cluster_member_ids: &c.member_claim_ids,
                 };
                 match default_citation_rubric(&ctx) {
                     VerificationOutcome::Accept { .. } => Ok(()),
-                    VerificationOutcome::Reject {
-                        reason: VerificationReason::UncitedMember { claim_id },
-                        ..
-                    } => Err(SynthesisError::UncitedMember(claim_id)),
-                    // Unreachable after the hallucination check above; kept
-                    // so a stricter rubric can never be accepted silently.
-                    VerificationOutcome::Reject {
-                        reason: VerificationReason::HallucinatedCitation { claim_id },
-                        ..
-                    } => Err(SynthesisError::HallucinatedClaimId(claim_id)),
-                    VerificationOutcome::Reject { reason, .. } => Err(SynthesisError::Validation(
-                        format!("narration citation check: {reason:?}"),
-                    )),
+                    VerificationOutcome::Reject { reason, .. } => Err(citation_error(reason)),
                 }
             })
             .await?;
-        let title = response["title"].as_str().unwrap_or("").to_string();
-        let summary = response["summary"].as_str().unwrap_or("").to_string();
+        let title = field(&response, "title");
+        let summary = field(&response, "summary");
         Ok(Cluster {
             title,
             summary,
@@ -935,6 +902,12 @@ where
     /// placeholders, and any text between them, are the composer's to choose
     /// (`WikiArticleSkill` relies on both; pinned by
     /// `stage5_compose_accepts_a_wiki_article_with_blocks_reordered_across_clusters`).
+    ///
+    /// The spliced narrative must pass the citation rules a composer can break
+    /// ([`verifier::citation_violation`]: an id outside the clusters, or a
+    /// shortened one). A draft that breaks one costs the retry; if the retry
+    /// breaks one too, that draft is returned and stage 6 rejects it, so the
+    /// row records why.
     ///
     /// After validation each placeholder is replaced, in one pass over the
     /// model's text, by that cluster's stored `summary`, so every summary
@@ -967,14 +940,39 @@ where
             .unwrap_or("");
         let prompt = build_compose_prompt(section, query, clusters);
         let schema = crate::synthesis::llm_schema::composition_schema();
-        let response = self
+        let members: Vec<Uuid> = clusters
+            .iter()
+            .flat_map(|c| c.member_claim_ids.iter().copied())
+            .collect();
+        let finish = |json: &serde_json::Value| {
+            let narrative = json.get("narrative").and_then(|v| v.as_str()).unwrap_or("");
+            splice_compose_placeholders(narrative, clusters)
+        };
+        // The latest draft whose only fault is a citation.
+        let miscited = std::sync::Mutex::new(None);
+        let answer = self
             .call_llm_with_schema_retry(&prompt, Some(&schema), 1, |json| {
-                let narrative = json.get("narrative").and_then(|v| v.as_str()).unwrap_or("");
-                splice_compose_placeholders(narrative, clusters).map(|_| ())
+                let draft = finish(json)?;
+                let Some(reason) = verifier::citation_violation(&draft, &members) else {
+                    return Ok(());
+                };
+                *miscited.lock().unwrap_or_else(|e| e.into_inner()) = Some(draft);
+                Err(citation_error(reason))
             })
-            .await?;
-        let narrative = response["narrative"].as_str().unwrap_or("");
-        splice_compose_placeholders(narrative, clusters)
+            .await;
+        match answer {
+            Ok(response) => finish(&response),
+            Err(
+                e @ (SynthesisError::HallucinatedClaimId(_)
+                | SynthesisError::AbbreviatedCitation { .. }
+                | SynthesisError::Validation(_)
+                | SynthesisError::CostBudgetExceeded { .. }),
+            ) => miscited
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .ok_or(e),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -1127,7 +1125,8 @@ fn build_compose_prompt(skill_section: &str, query: &str, clusters: &[Cluster]) 
          that is not listed below.\n\n\
          {cluster_blocks}\
          Return strict JSON: {{\"narrative\": \"<full markdown text containing every placeholder>\"}}.\n\
-         CRITICAL: every placeholder listed above must appear exactly once, spelled exactly as given.",
+         CRITICAL: every placeholder listed above must appear exactly once, spelled exactly as given. \
+         Name no claim id that is not in the summaries, and never shorten one.",
     )
 }
 
@@ -2104,8 +2103,14 @@ mod tests {
     #[tokio::test]
     async fn stage5_compose_splices_summaries_from_placeholders() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let c1 = compose_cluster(&format!("First summary [{a}]."));
-        let c2 = compose_cluster(&format!("Second summary,\n  with \"quotes\" [{b}]."));
+        let c1 = Cluster {
+            member_claim_ids: vec![a],
+            ..compose_cluster(&format!("First summary [{a}]."))
+        };
+        let c2 = Cluster {
+            member_claim_ids: vec![b],
+            ..compose_cluster(&format!("Second summary,\n  with \"quotes\" [{b}]."))
+        };
         // Scripted twice so a rejection shows as the validator's error, not
         // as an exhausted script; acceptance uses only the first.
         let reply = "# T\n\n{{CLUSTER_2}}\n\nbridge\n\n{{CLUSTER_1}}";
@@ -2310,6 +2315,93 @@ mod tests {
         assert!(!prompt.contains("{{CLUSTER_3}}"), "{prompt}");
         assert!(!prompt.contains("<<<CLUSTER:"), "{prompt}");
         assert!(!prompt.to_lowercase().contains("verbatim"), "{prompt}");
+    }
+
+    /// An id outside the cluster is a retry in every form it can be written.
+    #[tokio::test]
+    async fn narrate_retries_an_outside_id_in_any_form() {
+        let (a, out) = (Uuid::new_v4(), Uuid::new_v4());
+        for form in [
+            format!("[{out}]"),
+            format!("[{}]", out.to_string().to_uppercase()),
+            format!("[{a}, {out}]"),
+            format!("claim {out}"),
+        ] {
+            let mut p = scripted_pipeline(
+                vec![
+                    narration("draft", format!("[{a}] and {form}.")),
+                    narration("final", format!("[{a}].")),
+                ],
+                20,
+            );
+            let c = p
+                .narrate_cluster(&cluster_of(vec![a]), &[])
+                .await
+                .expect("the second summary is clean");
+            assert_eq!(c.title, "final", "{form}");
+        }
+    }
+
+    /// Text the composer adds is checked like stage 6 checks it: an outside or
+    /// a shortened id costs one retry, and the clean second draft wins.
+    #[tokio::test]
+    async fn stage5_compose_retries_a_draft_stage6_would_reject() {
+        let (a, out) = (Uuid::new_v4(), Uuid::new_v4());
+        let c = Cluster {
+            member_claim_ids: vec![a],
+            ..compose_cluster(&format!("S [{a}]."))
+        };
+        for bad in [
+            format!("[{out}]"),
+            format!("see {}", out.to_string().to_uppercase()),
+            format!("[{a}, {out}]"),
+            format!("[{}]", &a.to_string()[..13]),
+        ] {
+            let mut p = scripted_pipeline(
+                vec![
+                    composed(&format!("{{{{CLUSTER_1}}}} {bad}")),
+                    composed("ok {{CLUSTER_1}}"),
+                ],
+                20,
+            );
+            let narrative = p
+                .stage5_compose(Uuid::new_v4(), "q", std::slice::from_ref(&c))
+                .await
+                .expect("the second draft is clean");
+            assert_eq!(narrative, format!("ok S [{a}]."), "after {bad}");
+        }
+    }
+
+    /// When no retry is left, or none is affordable, the miscited draft goes
+    /// on to stage 6, which rejects it and records why.
+    #[tokio::test]
+    async fn stage5_compose_leaves_a_draft_that_stays_miscited_to_stage6() {
+        use episcience_core::synthesis::verifier::VerificationOutcome;
+        let (a, out) = (Uuid::new_v4(), Uuid::new_v4());
+        let c = Cluster {
+            member_claim_ids: vec![a],
+            ..compose_cluster(&format!("S [{a}]."))
+        };
+        let bad = format!("{{{{CLUSTER_1}}}} [{out}]");
+        for budget in [20, 1] {
+            let mut p = scripted_pipeline(vec![composed(&bad), composed(&bad)], budget);
+            let narrative = p
+                .stage5_compose(Uuid::new_v4(), "q", std::slice::from_ref(&c))
+                .await
+                .expect("the draft is returned");
+            assert_eq!(p.llm_client.calls(), budget.min(2));
+            let outcome = p.stage6_verify(Uuid::new_v4(), "q", &narrative, &[a]).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(VerificationOutcome::Reject {
+                        reason: VerificationReason::HallucinatedCitation { claim_id },
+                        ..
+                    }) if claim_id == out
+                ),
+                "{outcome:?}"
+            );
+        }
     }
 
     /// 24 claims of two topics whose ids alternate, no edges: the plan is

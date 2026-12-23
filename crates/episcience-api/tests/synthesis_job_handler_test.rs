@@ -2460,7 +2460,7 @@ const OUTSIDE_CITATION: Uuid = Uuid::from_u128(0x0bad0bad_0bad_4bad_8bad_0bad0ba
 // `RejectedStage6Llm` mirrors LiveStage5Llm's structure: its Stage 4
 // summaries cite every member by full id, so Stage 4 accepts them, and its
 // compose narrative places every cluster placeholder once. It ALSO cites
-// OUTSIDE_CITATION in the free text between the placeholders, which Stage 5 allows, so the
+// OUTSIDE_CITATION in the free text between the placeholders on every try; Stage 5 retries once and hands the draft on, so the
 // Stage 6 verifier rejects (HallucinatedCitation). Stage 4 now refuses an
 // uncited member itself, so a Stage 6 reject has to come from the composer.
 struct RejectedStage6Llm {
