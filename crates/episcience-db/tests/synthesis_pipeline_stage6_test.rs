@@ -350,11 +350,11 @@ async fn stage6_embed_creates_synthesis_embeddings_row() {
     insert_synthesis_row(&pool, synthesis_id, "stage6b embed").await;
 
     let embedder = FixedEmbedder::default();
-    let narrative = "First paragraph thesis sentence.\n\nSecond paragraph detail.";
+    let narrative = "# Title\n\nFirst paragraph thesis sentence.\n\nSecond paragraph detail.";
     assert_eq!(
         publish::narrative_head(narrative),
-        "First paragraph thesis sentence.",
-        "the head is the first paragraph"
+        "First paragraph thesis sentence.\n\nSecond paragraph detail.",
+        "the head is the text under the title"
     );
 
     embed(
