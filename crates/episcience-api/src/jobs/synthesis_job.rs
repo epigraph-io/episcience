@@ -396,23 +396,14 @@ impl SynthesisJobHandler {
                     .map_err(|e| e.to_string())?;
                 return tx.commit().await;
             }
-            SynthesisRepository::mark_failed(&mut *tx, synthesis_id, &failure_reason)
-                .await
-                .map_err(|e| e.to_string())?;
-            if self.publish_events {
-                publish::publish_synthesis_event_conn(
-                    &mut tx,
-                    synthesis_id,
-                    "synthesis.failed",
-                    Some(acting),
-                    &serde_json::json!({
-                        "synthesis_id": synthesis_id,
-                        "workflow_run_id": workflow_run_id,
-                        "failure_reason": failure_reason,
-                    }),
-                )
-                .await;
-            }
+            self.write_failure(
+                &mut tx,
+                synthesis_id,
+                workflow_run_id,
+                acting,
+                &failure_reason,
+            )
+            .await?;
             tx.commit().await
         }
         .await;
@@ -424,6 +415,60 @@ impl SynthesisJobHandler {
             );
         }
         RunError::Failed(job_err)
+    }
+
+    /// Mark the synthesis failed and publish `synthesis.failed`, both only if
+    /// it was not at an end already: a complete row (a stage after completion
+    /// failed) or a failed one has nothing to announce.
+    async fn write_failure(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        synthesis_id: Uuid,
+        workflow_run_id: Option<Uuid>,
+        acting: Uuid,
+        reason: &str,
+    ) -> Result<(), String> {
+        let failed = SynthesisRepository::mark_failed(&mut *conn, synthesis_id, reason)
+            .await
+            .map_err(|e| e.to_string())?;
+        if failed && self.publish_events {
+            publish::publish_synthesis_event_conn(
+                conn,
+                synthesis_id,
+                "synthesis.failed",
+                Some(acting),
+                &serde_json::json!({
+                    "synthesis_id": synthesis_id,
+                    "workflow_run_id": workflow_run_id,
+                    "failure_reason": reason,
+                }),
+            )
+            .await;
+        }
+        Ok(())
+    }
+
+    /// The queue would not take the job back, so no attempt follows the one
+    /// that left the synthesis waiting: record the failure now. Best effort,
+    /// and nothing to do when the attempt recorded it itself.
+    pub(crate) async fn no_attempt_follows(
+        &self,
+        session: &StageSession,
+        synthesis_id: Uuid,
+        workflow_run_id: Option<Uuid>,
+        acting: Uuid,
+        reason: &str,
+    ) {
+        let written = async {
+            let mut tx = session.begin().await.map_err(|e| e.to_string())?;
+            self.write_failure(&mut tx, synthesis_id, workflow_run_id, acting, reason)
+                .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(e) = written {
+            tracing::warn!(%synthesis_id, error = %e, "failed to record that no attempt follows");
+        }
     }
 }
 

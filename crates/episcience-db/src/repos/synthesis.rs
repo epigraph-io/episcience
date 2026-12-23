@@ -559,29 +559,28 @@ impl SynthesisRepository {
     }
 
     /// Mark a synthesis failed unless it already reached a terminal state.
-    /// Conditional on purpose (a late failure never overwrites `complete`,
-    /// `rejected` or `deleted`: a `failed` row is restarted by the job's
-    /// retry), so 0 rows is a legitimate outcome: registered in
-    /// `zero_row_writes.rs`.
+    /// Returns whether this call failed it: `false` when it was already
+    /// `complete`, `rejected`, `deleted` or `failed` (a late failure overwrites
+    /// none of them), and then there is no failure to announce.
     pub async fn mark_failed<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         id: Uuid,
         reason: &str,
-    ) -> Result<(), DbError> {
+    ) -> Result<bool, DbError> {
         // NOTE: the table has CHECK ((status='complete') = (completed_at IS
         // NOT NULL)), so a `failed` row keeps `completed_at` NULL.
-        sqlx::query(
+        let res = sqlx::query(
             "UPDATE syntheses
              SET status = 'failed',
                  failure_reason = $2
              WHERE id = $1
-               AND status NOT IN ('complete', 'deleted', 'rejected')",
+               AND status NOT IN ('complete', 'deleted', 'rejected', 'failed')",
         )
         .bind(id)
         .bind(reason)
         .execute(executor)
         .await?;
-        Ok(())
+        Ok(res.rows_affected() == 1)
     }
 
     /// Worker: put a synthesis in progress back to `pending`, because its job

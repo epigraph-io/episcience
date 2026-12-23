@@ -514,8 +514,20 @@ impl Worker {
             }
             Err(e) if is_transient_sqlx(&e) => Err(e),
             // The definer refuses a job that has used its attempts: finish
-            // it failed.
-            Err(_) => self.failed(job.job_id, reason).await,
+            // it failed, and its synthesis if the attempt left it waiting.
+            Err(_) => {
+                let workflow = job.payload["workflow_run_id"].as_str();
+                self.handler
+                    .no_attempt_follows(
+                        &self.session(job.principal_id, job.synthesis_id),
+                        job.synthesis_id,
+                        workflow.and_then(|w| w.parse().ok()),
+                        job.principal_id,
+                        &reason,
+                    )
+                    .await;
+                self.failed(job.job_id, reason).await
+            }
         }
     }
 

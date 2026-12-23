@@ -240,9 +240,13 @@ async fn mark_failed_sets_status_and_never_clobbers_a_terminal_state() {
     let pool = db.admin.clone();
     let h1 = principal(&pool, "h1").await;
     let id = pending_synthesis(&pool, &h1, Visibility::Group).await;
-    SynthesisRepository::mark_failed(&pool, id, "timeout")
+    assert!(SynthesisRepository::mark_failed(&pool, id, "timeout")
         .await
-        .unwrap();
+        .unwrap());
+    // Already failed: the first reason stays, and there is nothing to announce.
+    assert!(!SynthesisRepository::mark_failed(&pool, id, "again")
+        .await
+        .unwrap());
     let s = SynthesisRepository::get_by_id(&pool, id).await.unwrap();
     assert!(matches!(s.status, SynthesisStatus::Failed));
     assert_eq!(s.failure_reason.as_deref(), Some("timeout"));
@@ -252,9 +256,11 @@ async fn mark_failed_sets_status_and_never_clobbers_a_terminal_state() {
     SynthesisRepository::save_narrative(&pool, complete_id, "done", &[0u8; 32])
         .await
         .unwrap();
-    SynthesisRepository::mark_failed(&pool, complete_id, "should be ignored")
-        .await
-        .unwrap();
+    assert!(
+        !SynthesisRepository::mark_failed(&pool, complete_id, "should be ignored")
+            .await
+            .unwrap()
+    );
     let still = SynthesisRepository::get_by_id(&pool, complete_id)
         .await
         .unwrap();

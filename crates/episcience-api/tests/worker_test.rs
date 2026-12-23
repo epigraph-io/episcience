@@ -2695,6 +2695,101 @@ async fn a_panicking_stage_fails_the_job_and_the_worker_goes_on() {
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
 }
 
+/// [`TestEmbedder`], but its second `generate` (the novelty stage's, after the
+/// completion has been committed) panics.
+#[derive(Debug, Default)]
+struct PanicsOnSecondEmbed(Mutex<u32>);
+
+#[async_trait]
+impl EmbeddingService for PanicsOnSecondEmbed {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let n = {
+            let mut calls = self.0.lock().unwrap();
+            *calls += 1;
+            *calls
+        };
+        assert!(n < 2, "test: a panic after completion");
+        TestEmbedder.generate(text).await
+    }
+    async fn batch_generate(&self, t: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        TestEmbedder.batch_generate(t).await
+    }
+    fn dimension(&self) -> usize {
+        TestEmbedder.dimension()
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TestEmbedder.token_usage()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        TestEmbedder.health_check().await
+    }
+    async fn generate_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        TestEmbedder.generate_query(text).await
+    }
+}
+
+/// A panic after the synthesis completed leaves it complete and announces no
+/// failure. Kills: publishing `synthesis.failed` for a row that was not marked
+/// failed.
+#[tokio::test]
+async fn a_panic_after_completion_announces_no_failure() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    // This skill's novelty backend embeds the whole narrative.
+    sqlx::query("UPDATE syntheses SET skill_name = 'literature' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let mut w = worker(&db, valid_llm(&db, s)).await;
+    w.handler.embedder = Arc::new(PanicsOnSecondEmbed::default());
+    match w.run_once().await.unwrap() {
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains("panicked"), "{reason}"),
+        other => panic!("the panic must have happened: got {other:?}"),
+    }
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!((row.as_str(), reason), ("complete", None));
+    assert!(announced.iter().any(|e| e == "synthesis.complete"));
+    assert!(
+        !announced.iter().any(|e| e == "synthesis.failed"),
+        "{announced:?}"
+    );
+}
+
+/// A job that met an outage but can be neither deferred nor retried ends, and
+/// its synthesis with it: `failed` with the reason and one event, not left
+/// `pending`. Kills: ending the job alone.
+#[tokio::test]
+async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    for sql in [
+        "ALTER FUNCTION public.episcience_queue_defer RENAME TO episcience_queue_defer_gone",
+        "UPDATE synthesis_jobs SET max_attempts = 1",
+    ] {
+        sqlx::query(sql).execute(a).await.unwrap();
+    }
+    let llm = Arc::new(UnavailableLlm {
+        limit: false,
+        calls: Mutex::new(0),
+        serves: Mutex::new(0),
+        inner: valid_llm(&db, s),
+    });
+    match worker(&db, llm).await.run_once().await.unwrap() {
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains("overloaded"), "{reason}"),
+        other => panic!("nothing can follow this attempt: got {other:?}"),
+    }
+    let (row, reason, announced) = told(a, s).await;
+    assert_eq!(row, "failed");
+    assert!(reason.unwrap().contains("overloaded"));
+    assert_eq!(announced, vec!["synthesis.failed"]);
+}
+
 /// A worker whose RESOLVE_POOL (the pool every queue-definer call uses) runs
 /// with a 300 ms lock timeout, so a queue call blocked on the job row fails
 /// with `55P03` (lock not available), a transient failure. Stages run on the
