@@ -242,7 +242,8 @@ default privileges are revoked first):
 
 `episcience_queue` and `episcience_maint_ops` hold no table privilege: their
 whole authority is EXECUTE on the maintenance-owned definers. The closed
-definer set (owner `epigraph_maintenance`, `search_path` pinned, EXECUTE
+definer set (owner `epigraph_maintenance`, `search_path` pinned, `lock_timeout`
+set only where the table says so, EXECUTE
 revoked from PUBLIC and granted to exactly one role):
 
 | Definer | Migration | EXECUTE | Does |
@@ -250,7 +251,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_maint_backfill_owners`, `episcience_maint_backfill_reverse` | 5034 | `episcience_maint_ops` | the one-shot legacy re-own and its manifest-bound reverse |
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
-| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row |
+| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |

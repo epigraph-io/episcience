@@ -25,6 +25,9 @@ SET LOCAL lock_timeout = '5s';
 --     can still expire.
 --   * A job that ends `failed` marks its synthesis failed when the synthesis is
 --     still pending or running: the worker may hold no authority to write it.
+--   * The claim and the finish write a synthesis that another session may hold
+--     locked. They wait one second for a lock, not without end: the claim then
+--     leaves that job to a later claim, and the finish is called again.
 --
 -- EFFECT: no row changes. A job that is `running` with no lease (claimed before
 -- this migration) counts its lease from started_at. The earlier signatures are
@@ -48,7 +51,8 @@ CREATE FUNCTION public.episcience_queue_claim(p_worker text, p_lease interval)
 RETURNS TABLE (job_id uuid, synthesis_id uuid, principal_id uuid, job_type text, payload jsonb,
                attempts integer, created_at timestamp with time zone, claim_token uuid)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = public, pg_temp AS $fn$
+SET search_path = public, pg_temp
+SET lock_timeout = '1s' AS $fn$
 #variable_conflict use_column
 DECLARE
     v_job uuid;
@@ -172,7 +176,8 @@ GRANT EXECUTE ON FUNCTION public.episcience_queue_renew(uuid, uuid, interval) TO
 CREATE FUNCTION public.episcience_queue_finish(p_job uuid, p_token uuid, p_state text, p_error text)
 RETURNS void
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
-SET search_path = public, pg_temp AS $fn$
+SET search_path = public, pg_temp
+SET lock_timeout = '1s' AS $fn$
 DECLARE
     v_n integer;
 BEGIN

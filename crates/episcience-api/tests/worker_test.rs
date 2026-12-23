@@ -2293,7 +2293,7 @@ async fn a_panicking_stage_fails_the_job_and_the_worker_goes_on() {
 /// A worker whose RESOLVE_POOL (the pool every queue-definer call uses) runs
 /// with a 300 ms lock timeout, so a queue call blocked on the job row fails
 /// with `55P03` (lock not available), a transient failure. Stages run on the
-/// stamped pool, which has no lock timeout.
+/// worker's own stamped pool, whose lock timeout is longer.
 async fn short_lock_worker(db: &TestDb, llm: Arc<dyn LlmProvider>, name: &str) -> Worker {
     let base = worker(db, llm).await;
     let short_lock = PgPoolOptions::new()
@@ -2304,9 +2304,14 @@ async fn short_lock_worker(db: &TestDb, llm: Arc<dyn LlmProvider>, name: &str) -
         )
         .await
         .expect("resolve pool with a short lock timeout");
+    // The worker's own stage pool settings: a stage waits a bounded time too.
+    let url = episcience_api::jobs::pools::worker_url(&db.login_url(WORKER_LOGIN));
+    let scoped = episcience_api::jobs::pools::stamped(&url, SessionGucMode::Session)
+        .await
+        .expect("the stamped pool");
     Worker::new(
         name.into(),
-        base.scoped.clone(),
+        Arc::new(scoped),
         short_lock,
         base.handler.clone(),
         Duration::ZERO,
@@ -2804,6 +2809,169 @@ async fn only_prerequisites_whose_text_was_used_get_a_composed_of_edge() {
             .await
             .unwrap();
     assert_eq!(on_row, pre);
+}
+
+/// A worker on the pools `episcience-worker` opens (`jobs::pools`), no setting
+/// changed.
+async fn deployed_worker(db: &TestDb, llm: Arc<dyn LlmProvider>) -> Worker {
+    use episcience_api::jobs::pools;
+    let url = pools::worker_url(&db.login_url(WORKER_LOGIN));
+    let base = worker(db, llm).await;
+    let mut handler = base.handler.clone();
+    handler.pool = pools::unstamped(&url).await.expect("ENGINE_POOL");
+    Worker::new(
+        "worker-test-deployed".into(),
+        Arc::new(
+            pools::stamped(&url, SessionGucMode::Session)
+                .await
+                .expect("the stamped pool"),
+        ),
+        pools::unstamped(&url).await.expect("RESOLVE_POOL"),
+        handler,
+        // Longer than the test, so that a retried job is not claimed again.
+        Duration::from_secs(600),
+    )
+}
+
+/// Another session's row lock on synthesis `id`, held until it is rolled back.
+async fn lock_synthesis(a: &PgPool, id: Uuid) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = a.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM syntheses WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .expect("lock the synthesis");
+    tx
+}
+
+/// A synthesis another session holds locked does not stop the claim: A's job
+/// was cut off on its last attempt and its synthesis is locked, and the worker
+/// still runs B's job; A's job ends once the lock is gone. On the worker's own
+/// pool settings. Kills: the claim's lock timeout (the claim waits as long as
+/// the lock is held, up to the pool's timeout, and then fails).
+#[tokio::test]
+async fn a_locked_synthesis_does_not_stop_the_claim() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let h2 = support::principal(a, "h2").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let b = enqueue(a, h2.agent, h2.agent, h2.personal_group, Visibility::Group).await;
+    sqlx::query(
+        "UPDATE synthesis_jobs SET state = 'running', attempts = max_attempts, \
+                started_at = now(), lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(s)
+    .execute(a)
+    .await
+    .unwrap();
+    let w = deployed_worker(&db, valid_llm(&db, b)).await;
+    let lock = lock_synthesis(a, s).await;
+    let ran = tokio::time::timeout(WAIT, w.run_once()).await;
+    assert_eq!(
+        ran.expect("the claim does not wait for the lock").unwrap(),
+        JobOutcome::Completed(b)
+    );
+    assert_eq!(job(a, s).await.0, "running", "left to a later claim");
+    lock.rollback().await.unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(job(a, s).await.0, "failed");
+}
+
+/// A job claimed again while another session (a suspended worker, inside a
+/// stage) still holds its synthesis locked: the run gives up on the lock while
+/// its lease is being renewed, goes back to the queue, and B's job runs, the
+/// lock still held. On the worker's own pool settings. Kills: the pools' lock
+/// timeout (the run would wait, and renew its claim, for as long as the lock is
+/// held).
+#[tokio::test]
+async fn a_run_blocked_on_a_locked_synthesis_gives_the_queue_back() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let h2 = support::principal(a, "h2").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query(
+        "UPDATE synthesis_jobs SET state = 'running', attempts = 1, started_at = now(), \
+                lease_expires_at = now() - interval '1 second' WHERE id = $1",
+    )
+    .bind(s)
+    .execute(a)
+    .await
+    .unwrap();
+    let b = enqueue(a, h2.agent, h2.agent, h2.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() + interval '1 hour' WHERE id = $1")
+        .bind(b)
+        .execute(a)
+        .await
+        .unwrap();
+    let mut w = deployed_worker(&db, valid_llm(&db, b)).await;
+    w.lease = Duration::from_secs(30);
+    let lock = lock_synthesis(a, s).await;
+    let ran = tokio::time::timeout(Duration::from_secs(60), w.run_once())
+        .await
+        .expect("the run does not wait for the lock")
+        .unwrap();
+    match ran {
+        JobOutcome::Retried { job, reason } => {
+            assert_eq!(job, s);
+            assert!(reason.contains("lock timeout"), "{reason}");
+        }
+        o => panic!("expected a retry, got {o:?}"),
+    }
+    assert_eq!(job(a, s).await.0, "queued");
+    sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+        .bind(b)
+        .execute(a)
+        .await
+        .unwrap();
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(b));
+    lock.rollback().await.unwrap();
+}
+
+/// A finish that runs into its lock timeout is called again and its result
+/// kept: the job of a refused principal ends `failed`, with its synthesis,
+/// after another session held the synthesis locked during the first call. On
+/// the worker's own pool settings. Kills: the lock timeout treated as an
+/// answer (the job ends with its synthesis left `pending`), the finish not
+/// tried again, the finish's own lock timeout (its first call would still be
+/// waiting when the lock goes).
+#[tokio::test]
+async fn a_finish_that_times_out_on_a_lock_is_called_again() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    sqlx::query("UPDATE synthesis_jobs SET job_type = 'unknown' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = deployed_worker(&db, valid_llm(&db, s)).await;
+    let lock = lock_synthesis(a, s).await;
+    let run = tokio::spawn(async move { w.run_once().await });
+    let mut calls = std::collections::BTreeSet::new();
+    tokio::time::timeout(WAIT, async {
+        while calls.len() < 2 && !run.is_finished() {
+            calls.extend(waiting_calls(a, "episcience_queue_finish").await);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a second finish call, or the end of the run");
+    lock.rollback().await.unwrap();
+    let ran = tokio::time::timeout(WAIT, run)
+        .await
+        .expect("run_once ends")
+        .expect("task")
+        .expect("the finish got through");
+    assert!(
+        matches!(ran, JobOutcome::Failed { job, .. } if job == s),
+        "{ran:?}"
+    );
+    assert_eq!(calls.len(), 2, "the first call timed out");
+    assert_eq!(job(a, s).await.0, "failed");
+    assert_eq!(status(a, s).await.0, "failed");
 }
 /// The worker never acts on the payload's `agent_id`: a job row whose
 /// principal is H1 but whose payload names H2 runs as H1 (the database

@@ -140,6 +140,9 @@ SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed
 until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
 A job cut off on its third and last attempt ends `failed` with its synthesis.
 
+A worker session waits at most 10 seconds for a lock (`lock_timeout`, set at connect time unless the DSN sets it;
+the queue's claim and finish calls: 1 second). A stage that meets a longer one fails, and its job is tried again.
+
 **Turns, limits and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the
 caller whose last turn is longest ago. A caller may have 50 jobs open (queued or running); a request over that is
 refused (409, or the MCP tool's error) until one ends. A synthesis may name at most 10 prerequisites; its job
