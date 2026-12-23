@@ -34,7 +34,7 @@ const KEPT_TAGS: [&str; 7] = [
 
 /// Character references that stand for no letter, digit or mark an address or
 /// Markdown is made of.
-const KEPT_REFERENCES: [&str; 32] = [
+const KEPT_REFERENCES: [&str; 76] = [
     "&amp;",
     "&lt;",
     "&gt;",
@@ -67,6 +67,50 @@ const KEPT_REFERENCES: [&str; 32] = [
     "&chi;",
     "&omega;",
     "&Omega;",
+    "&Aring;",
+    "&aring;",
+    "&auml;",
+    "&ouml;",
+    "&uuml;",
+    "&Auml;",
+    "&Ouml;",
+    "&Uuml;",
+    "&eacute;",
+    "&pm;",
+    "&permil;",
+    "&prime;",
+    "&Prime;",
+    "&larr;",
+    "&rarr;",
+    "&harr;",
+    "&rArr;",
+    "&le;",
+    "&ge;",
+    "&ne;",
+    "&asymp;",
+    "&approx;",
+    "&sim;",
+    "&equiv;",
+    "&prop;",
+    "&infin;",
+    "&radic;",
+    "&sum;",
+    "&int;",
+    "&part;",
+    "&nabla;",
+    "&sdot;",
+    "&hellip;",
+    "&zeta;",
+    "&eta;",
+    "&xi;",
+    "&psi;",
+    "&Gamma;",
+    "&Theta;",
+    "&Lambda;",
+    "&Pi;",
+    "&Sigma;",
+    "&Phi;",
+    "&Psi;",
 ];
 
 /// The web and mail addresses of a set of source texts.
@@ -266,8 +310,10 @@ fn is_remote(destination: &str) -> bool {
 fn is_local(text: &str) -> bool {
     static LOCAL: OnceLock<Regex> = OnceLock::new();
     let local = LOCAL.get_or_init(|| {
-        Regex::new(r"^\((?:#[A-Za-z0-9_-]*|(?:doi|arxiv):[A-Za-z0-9._/-]+)\)")
-            .expect("static regex")
+        Regex::new(
+            r"^\((?:#[A-Za-z0-9_-]*|(?:doi|arxiv):(?:[A-Za-z0-9._/-]|\([A-Za-z0-9._/-]*\))+)\)",
+        )
+        .expect("static regex")
     });
     local.find(text).is_some_and(|m| {
         let m = m.as_str().to_ascii_lowercase();
@@ -642,6 +688,8 @@ mod tests {
             "```c\n//x = 1; // y\nf(a[i], &b);\n```".into(),
             "# T\n\n* a\\_b &amp; *c* &alpha;  \r\n\t> d\n\n| e | f |\n|---|---|\n".into(),
             "15 K at 2 @ 3.5 T and Li@C60".into(),
+            format!("[{id}](doi:10.1016/S0022-0248(01)01234-5), a"),
+            "5 &Aring; &pm; 1 &rarr; &le; 2, &ge; 3 &ne; 4".into(),
         ] {
             assert_eq!(strip(&text, &[]), text);
         }
