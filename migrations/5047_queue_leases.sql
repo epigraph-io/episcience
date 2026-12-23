@@ -338,7 +338,8 @@ REVOKE ALL ON FUNCTION public.episcience_queue_hold(uuid, uuid) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.episcience_queue_hold(uuid, uuid) TO episcience_queue;
 
 -- The mark is cleared in the caller's transaction, the one that publishes the
--- event: both commit, or neither does.
+-- event, so a transaction that does not commit leaves it. An event the database
+-- refuses is logged by the worker and not repeated: the mark is cleared anyway.
 CREATE FUNCTION public.episcience_queue_take_failure()
 RETURNS TABLE (synthesis_id uuid, principal_id uuid, workflow_run_id text, failure_reason text)
 LANGUAGE plpgsql VOLATILE SECURITY DEFINER
