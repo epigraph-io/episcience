@@ -9,6 +9,7 @@ use axum_extra::extract::Multipart;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 use crate::auth::tenancy::{bound_identity, RequestedOwnership, RequestedVisibility};
@@ -386,6 +387,19 @@ async fn get_blob_metadata(
 
 // ── Download content ──────────────────────────────────────────────────
 
+/// Bytes read from a stored file per chunk of a download.
+const DOWNLOAD_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A response body that reads `file` as the client takes it, one chunk at a
+/// time: a download never holds the whole file in memory.
+fn file_body(file: tokio::fs::File) -> Body {
+    Body::from_stream(futures_util::stream::try_unfold(file, |mut file| async {
+        let mut chunk = Vec::with_capacity(DOWNLOAD_CHUNK_BYTES);
+        let n = file.read_buf(&mut chunk).await?;
+        Ok::<_, std::io::Error>((n > 0).then_some((chunk, file)))
+    }))
+}
+
 async fn download_blob(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,
@@ -400,7 +414,7 @@ async fn download_blob(
     if blob.storage != BlobStorage::Local {
         return Ok(external_location_response(&blob));
     }
-    let content = BlobRepository::read_content(&state.blob_dir, &blob.content_hash).await?;
+    let (file, len) = BlobRepository::open_content(&state.blob_dir, &blob.content_hash).await?;
     let hash_hex = hex::encode(&blob.content_hash);
 
     let response = Response::builder()
@@ -409,8 +423,9 @@ async fn download_blob(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{}\"", blob.filename),
         )
+        .header(header::CONTENT_LENGTH, len)
         .header("X-Content-Hash", &hash_hex)
-        .body(Body::from(content))
+        .body(file_body(file))
         .map_err(|e| ApiError::Internal(format!("failed to build response: {e}")))?;
 
     Ok(response)

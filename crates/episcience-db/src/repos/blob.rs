@@ -230,6 +230,24 @@ impl BlobRepository {
         Ok(blob)
     }
 
+    /// Open a stored blob's file for reading, with its length on disk. The
+    /// open file keeps naming the same bytes when an upload replaces the
+    /// stored file meanwhile (replacement is a rename).
+    pub async fn open_content(
+        blob_dir: &Path,
+        content_hash: &[u8],
+    ) -> Result<(tokio::fs::File, u64), DbError> {
+        let path = content_path(blob_dir, content_hash)?;
+        let opened = async {
+            let file = tokio::fs::File::open(&path).await?;
+            let len = file.metadata().await?.len();
+            Ok((file, len))
+        };
+        opened
+            .await
+            .map_err(|e| content_error(&path, content_hash, e))
+    }
+
     /// Read blob content from filesystem, whole.
     pub async fn read_content(blob_dir: &Path, content_hash: &[u8]) -> Result<Vec<u8>, DbError> {
         let path = content_path(blob_dir, content_hash)?;
