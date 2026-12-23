@@ -92,10 +92,10 @@ fn addresses(source: &str) -> Vec<String> {
                 found.push(key(dest_url));
             }
             if !run.push(&event, &range) {
-                found.extend(run.take_addresses().into_iter().map(|(a, ..)| key(&a)));
+                found.extend(run.take_addresses().into_iter().map(|(a, _)| key(&a)));
             }
         }
-        found.extend(run.take_addresses().into_iter().map(|(a, ..)| key(&a)));
+        found.extend(run.take_addresses().into_iter().map(|(a, _)| key(&a)));
     }
     found.retain(|a| {
         let a = a.to_ascii_lowercase();
@@ -157,6 +157,7 @@ fn markdown_edits(text: &str, options: Options, sourced: &HashSet<String>) -> Ve
     let mut open: Vec<Open> = Vec::new();
     let mut run = TextRun::default();
     let mut bare = Vec::new();
+    let mut label_ends = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         if !run.push(&event, &range) {
             bare.extend(run.take_addresses());
@@ -192,6 +193,7 @@ fn markdown_edits(text: &str, options: Options, sourced: &HashSet<String>) -> Ve
             }
             Event::End(TagEnd::Link | TagEnd::Image) => {
                 if let Some(link) = open.pop() {
+                    label_ends.push(link.end.min(link.range.end));
                     close_link(text, link, &mut edits, &mut inert);
                 }
             }
@@ -202,11 +204,17 @@ fn markdown_edits(text: &str, options: Options, sourced: &HashSet<String>) -> Ve
         }
     }
     bare.extend(run.take_addresses());
-    for (address, range, next) in bare {
+    for (address, range) in bare {
         if !sourced.contains(&key(&address)) {
             edits.push((range, REMOVED.into()));
-        } else if matches!(next, Some('[' | '|')) {
-            // An autolink runs on to the next space: end it where it ends here.
+            continue;
+        }
+        // An autolink takes the characters as written up to a space: end it
+        // where the address ends, unless only punctuation follows.
+        let tail = autolink_tail(text, range.end, &label_ends);
+        let whole = format!("{address}{tail}");
+        let whole = without_punctuation(&whole);
+        if whole != address && !sourced.contains(&key(whole)) {
             edits.push((range.end..range.end, " ".into()));
         }
     }
@@ -225,6 +233,24 @@ fn markdown_edits(text: &str, options: Options, sourced: &HashSet<String>) -> Ve
         }
     }
     edits
+}
+
+/// What a renderer may add to an autolink that reaches `at`: all of `text` up
+/// to white space, a `<` that opens a tag, or the end of the link label it is
+/// in. White space is ASCII only, as GitHub's parser has it.
+fn autolink_tail<'a>(text: &'a str, at: usize, label_ends: &[usize]) -> &'a str {
+    if label_ends.contains(&at) {
+        return "";
+    }
+    let tail = &text[at..];
+    let ends = |(i, c): (usize, char)| {
+        let tag = c == '<'
+            && !tail[..i].ends_with('\\')
+            && tail[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '/');
+        let label = label_ends.contains(&(at + i));
+        (c.is_ascii_whitespace() || tag || label).then_some(i)
+    };
+    &tail[..tail.char_indices().find_map(ends).unwrap_or(tail.len())]
 }
 
 /// The edits for one complete link or image.
@@ -291,9 +317,9 @@ impl TextRun {
         false
     }
 
-    /// The addresses of the run, each with its source range and the character
-    /// after it. Empties the run.
-    fn take_addresses(&mut self) -> Vec<(String, Range<usize>, Option<char>)> {
+    /// The addresses of the run, each with its source range. Empties
+    /// the run.
+    fn take_addresses(&mut self) -> Vec<(String, Range<usize>)> {
         let text = std::mem::take(&mut self.text);
         let pieces = std::mem::take(&mut self.pieces);
         // A piece written as it reads maps byte for byte, another as a whole.
@@ -314,7 +340,6 @@ impl TextRun {
                 (
                     text[t.clone()].to_string(),
                     source(t.start, false)..source(t.end, true),
-                    text[t.end..].chars().next(),
                 )
             })
             .collect()
@@ -504,6 +529,49 @@ mod tests {
         );
     }
 
+    /// GitHub's autolink takes the characters as written, code and emphasis
+    /// marks included, up to a space: a kept address ends where the source's
+    /// does.
+    #[test]
+    fn a_kept_address_ends_where_the_sources_does() {
+        let source = "See https://ok.test and https://ok.test/a.";
+        for (after, want) in [
+            ("`@x.test/`", " `@x.test/`"),
+            ("\"*@x.test/*", " \"*@x.test/*"),
+            ("_`@x.test/`", " _`@x.test/`"),
+            ("|@x.test/", " |@x.test/"),
+            ("]`@x.test/`", " ]`@x.test/`"),
+            ("&lt;@x.test/", " &lt;@x.test/"),
+            ("<@x.test/", " <@x.test/"),
+            ("\\<@x.test/", " \\<@x.test/"),
+            ("\u{a0}@x.test/", " \u{a0}@x.test/"),
+            ("<b>@x.test/", " &lt;b>@x.test/"),
+        ] {
+            assert_eq!(
+                strip_unsourced_links(&format!("a https://ok.test{after} b"), &[source]),
+                format!("a https://ok.test{want} b"),
+                "{after}"
+            );
+        }
+        for text in [
+            "It is at https://ok.test.",
+            "It is at https://ok.test/a, (https://ok.test/a), [https://ok.test/a].",
+            "Is it \"https://ok.test/a\"? *https://ok.test/a*; **(https://ok.test)**!",
+            "[https://ok.test/a](https://ok.test/a), `https://ok.test`: <https://ok.test>",
+            "H at https://ok.test/a<br>\nor https://ok.test\nend https://ok.test/a",
+        ] {
+            assert_eq!(strip_unsourced_links(text, &[source]), text);
+        }
+        // A mark that is only text there makes one address no source has.
+        assert_eq!(
+            strip_unsourced_links("a https://ok.test*@x.test/* b", &[source]),
+            "a (link removed)* b"
+        );
+        // The source's own address may have such marks in it.
+        let marked = "at https://ok.test/*b*/c now";
+        assert_eq!(strip_unsourced_links(marked, &[marked]), marked);
+    }
+
     /// A source's Markdown destination counts as the address it resolves to.
     #[test]
     fn reads_a_sources_destinations_too() {
@@ -573,10 +641,11 @@ mod tests {
         assert_clean(&strip_unsourced_links(&text, &[]));
     }
 
-    const OK: &str = "https://ok.test/a";
+    const OK: [&str; 2] = ["https://ok.test/a", "https://ok.test"];
 
-    /// Read `out` again: the only remote destination left is [`OK`], no tag is
-    /// left, and no address of another host stands in the text.
+    /// Read `out` again: the only remote destinations left are [`OK`], no tag
+    /// is left, no address of another host stands in the text, and one of
+    /// [`OK`] in plain text runs on to the next space or `<` as itself.
     fn assert_clean(out: &str) {
         for options in readings() {
             let parser = Parser::new_ext(out, options);
@@ -585,8 +654,19 @@ mod tests {
                 .iter()
                 .map(|(_, def)| def.dest.to_string())
                 .collect();
+            // The plain text outside links, where GitHub looks for autolinks.
+            let mut plain: Vec<Range<usize>> = Vec::new();
+            let (mut links, mut code) = (0, false);
             let mut text = String::new();
-            for event in parser {
+            for (event, range) in parser.into_offset_iter() {
+                match &event {
+                    Event::Start(Tag::Link { .. } | Tag::Image { .. }) => links += 1,
+                    Event::End(TagEnd::Link | TagEnd::Image) => links -= 1,
+                    Event::Start(Tag::CodeBlock(_)) => code = true,
+                    Event::End(TagEnd::CodeBlock) => code = false,
+                    Event::Text(_) if links == 0 && !code => plain.push(range),
+                    _ => {}
+                }
                 match event {
                     Event::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => {
                         destinations.push(dest_url.to_string())
@@ -600,7 +680,17 @@ mod tests {
                 }
             }
             for d in destinations {
-                assert!(d == OK || !is_remote(&d), "{d:?} in {out:?}");
+                assert!(OK.contains(&&*d) || !is_remote(&d), "{d:?} in {out:?}");
+            }
+            for (at, _) in out.match_indices(OK[1]) {
+                if plain.iter().any(|r| r.contains(&at)) {
+                    let extent = out[at..]
+                        .split(|c: char| c.is_ascii_whitespace() || c == '<')
+                        .next()
+                        .unwrap()
+                        .trim_end_matches(|c| ".,;:!?*_~'\")]}>\\".contains(c));
+                    assert!(OK.contains(&extent), "{extent:?} in {out:?}");
+                }
             }
             for part in [&text, out] {
                 for host in ["//x.test", "www.x.test"] {
@@ -625,15 +715,16 @@ mod tests {
                 "*", "_", "|", ":", "&#58;", "&#47;", "&lt;", " ", "\n", "\n\n", "\t", "- ", "> ",
                 "    ", "a", "r", "https:", "//x.test/i", "/\\x.test/i", "\\/\\/x.test", "www.x.test",
                 "https://x.test/i", "https&#58;//x.test/i", "https://ok.test/a", "https://ok.test",
+                "@x.test/",
                 "[r]", "[r]: ", "[a\\]b]: //x.test/i\n", "\n[r]: /&#92;x.test/i\n", "\n[^r]: ",
                 "![a [b [c]]](//x.test/i)", "[a](<//x.test/i>)", "![a](https://ok.test/a)",
                 "<img alt=\">\" src=//x.test/i>", "<img src=//x.test/i", "<a href='/\\x.test'>",
                 "</a>", "<div>", "<!--", "-->", "<sub>", "</sub>", "|a|\n|-|\n|",
             ]), 0..14)
         ) {
-            let out = strip_unsourced_links(&parts.concat(), &[OK]);
+            let out = strip_unsourced_links(&parts.concat(), &OK);
             assert_clean(&out);
-            prop_assert_eq!(strip_unsourced_links(&out, &[OK]), out);
+            prop_assert_eq!(strip_unsourced_links(&out, &OK), out);
         }
     }
 }
