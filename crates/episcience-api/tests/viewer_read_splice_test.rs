@@ -236,6 +236,105 @@ async fn fulltext_search_returns_what_the_kernel_would_show_the_caller() {
     assert!(!h2_hits.contains(&c.h1_group.id));
 }
 
+/// `n` public claims copied from claim `like` (author, owner), each with its
+/// own text, labelled `label` and created at the SQL expression `created_at`.
+async fn copy_claim(pool: &PgPool, like: Uuid, label: &str, n: i32, created_at: &str) {
+    let sql = format!(
+        "INSERT INTO claims (id, content, content_hash, truth_value, agent_id, labels, created_at, \
+                             visibility, owner_group_id) \
+         SELECT x.id, 'copy ' || x.id, sha256(x.id::text::bytea), c.truth_value, c.agent_id, \
+                ARRAY[$2], {created_at}, c.visibility, c.owner_group_id \
+           FROM claims c, (SELECT gen_random_uuid() AS id FROM generate_series(1, $3)) x \
+          WHERE c.id = $1"
+    );
+    let r = sqlx::query(&sql)
+        .bind(like)
+        .bind(label)
+        .bind(n)
+        .execute(pool)
+        .await
+        .expect("copy claims");
+    assert_eq!(r.rows_affected(), u64::try_from(n).unwrap());
+}
+
+/// An export of more claims than one holds is refused with what to do, never
+/// cut short; exactly the maximum is served. Kills: a silent LIMIT, and a cap
+/// off by one.
+#[tokio::test]
+async fn notebook_export_refuses_more_claims_than_it_holds() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    copy_claim(&db.admin, c.h1_public.id, "bulk", 1001, "now()").await;
+    let today = Utc::now().date_naive();
+    let export = || async {
+        let (n, v) = bearer(&mint_test_jwt(c.h1.agent));
+        server
+            .get("/api/v1/eln/export/notebook.pdf")
+            .add_query_param("from", today.pred_opt().unwrap().to_string())
+            .add_query_param("to", today.succ_opt().unwrap().to_string())
+            .add_query_param("label", "bulk")
+            .add_header(n, v)
+            .await
+    };
+    let resp = export().await;
+    assert_eq!(resp.status_code(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        resp.text().contains("more than 1000 claims"),
+        "{}",
+        resp.text()
+    );
+    sqlx::query("UPDATE claims SET labels = '{}' WHERE id = (SELECT id FROM claims WHERE 'bulk' = ANY(labels) LIMIT 1)")
+        .execute(&db.admin)
+        .await
+        .unwrap();
+    assert_eq!(export().await.status_code(), StatusCode::OK);
+}
+
+/// A claim from the last second of a day is in that day's export and not in
+/// the next day's. Kills: an end of 23:59:59, and an inclusive end.
+#[tokio::test]
+async fn notebook_export_covers_the_whole_last_day() {
+    let db = TestDb::fresh().await;
+    let c = cast(&db.admin).await;
+    let server = rest_server(db.admin.clone()).await;
+    copy_claim(
+        &db.admin,
+        c.h1_public.id,
+        "late",
+        1,
+        "'2026-03-01 23:59:59.5+00'",
+    )
+    .await;
+    copy_claim(
+        &db.admin,
+        c.h1_public.id,
+        "late",
+        1,
+        "'2026-03-03 00:00:00+00'",
+    )
+    .await;
+    let empty = hex::encode(ContentHasher::hash(b""));
+    for (day, has_claim) in [("2026-03-01", true), ("2026-03-02", false)] {
+        let (n, v) = bearer(&mint_test_jwt(c.h1.agent));
+        let resp = server
+            .get("/api/v1/eln/export/notebook.pdf")
+            .add_query_param("from", day)
+            .add_query_param("to", day)
+            .add_query_param("label", "late")
+            .add_header(n, v)
+            .await;
+        assert_eq!(resp.status_code(), StatusCode::OK);
+        let hash = resp
+            .headers()
+            .get("x-content-hash")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(hash != empty, has_claim, "{day}");
+    }
+}
+
 // T-R4s (export). Kills: dropping the splice from the notebook export, or
 // restoring E1a's own-authored filter.
 #[tokio::test]

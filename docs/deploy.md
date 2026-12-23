@@ -115,11 +115,18 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
 | `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. |
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
+| `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
 | `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). |
 
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.
+
+**Usage limits and outages.** When the model can serve no request (HTTP 429; in `claude_cli` mode also no
+connection, a failed sign-in or a server error), the worker puts the job back with its attempt returned, sets
+its synthesis back to `pending`, and claims no job for 1 minute, then 2, up to 15. The log line is
+`the model is unavailable; job put back and claiming paused`. A job still ends `failed: expired` 24 hours
+after it was created. This needs migration 5046; without it such a job uses its attempts, as before.
 
 **`anthropic` mode cannot read this model's answers yet.** Claude Sonnet 5.6 always thinks, so its response
 can start with a thinking block, and the LLM client at the current kernel pin reads only the first block (it
@@ -469,6 +476,18 @@ Rollback, on an explicit decision only, in this order:
    recorded, and while any external blob exists).
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
+
+## The queue defer (5046)
+
+```sh
+episcience-migrate run      # 5046: the queue definer episcience_queue_defer
+episcience-migrate verify   # must exit 0
+```
+
+Run it BEFORE installing the 5046+ worker; no row changes and the previous worker runs unchanged. Until it is
+applied, the new worker logs `defer refused` and a job that meets a usage limit uses its attempts. Rollback, on
+an explicit decision only: install the pre-5046 binaries, restart the worker, then run
+`docs/runbooks/5046-undo.sql`, the step before `5045-undo.sql`.
 
 ## The figure links (5045)
 

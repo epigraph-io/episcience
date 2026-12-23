@@ -133,7 +133,9 @@ fn render_entry(
     *y -= Mm(4.0);
 }
 
-const EXPORT_MAX_ROWS: i64 = 1000;
+/// The most claims one export holds. A larger selection is refused, never cut:
+/// the header states the whole period and the hash covers every entry.
+const EXPORT_MAX_ROWS: usize = 1000;
 
 async fn export_notebook_pdf(
     State(state): State<ElnState>,
@@ -146,9 +148,11 @@ async fn export_notebook_pdf(
         .ok_or_else(|| ApiError::Validation("invalid 'from' date".into()))
         .map(|dt| Utc.from_utc_datetime(&dt))?;
 
-    let to_dt = params
+    // The start of the day after 'to', exclusive: all of the last day counts.
+    let end_dt = params
         .to
-        .and_hms_opt(23, 59, 59)
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
         .ok_or_else(|| ApiError::Validation("invalid 'to' date".into()))
         .map(|dt| Utc.from_utc_datetime(&dt))?;
 
@@ -174,7 +178,7 @@ async fn export_notebook_pdf(
                COALESCE(a.display_name, c.agent_id::text) AS agent_name
         FROM claims c
         LEFT JOIN agents a ON a.id = c.agent_id
-        WHERE c.created_at >= $1 AND c.created_at <= $2
+        WHERE c.created_at >= $1 AND c.created_at < $2
           AND ($3::uuid IS NULL OR c.agent_id = $3)
           AND ($4::text IS NULL OR c.labels @> ARRAY[$4::text])
           /* {VISIBILITY:c} */
@@ -185,10 +189,10 @@ async fn export_notebook_pdf(
     );
     let mut q = sqlx::query(&sql)
         .bind(from_dt)
-        .bind(to_dt)
+        .bind(end_dt)
         .bind(params.agent_id)
         .bind(params.label.as_deref())
-        .bind(EXPORT_MAX_ROWS);
+        .bind(EXPORT_MAX_ROWS as i64 + 1);
     if let Some(groups) = viewer.group_bind() {
         q = q.bind(groups);
     }
@@ -197,6 +201,12 @@ async fn export_notebook_pdf(
         .await
         .map_err(|e| ApiError::Internal(format!("query failed: {e}")))?;
     drop(conn);
+    if rows.len() > EXPORT_MAX_ROWS {
+        return Err(ApiError::Validation(format!(
+            "more than {EXPORT_MAX_ROWS} claims match, the most one export holds; \
+             narrow the dates, or add 'agent_id' or 'label'"
+        )));
+    }
 
     let entries: Vec<ClaimEntry> = rows
         .iter()

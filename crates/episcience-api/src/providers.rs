@@ -4,12 +4,14 @@
 //! pick the same models from the same variables.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider, OpenAiProvider};
 use epigraph_interfaces::LlmProvider;
 use epigraph_service::llm::{AnthropicClient, MockLlmClient};
 
 use crate::clients::claude_cli::ClaudeCliProvider;
+use crate::clients::time_limit::TimeLimited;
 
 /// Embedding dimension used by the synthesis pipeline.
 ///
@@ -25,6 +27,10 @@ pub const DEFAULT_EMBEDDING_MODEL: &str = "text-embedding-3-small";
 /// (`EPISCIENCE_LLM_MODEL` for `claude_cli`, `ANTHROPIC_MODEL` for
 /// `anthropic`) is unset or empty.
 pub const DEFAULT_LLM_MODEL: &str = "claude-sonnet-5-6";
+
+/// `anthropic` mode: the time limit of one call, in seconds, unless
+/// `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` sets another.
+const DEFAULT_ANTHROPIC_TIMEOUT_SECS: u64 = 180;
 
 /// `configured`, else [`DEFAULT_LLM_MODEL`]; an empty value counts as unset.
 pub(crate) fn model_or_default(configured: Option<String>) -> String {
@@ -74,13 +80,18 @@ fn llm_from_lookup(var: impl Fn(&str) -> Option<String>) -> Arc<dyn LlmProvider>
             // Always an explicit model: with `None` the kernel client falls
             // back to `ENRICHMENT_MODEL`, then to a default of its own.
             let model = model_or_default(var("ANTHROPIC_MODEL"));
+            let limit = var("EPISCIENCE_ANTHROPIC_TIMEOUT_SECS")
+                .and_then(|s| s.parse().ok())
+                .filter(|s| *s > 0)
+                .unwrap_or(DEFAULT_ANTHROPIC_TIMEOUT_SECS);
             match AnthropicClient::new(key.to_string(), Some(model)) {
                 Ok(c) => {
                     tracing::info!(
                         model = %c.model_name(),
+                        timeout_secs = limit,
                         "Using AnthropicClient for synthesis LLM",
                     );
-                    Arc::new(c)
+                    Arc::new(TimeLimited::new(c, Duration::from_secs(limit)))
                 }
                 Err(e) => {
                     tracing::warn!(

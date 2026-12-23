@@ -216,6 +216,41 @@ impl LlmProvider for DownLlm {
     }
 }
 
+/// An LLM that can serve no request, reporting a usage limit (`limit`) or an
+/// outage, until `up` hands over to `inner`; it counts the refused calls.
+struct UnavailableLlm {
+    limit: bool,
+    calls: Mutex<u32>,
+    up: std::sync::atomic::AtomicBool,
+    inner: Arc<dyn LlmProvider>,
+}
+
+#[async_trait]
+impl LlmProvider for UnavailableLlm {
+    fn name(&self) -> &str {
+        "unavailable"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "unavailable"
+    }
+    async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
+        if self.up.load(std::sync::atomic::Ordering::SeqCst) {
+            return self.inner.complete_json(prompt).await;
+        }
+        *self.calls.lock().unwrap() += 1;
+        Err(if self.limit {
+            LlmError::RateLimited {
+                retry_after_secs: 60,
+            }
+        } else {
+            LlmError::NotAvailable("test: overloaded".into())
+        })
+    }
+}
+
 /// An LLM whose every call panics, standing in for a defect in a stage.
 #[derive(Debug, Default)]
 struct PanickingLlm {
@@ -2067,6 +2102,96 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
     let err = err.unwrap_or_default();
     assert!(err.contains("the model is down"), "{err}");
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+}
+
+/// A usage limit costs no job an attempt and is met by ONE job, not by each in
+/// turn: the job that found it is queued again for after the pause, its
+/// synthesis is `pending` with no failure recorded or published, and the
+/// second due job is not claimed while the pause lasts. Kills: a limit handled
+/// as an ordinary failure, a defer that keeps the attempt, a worker that goes
+/// on to the next job, and a row left `failed` or `running`.
+#[tokio::test]
+async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let first = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let second = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let llm = Arc::new(UnavailableLlm {
+        limit: true,
+        calls: Mutex::new(0),
+        up: false.into(),
+        inner: valid_llm(&db, first),
+    });
+    let w = worker(&db, llm.clone()).await;
+    match w.run_once().await.unwrap() {
+        JobOutcome::Deferred { job, reason } => {
+            assert_eq!(job, first);
+            assert!(reason.contains("rate limited"), "{reason}");
+        }
+        other => panic!("a usage limit must put the job back, got {other:?}"),
+    }
+    let (state, err, attempts, rows) = job(a, first).await;
+    assert_eq!((state.as_str(), attempts, rows), ("queued", 0, 1));
+    assert!(err.unwrap_or_default().contains("rate limited"));
+    let wait: f64 = sqlx::query_scalar(
+        "SELECT extract(epoch FROM scheduled_at - now())::float8 FROM synthesis_jobs WHERE id = $1",
+    )
+    .bind(first)
+    .fetch_one(a)
+    .await
+    .unwrap();
+    assert!((30.0..=60.0).contains(&wait), "due after the pause: {wait}");
+    let (row, reason): (String, Option<String>) =
+        sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
+            .bind(first)
+            .fetch_one(a)
+            .await
+            .unwrap();
+    assert_eq!((row.as_str(), reason), ("pending", None));
+    assert!(events(a, first).await.is_empty(), "no failure is announced");
+
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Paused);
+    let (state, _, attempts, _) = job(a, second).await;
+    assert_eq!((state.as_str(), attempts), ("queued", 0), "never claimed");
+    assert_eq!(*llm.calls.lock().unwrap(), 1, "one call met the limit");
+}
+
+/// An outage longer than `max_attempts` tries does not fail the job, and the
+/// job completes once the model answers. Kills: a defer that spends attempts,
+/// and a row that cannot be restarted after one.
+#[tokio::test]
+async fn a_job_outlasts_an_outage_and_then_completes() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    let llm = Arc::new(UnavailableLlm {
+        limit: false,
+        calls: Mutex::new(0),
+        up: false.into(),
+        inner: valid_llm(&db, s),
+    });
+    let mut w = worker(&db, llm.clone()).await;
+    w.model_pause_first = Duration::ZERO;
+    let due_now = || async {
+        sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+    };
+    for _ in 0..5 {
+        assert!(matches!(
+            w.run_once().await.unwrap(),
+            JobOutcome::Deferred { .. }
+        ));
+        assert_eq!(job(a, s).await.2, 0, "no attempt used");
+        due_now().await;
+    }
+    llm.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+    assert_eq!(status(a, s).await.0, "complete");
 }
 
 /// A refused prompt ends the job at once: `failed` after ONE attempt and ONE

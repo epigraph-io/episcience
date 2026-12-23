@@ -19,6 +19,15 @@ pub enum SynthesisError {
     CostBudgetExceeded { limit: u32 },
     #[error("LLM error: {0}")]
     Llm(String),
+    /// The provider cannot serve ANY request now: a usage or rate limit
+    /// (`retry_after_secs` is `Some`) or an outage (`None`). It says nothing
+    /// about the request, so the worker puts the job back without using one of
+    /// its attempts. Kept apart from [`Self::Llm`], a failure of this one call.
+    #[error("LLM error: {message}")]
+    Unavailable {
+        message: String,
+        retry_after_secs: Option<u64>,
+    },
     /// The model (or a safety classifier in front of it) declined to answer:
     /// the provider's `LlmError::Refusal`, carrying its message. A refusal
     /// depends on the prompt's content, so it is terminal for the whole job,

@@ -529,6 +529,10 @@ pub const EXTERNAL_BLOBS_VERSION: i64 = 5043;
 /// (slot 5044 is reserved for another change).
 pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 
+/// `episcience_queue_defer`: a job back to the queue with its attempt
+/// returned.
+pub const QUEUE_DEFER_VERSION: i64 = 5046;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -652,7 +656,8 @@ mod tests {
                 WIKI_SKILL_NAME_VERSION,
                 WIKI_ARTICLE_COLUMNS_VERSION,
                 EXTERNAL_BLOBS_VERSION,
-                BLOB_CLAIMS_VERSION
+                BLOB_CLAIMS_VERSION,
+                QUEUE_DEFER_VERSION
             ]
         );
     }

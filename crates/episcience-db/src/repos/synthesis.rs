@@ -582,6 +582,21 @@ impl SynthesisRepository {
         Ok(())
     }
 
+    /// Worker: put a `running` synthesis back to `pending`, because its job
+    /// went back to the queue without an answer from the model. Conditional: a
+    /// row the user deleted meanwhile stays deleted, so 0 rows is legitimate
+    /// (registered in `zero_row_writes.rs`).
+    pub async fn mark_waiting<'e, E: sqlx::PgExecutor<'e>>(
+        executor: E,
+        id: Uuid,
+    ) -> Result<(), DbError> {
+        sqlx::query("UPDATE syntheses SET status = 'pending' WHERE id = $1 AND status = 'running'")
+            .bind(id)
+            .execute(executor)
+            .await?;
+        Ok(())
+    }
+
     /// Mark a synthesis stale. Idempotent (`WHERE stale_since IS NULL`): an
     /// already-stale row keeps its first reason, so 0 rows is legitimate
     /// (registered in `zero_row_writes.rs`).

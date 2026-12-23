@@ -639,7 +639,8 @@ where
     ///
     /// Returns [`SynthesisError::CostBudgetExceeded`] if the next call would
     /// exceed `self.cost_budget`. Returns [`SynthesisError::Refused`] for a
-    /// refusal and [`SynthesisError::Llm`] for every other LLM error (request
+    /// refusal, [`SynthesisError::Unavailable`] when the provider cannot serve
+    /// any request now, and [`SynthesisError::Llm`] for every other LLM error (request
     /// failure, timeout, rate limit, ...): none of them is retried here, being
     /// terminal for this prompt. A refusal is kept apart because it is also
     /// terminal for the job (the job layer does not re-run it), while a
@@ -711,6 +712,18 @@ where
                 Err(epigraph_interfaces::LlmError::Refusal { message }) => {
                     return Err(SynthesisError::Refused(message))
                 }
+                Err(e @ epigraph_interfaces::LlmError::RateLimited { retry_after_secs }) => {
+                    return Err(SynthesisError::Unavailable {
+                        message: e.to_string(),
+                        retry_after_secs: Some(retry_after_secs),
+                    })
+                }
+                Err(e @ epigraph_interfaces::LlmError::NotAvailable(_)) => {
+                    return Err(SynthesisError::Unavailable {
+                        message: e.to_string(),
+                        retry_after_secs: None,
+                    })
+                }
                 Err(e) => return Err(SynthesisError::Llm(e.to_string())),
             };
             match validator(&response) {
@@ -765,6 +778,8 @@ where
     ///   or a `title` over 200 characters.
     /// - [`SynthesisError::CostBudgetExceeded`] — `llm_call_count` >= budget.
     /// - [`SynthesisError::Llm`] — LLM transport failure (not retried).
+    /// - [`SynthesisError::Unavailable`] — a usage limit or an outage (not
+    ///   retried here; the worker waits).
     /// - [`SynthesisError::Refused`] — the model or a safety classifier
     ///   refused the prompt (not retried; terminal for the job).
     pub async fn narrate_cluster(
@@ -900,6 +915,8 @@ where
     ///   repeated, or naming no cluster.
     /// - [`SynthesisError::CostBudgetExceeded`] — `llm_call_count` >= budget.
     /// - [`SynthesisError::Llm`] — LLM transport failure (not retried).
+    /// - [`SynthesisError::Unavailable`] — a usage limit or an outage (not
+    ///   retried here; the worker waits).
     /// - [`SynthesisError::Refused`] — the model or a safety classifier
     ///   refused the prompt (not retried; terminal for the job).
     pub async fn stage5_compose(
@@ -1543,19 +1560,27 @@ mod tests {
 
     /// Rate-limit, no-provider and missing-key errors are terminal for this
     /// prompt too: the pipeline has no backoff, so retrying one immediately
-    /// would only spend the cost budget.
+    /// would only spend the cost budget. The first two come back as
+    /// [`SynthesisError::Unavailable`], with the retry time only for a limit,
+    /// so the worker can wait without using an attempt; a missing key does not.
     #[tokio::test]
     async fn rate_limited_not_available_and_missing_key_are_not_retried() {
         let terminal = [
-            LlmError::RateLimited {
-                retry_after_secs: 60,
-            },
-            LlmError::NotAvailable("no provider".into()),
-            LlmError::MissingApiKey {
-                provider: "scripted".into(),
-            },
+            (
+                LlmError::RateLimited {
+                    retry_after_secs: 60,
+                },
+                Some(Some(60)),
+            ),
+            (LlmError::NotAvailable("no provider".into()), Some(None)),
+            (
+                LlmError::MissingApiKey {
+                    provider: "scripted".into(),
+                },
+                None,
+            ),
         ];
-        for e in terminal {
+        for (e, unavailable) in terminal {
             let shown = e.to_string();
             let mut p =
                 scripted_pipeline(vec![Err(e), Ok(serde_json::json!({"summary": "ok"}))], 20);
@@ -1563,9 +1588,16 @@ mod tests {
                 .call_llm_with_retry("prompt", 1, accept_all)
                 .await
                 .expect_err("terminal error");
-            match err {
-                SynthesisError::Llm(msg) => assert_eq!(msg, shown),
-                other => panic!("expected SynthesisError::Llm, got {other:?}"),
+            match (err, unavailable) {
+                (SynthesisError::Llm(msg), None) => assert_eq!(msg, shown),
+                (
+                    SynthesisError::Unavailable {
+                        message,
+                        retry_after_secs,
+                    },
+                    Some(want),
+                ) => assert_eq!((message, retry_after_secs), (shown.clone(), want)),
+                (other, _) => panic!("{shown}: got {other:?}"),
             }
             assert_eq!(p.llm_client.calls(), 1, "{shown}");
             assert_eq!(p.llm_call_count, 1, "{shown}");
