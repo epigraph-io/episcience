@@ -130,8 +130,11 @@ const OUTSIDE_CITATION: Uuid = Uuid::from_u128(0x0bad0bad_0bad_4bad_8bad_0bad0ba
 /// places every placeholder the prompt names once (stage 5 accepts) and ALSO
 /// cites `OUTSIDE_CITATION` between them, so the verifier REJECTS the
 /// narrative (a hallucinated citation).
+#[derive(Default)]
 struct RejectLlm {
     calls: Mutex<u32>,
+    /// Every compose prompt, in order.
+    composes: Mutex<Vec<String>>,
 }
 
 impl std::fmt::Debug for RejectLlm {
@@ -174,6 +177,7 @@ impl LlmProvider for RejectLlm {
                 "summary": format!("Summary citing {}", cites.join(" ")),
             }));
         }
+        self.composes.lock().unwrap().push(prompt.to_string());
         // Compose: every placeholder the prompt names, once each (the
         // guidance's literal `{{CLUSTER_N}}` is not a numbered one).
         let re = regex::Regex::new(r"\{\{CLUSTER_(\d+)\}\}").expect("static regex");
@@ -2578,6 +2582,45 @@ async fn a_partial_traversal_config_is_applied_over_the_skills() {
     );
 }
 
+/// A refinement does not repeat its parent's run: its traversal config is the
+/// request's thawed by its temperature, and its compose prompt says what the
+/// verifier rejected. The second step starts from the request again, so the
+/// steps do not compound. The original run is told nothing and thaws nothing.
+/// Kills: a temperature stored but not applied, one applied to the parent's
+/// thawed config, and a rejection reason that does not reach the retry.
+#[tokio::test]
+async fn a_refinement_runs_with_other_settings_and_the_rejection_reason() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
+    let asked = serde_json::json!({"max_hops": 1, "relevance_prune": 0.5});
+    set_payload(a, s, "traversal_config", asked).await;
+    let llm = Arc::new(RejectLlm::default());
+    let w = worker(&db, llm.clone()).await;
+    let mut id = s;
+    let mut ran = Vec::new();
+    for _ in 0..3 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(id));
+        let config = recorded_config(a, id).await;
+        ran.push((
+            config["max_hops"].as_u64().unwrap(),
+            (config["relevance_prune"].as_f64().unwrap() * 100.0).round(),
+        ));
+        id = sqlx::query_scalar("SELECT id FROM syntheses WHERE parent_synthesis_id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("the refinement");
+    }
+    assert_eq!(ran, [(1, 50.0), (2, 40.0), (3, 32.0)]);
+    let composes = llm.composes.lock().unwrap();
+    assert_eq!(composes.len(), 3);
+    let told = |p: &String| p.contains("rejected") && p.contains(&OUTSIDE_CITATION.to_string());
+    assert!(!told(&composes[0]), "{}", composes[0]);
+    assert!(told(&composes[1]) && told(&composes[2]), "{}", composes[1]);
+}
+
 /// The traversal config the run of synthesis `id` recorded in its snapshot.
 async fn recorded_config(a: &PgPool, id: Uuid) -> serde_json::Value {
     sqlx::query_scalar("SELECT subgraph_snapshot->'traversal_config' FROM syntheses WHERE id = $1")
@@ -3048,13 +3091,7 @@ async fn a_rejected_synthesis_spawns_its_refinement_on_the_worker_login() {
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
     let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Group).await;
-    let w = worker(
-        &db,
-        Arc::new(RejectLlm {
-            calls: Mutex::new(0),
-        }),
-    )
-    .await;
+    let w = worker(&db, Arc::new(RejectLlm::default())).await;
 
     assert_eq!(w.run_once().await.expect("run"), JobOutcome::Completed(s));
     assert_eq!(status(a, s).await.0, "rejected");

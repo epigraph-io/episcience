@@ -51,7 +51,10 @@ use epigraph_interfaces::{LlmError, LlmProvider};
 use epigraph_jobs::{JobError, JobResult, JobResultMetadata};
 use episcience_core::synthesis::check_query_len;
 use episcience_core::synthesis::errors::SynthesisError;
+use episcience_core::synthesis::refinement::{RefinedSkill, RefinementTemperature};
+use episcience_core::synthesis::skill::SynthesisSkill;
 use episcience_core::synthesis::traversal::{EdgeProvider, EdgeType, TraversalConfig};
+use episcience_core::synthesis::verifier::VerificationOutcome;
 use episcience_db::repos::synthesis::RowLiveness;
 use episcience_db::synthesis::{pipeline, publish};
 use episcience_db::{SynthesisPipeline, SynthesisRepository};
@@ -652,6 +655,38 @@ async fn calls_spent(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<u32, Sta
     Ok(u32::try_from(spent).unwrap_or(0))
 }
 
+/// What an automatic refinement (a row with a `refinement_temperature`)
+/// changes against its rejected parent: the temperature its traversal config
+/// is thawed by, and `skill` with the parent's rejection added to its prompts.
+/// Any other synthesis gets the cold temperature and `skill` as it is.
+async fn refinement_of(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    skill: Arc<dyn SynthesisSkill>,
+) -> Result<(RefinementTemperature, Arc<dyn SynthesisSkill>), StageError> {
+    let (temperature, outcome): (Option<serde_json::Value>, Option<serde_json::Value>) =
+        sqlx::query_as(
+            "SELECT s.refinement_temperature, p.verifier_outcome
+               FROM syntheses s LEFT JOIN syntheses p ON p.id = s.parent_synthesis_id
+              WHERE s.id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|e| db_err(format!("read the refinement: {e}")))?;
+    let Some(temperature) = temperature.and_then(|t| serde_json::from_value(t).ok()) else {
+        return Ok((RefinementTemperature::default(), skill));
+    };
+    let skill: Arc<dyn SynthesisSkill> = match outcome.and_then(|o| serde_json::from_value(o).ok())
+    {
+        Some(VerificationOutcome::Reject { reason, .. }) => {
+            Arc::new(RefinedSkill::new(skill, &reason))
+        }
+        _ => skill,
+    };
+    Ok((temperature, skill))
+}
+
 /// Resolve `syntheses.skill_name` for `id` into a concrete skill. Unknown
 /// names fall back to baseline so a typo or stale row never blocks the
 /// worker; a `tracing::warn!` records the fallback for ops visibility.
@@ -800,8 +835,9 @@ impl SynthesisJobHandler {
         //    row already complete or rejected (a redelivery after the
         //    completing or reject-and-refine commit) is not re-run: the job
         //    finishes `Ok`, reporting it, so a rejected row is never refined
-        //    twice. The row also has the calls earlier attempts made.
-        let (skill, spent) = {
+        //    twice. The row also has the calls earlier attempts made,
+        //    and a refinement's temperature.
+        let (skill, temperature, spent) = {
             let mut tx = session.begin().await?;
             match SynthesisRepository::mark_running(&mut tx, synthesis_id)
                 .await
@@ -836,9 +872,10 @@ impl SynthesisJobHandler {
             let skill = resolve_skill_for_row(&mut *tx, synthesis_id)
                 .await
                 .map_err(|e| db_err(format!("{e:?}")))?;
+            let (temperature, skill) = refinement_of(&mut tx, synthesis_id, skill).await?;
             let spent = calls_spent(&mut tx, synthesis_id).await?;
             tx.commit().await.map_err(db_err)?;
-            (skill, spent)
+            (skill, temperature, spent)
         };
 
         // 2. Precompute the query embedding for Stage 2 traversal pruning.
@@ -877,7 +914,14 @@ impl SynthesisJobHandler {
         pipeline.llm_call_count = spent;
 
         let result = self
-            .run_on_pipeline(session, payload, acting, &mut pipeline, started)
+            .run_on_pipeline(
+                session,
+                payload,
+                acting,
+                &mut pipeline,
+                temperature,
+                started,
+            )
             .await;
         // The call the provider turned away (one per `Unavailable`) did no
         // work and is not counted; those it served before that are.
@@ -926,6 +970,7 @@ impl SynthesisJobHandler {
         payload: &SynthesisJobPayload,
         acting: Uuid,
         pipeline: &mut SynthesisPipeline<ArcLlm, ArcEdgeProvider>,
+        temperature: RefinementTemperature,
         started: std::time::Instant,
     ) -> Result<JobResult, StageError> {
         let synthesis_id = payload.synthesis_id;
@@ -976,8 +1021,10 @@ impl SynthesisJobHandler {
         //    the next of those writes. A delete during the stage-4 narrate
         //    loop is seen only at the stage-4 persist, so the remaining
         //    narration calls still run; the job then stops before stage 5.
-        let cfg =
-            resolve_traversal_config(payload.traversal_config.as_ref(), pipeline.skill.as_ref());
+        let cfg = temperature.apply(resolve_traversal_config(
+            payload.traversal_config.as_ref(),
+            pipeline.skill.as_ref(),
+        ));
         let snapshot = pipeline.stage2_compute(&owner, seeds, &cfg).await?;
         {
             let mut tx = begin_live(session, synthesis_id).await?;

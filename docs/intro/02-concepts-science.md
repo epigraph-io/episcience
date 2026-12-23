@@ -461,11 +461,11 @@ Persistence: two columns on the `syntheses` row.
 
 This builds on §6 (synthesis claims and the `REFINES` PROV-O edge), §7 (skills), and §8 (verifier reject path). Refinement is what happens when Stage 6 rejects.
 
-A *refinement chain* is a parent → child sequence of synthesis rows where each child is a fresh attempt at the same query with progressively widened search parameters. The pattern is borrowed from SciLink's "simulated-annealing agentic pipelines": hold priors strict at first, then thaw progressively as iterations fail. When the verifier rejects, the worker does not just mark the row `rejected`; it spawns a child synthesis with a thawed `RefinementTemperature` and re-runs the pipeline from Stage 1.
+A *refinement chain* is a parent → child sequence of synthesis rows where each child is a fresh attempt at the same query with progressively widened search parameters. The pattern is borrowed from SciLink's "simulated-annealing agentic pipelines": hold priors strict at first, then thaw progressively as iterations fail. When the verifier rejects, the worker does not just mark the row `rejected`; it spawns a child synthesis with a thawed `RefinementTemperature` and re-runs the pipeline from Stage 1, with that temperature applied to the traversal config and the rejection reason added to the prompts.
 
 `RefinementTemperature` (in `crates/episcience-core/src/synthesis/refinement.rs`) carries three knobs:
 
-- `depth_delta: u8` — hops added on top of the parent's traversal config. Bounded at 3.
+- `depth_delta: u8` — hops added on top of the request's traversal config. Bounded at 3.
 - `relevance_prune_relax: f32` — multiplier on `relevance_prune` (smaller → keeps more neighbours). Bounded at 0.4 floor (below ~0.22 effective threshold becomes noise).
 - `allow_soft_verifier: bool` — true after the first reject. The default rubric does not honor this knob today; future skill rubrics may downgrade strict checks (e.g. "every member must be cited" → "≥50% of members"). It is a forward-compatible signal, not a current behaviour.
 
@@ -476,9 +476,11 @@ Refinement flow on reject:
 1. Worker reads the rejected row's `refinement_temperature`.
 2. If `at_ceiling()`, the row stays in `rejected` and no child is created — refinement has converged on failure.
 3. Otherwise, `temp = temp.anneal()`. A new `syntheses` row is inserted in `pending`, inheriting the parent's `skill_name` and carrying the annealed temperature. A `synthesis_provo_edges` row of predicate `REFINES` is written from child to parent.
-4. A fresh job is enqueued for the child. The parent stays in `rejected` — it is not retroactively repaired; the child is the new attempt.
+4. A fresh job is enqueued for the child, with the same query and the same requested traversal config. When it runs, the worker thaws that config by the child's temperature (`max_hops + depth_delta`, `relevance_prune * relevance_prune_relax`; the steps do not compound) and records the result in the child's snapshot. It also adds the parent's rejection reason to the skill's composition guidance, and to its narration guidance when the skill's own rubric rejected. The parent stays in `rejected` — it is not retroactively repaired; the child is the new attempt.
 
-A refinement chain is therefore a sequence of **sibling rows** in the `syntheses` table, joined by `REFINES` edges, where exactly one leaf is the live attempt and all interior rows are terminal rejections. The maximum chain length is 4 (the root attempt plus three refinements at `depth_delta` 1, 2, 3); beyond that the leaf is a terminal `rejected` row.
+A refinement chain is therefore a sequence of **sibling rows** in the `syntheses` table, joined by `REFINES` edges, where exactly one leaf is the live attempt and all interior rows are terminal rejections. The maximum chain length is 4 (the root attempt plus three refinements at `depth_delta` 1, 2, 3); beyond that the leaf is a terminal `rejected` row. Each row has its own model-call budget.
+
+The worker's edge provider returns no neighbours today, so a thawed traversal selects the same claims as the parent's; until a real provider is wired in, the rejection reason is what changes the model's input.
 
 Inspecting a chain:
 
