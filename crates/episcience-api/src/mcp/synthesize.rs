@@ -304,7 +304,7 @@ pub(crate) async fn poll_until_terminal(
                 // Stage 6 verifier rejected the narrative. Terminal until
                 // Phase 7 ships refinement.
                 SynthesisStatus::Rejected => return ("rejected".to_string(), None),
-                // Soft-deleted while we were waiting — treat as terminal.
+                // Not returned by `get_readable`; kept for the match.
                 SynthesisStatus::Deleted => return ("deleted".to_string(), None),
                 SynthesisStatus::Pending
                 | SynthesisStatus::Running
@@ -312,9 +312,14 @@ pub(crate) async fn poll_until_terminal(
                     // Still in flight — fall through to sleep.
                 }
             },
+            // The caller's own committed row reads as missing once it is
+            // soft-deleted: terminal.
+            Err(episcience_db::errors::DbError::NotFound { .. }) => {
+                return ("deleted".to_string(), None)
+            }
             Err(_) => {
-                // Transient DB error (or row not yet visible on a replica).
-                // Treat the same as still-pending and try again.
+                // Transient DB error. Treat the same as still-pending and
+                // try again.
             }
         }
         if std::time::Instant::now() >= deadline {

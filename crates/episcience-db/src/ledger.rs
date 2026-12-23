@@ -533,6 +533,10 @@ pub const BLOB_CLAIMS_VERSION: i64 = 5045;
 /// returned.
 pub const QUEUE_DEFER_VERSION: i64 = 5046;
 
+/// `syntheses_check` / `syntheses_check1` relaxed for `deleted` rows: a
+/// completed synthesis can be soft-deleted (slot 5047 is another change's).
+pub const DELETED_KEEPS_TEXT_VERSION: i64 = 5048;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -657,7 +661,8 @@ mod tests {
                 WIKI_ARTICLE_COLUMNS_VERSION,
                 EXTERNAL_BLOBS_VERSION,
                 BLOB_CLAIMS_VERSION,
-                QUEUE_DEFER_VERSION
+                QUEUE_DEFER_VERSION,
+                DELETED_KEEPS_TEXT_VERSION
             ]
         );
     }

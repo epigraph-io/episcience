@@ -381,10 +381,9 @@ async fn refine_synthesis(
 /// `DELETE /syntheses/{id}` — soft-delete a synthesis.
 ///
 /// Needs `admin` or `writer` in the owner group (403 for a reader; 404 when
-/// the caller cannot read it). Sets `status = 'deleted'`. Note: the
-/// `syntheses_check` constraint enforces `(status='complete') = (narrative
-/// IS NOT NULL)`, so soft-deleting a row that already completed fails at the
-/// DB level (accepted for v1).
+/// the caller cannot read it, or it is already deleted). Sets `status =
+/// 'deleted'`, also on a completed synthesis (since migration 5048): the row
+/// keeps its text, and no list, search or read by id returns it any more.
 async fn soft_delete_synthesis(
     State(state): State<ElnState>,
     Extension(viewer): Extension<CallerViewer>,

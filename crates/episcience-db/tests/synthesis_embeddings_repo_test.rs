@@ -112,3 +112,51 @@ async fn upsert_nonexistent_synthesis_fails() {
     .await;
     assert!(result.is_err(), "should fail FK violation");
 }
+
+/// A row that reached `deleted`, `failed` or `rejected` keeps the vector it
+/// had, and search never returns it; the others stay searchable, stale ones on
+/// request. Kills: any one status dropped from the filter, and a filter that
+/// also hides live rows.
+#[tokio::test]
+async fn search_skips_deleted_failed_and_rejected_rows() {
+    let db = TestDb::fresh().await;
+    let pool = db.admin.clone();
+    let viewer = support::viewer_of(&pool, support::principal(&pool, "reader").await.agent).await;
+    let mut live = Vec::new();
+    for status in [
+        "pending", "running", "complete", "deleted", "failed", "rejected",
+    ] {
+        let (id, _) = create_synthesis(&pool).await;
+        SynthesisEmbeddingsRepository::upsert(
+            &pool,
+            id,
+            &test_embedding(),
+            "mock",
+            "narrative_head",
+        )
+        .await
+        .unwrap();
+        let done = status == "complete";
+        sqlx::query(
+            "UPDATE syntheses SET status = $2, narrative = CASE WHEN $3 THEN 'text' END,
+                    completed_at = CASE WHEN $3 THEN now() END WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .bind(done)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{status}: {e}"));
+        if ["pending", "running", "complete"].contains(&status) {
+            live.push(id);
+        }
+    }
+    let hits =
+        SynthesisEmbeddingsRepository::search(&pool, &test_embedding(), 50, 0.5, &viewer, true)
+            .await
+            .unwrap();
+    let mut found: Vec<Uuid> = hits.iter().map(|h| h.0).collect();
+    found.sort();
+    live.sort();
+    assert_eq!(found, live);
+}

@@ -473,6 +473,20 @@ Rollback, on an explicit decision only, in this order:
 
 It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
 
+## Deleting a completed synthesis (5048)
+
+```sh
+episcience-migrate run      # 5048: a deleted synthesis may keep its text (two CHECKs on syntheses)
+episcience-migrate verify   # must exit 0
+```
+
+No row changes. It takes a short lock on `syntheses` and reads the table once to check the new rules (5 s lock
+timeout: if `run` fails, nothing was applied; run it again). Until it is applied,
+`DELETE /api/v1/eln/syntheses/{id}` fails for a completed synthesis; the previous binaries run unchanged on the
+migrated database, but let a reader of a deleted synthesis still open it by id. Rollback, on an explicit decision
+only: `docs/runbooks/5048-undo.sql`, the step before `5046-undo.sql`. It refuses while a deleted synthesis still
+carries its text: decide about those rows first.
+
 ## The queue defer (5046)
 
 ```sh
