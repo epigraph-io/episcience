@@ -369,8 +369,8 @@ the answers of the default model, `claude-sonnet-5-6`.
   revokes the application role's INSERT/UPDATE/DELETE on `factors`: the
   legacy `create_shared_evidence_factor` invoker trigger (dropped by
   EpiScience migration 5040) would now refuse every application-role
-  evidence edge insert instead of deriving a factor; only the 5040 undo
-  fixture in `shared_evidence_detach_test` still creates it.
+  evidence edge insert instead of deriving a factor; only the fixture in
+  `shared_evidence_detach_test` still creates it.
 - The test template is built by this rev's `epigraph-migrate`, so it now has
   kernel migrations 209 to 229.
 

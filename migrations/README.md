@@ -62,8 +62,8 @@ reason every object an EpiScience migration creates or references is
   function `create_shared_evidence_factor()` (created by the hand-applied
   `001_initial_schema.sql`, never by the kernel); a no-op on a database built
   from the baseline, which never had them. The migration lint's only
-  kernel-object allowlist. Undo (operator request only):
-  `docs/runbooks/5040-undo.sql`.
+  kernel-object allowlist. Undo (operator request only; it un-records 5040 and
+  does not restore the trigger): `docs/runbooks/5040-undo.sql`.
 - `5041_syntheses_skill_wiki_article.sql` — widens the
   `syntheses_skill_name_known` CHECK to the `wiki_article` skill (wiki Phase
   B). Every registered skill must be accepted by this CHECK:

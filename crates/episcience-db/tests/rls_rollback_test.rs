@@ -356,8 +356,7 @@ async fn the_5035_undo_refuses_while_e1e_is_recorded() {
 /// `5040-undo.sql` while 5041 is; after `5042-undo.sql`, `5041-undo.sql` and
 /// `5040-undo.sql`, `e1f-undo.sql` removes exactly 5038's guard and 5039's
 /// detector and their ledger rows, after which `verify` refuses (pending) and
-/// `episcience-migrate run` re-applies 5038 to 5042 (the 5040 detach
-/// removes the legacy trigger the 5040 undo put back) and `verify` passes.
+/// `episcience-migrate run` re-applies 5038 to 5042 and `verify` passes.
 /// Kills: the ordering guard removed from e1e-undo (it would strand 5038/5039
 /// over an E1d catalog) or from e1f-undo (it would strand 5040 over an E1e
 /// ledger), and e1f-undo missing an object (the re-apply fails on "already
@@ -426,7 +425,7 @@ async fn the_e1f_undo_comes_off_first_and_run_reapplies_it() {
         )
         .await,
         0,
-        "the re-applied 5040 detached the trigger the undo put back"
+        "neither the 5040 undo nor the re-apply leaves the legacy trigger"
     );
 }
 
