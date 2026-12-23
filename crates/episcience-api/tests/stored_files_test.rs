@@ -1,5 +1,6 @@
 //! Stored files through the real REST router: a damaged file is repaired by
-//! uploading the same bytes again, and a download is read from disk as it is sent.
+//! uploading the same bytes again, a download is read from disk as it is sent,
+//! and its `Content-Disposition` carries any file name.
 //!
 //! Run with `DATABASE_URL` pointing at a migrated throwaway `*_test` database
 //! (`scripts/e1-test-db.sh <batch> -- cargo test --test stored_files_test`).
@@ -7,7 +8,7 @@
 mod testdb;
 
 use axum::body::Body;
-use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH};
+use axum::http::header::{AUTHORIZATION, CONTENT_DISPOSITION, CONTENT_LENGTH};
 use axum::http::{Request, Response, StatusCode};
 use axum_test::multipart::{MultipartForm, Part};
 use axum_test::TestServer;
@@ -16,6 +17,7 @@ use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use sqlx::PgPool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use testdb::Principal;
@@ -27,6 +29,7 @@ mod token;
 use token::{jwt_secret_bytes, mint_test_jwt};
 
 struct Rig {
+    pool: PgPool,
     blobs: tempfile::TempDir,
     router: axum::Router,
     server: TestServer,
@@ -49,6 +52,7 @@ async fn rig() -> Rig {
     let who = testdb::principal(&pool, "stored-files").await;
     Rig {
         server: TestServer::new(router.clone()).expect("build TestServer"),
+        pool,
         blobs,
         router,
         who,
@@ -166,4 +170,36 @@ async fn a_download_is_sent_in_chunks_with_its_length() {
     let largest = got.iter().map(Vec::len).max().unwrap();
     assert!(largest <= 64 * 1024, "a chunk of {largest} bytes");
     assert!(got.concat() == data, "the bytes differ");
+}
+
+/// A name with a quote, a backslash, a line break, a semicolon and non-ASCII
+/// letters: the quoted `filename` stays one quoted string and `filename*`
+/// carries the exact name. The name is set in the row, so no client's
+/// multipart encoding is involved. Kills: the raw name between quotes (a
+/// parameter of the name's own, or a 500 for the line break).
+#[tokio::test]
+async fn a_download_encodes_its_file_name() {
+    let r = rig().await;
+    let blob = r.upload(b"named", "plain name.txt").await;
+    let header = |resp: Response<Body>| {
+        resp.headers()[CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(
+        header(r.download(blob).await),
+        "attachment; filename=\"plain name.txt\"; filename*=UTF-8''plain%20name.txt"
+    );
+    sqlx::query("UPDATE blobs SET filename = $2 WHERE id = $1")
+        .bind(blob)
+        .bind("a\"; filename=\"b\\é\r\n.txt")
+        .execute(&r.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        header(r.download(blob).await),
+        "attachment; filename=\"a_; filename=_b____.txt\"; \
+         filename*=UTF-8''a%22%3B%20filename%3D%22b%5C%C3%A9%0D%0A.txt"
+    );
 }
