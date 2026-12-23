@@ -272,6 +272,52 @@ async fn synthesize_returns_queued_when_no_wait() {
     cleanup_synthesis(&pool, id).await;
 }
 
+/// A wait that expires returns the synthesis id and the status the row has at
+/// that moment, on time. Nothing runs the job here; the row is set to
+/// `running` while the call waits. Kills: reporting `queued` whatever the row
+/// says, reporting the first status seen, and a wait past its timeout.
+#[tokio::test]
+async fn an_expired_wait_returns_the_id_and_the_real_status() {
+    let pool = connect().await;
+    let me = testdb::principal(&pool, "agent").await;
+    let (server, _) = build_server(pool.clone()).await;
+    let caller = as_caller(&server, me.agent).await;
+    let args = Parameters(SynthesizeArgs {
+        query: "q".into(),
+        traversal_config: None,
+        parent_synthesis_id: None,
+        prereq_synthesis_ids: vec![],
+        wait_for_completion: true,
+        timeout_seconds: 3,
+        visibility: "group".to_string(),
+        owner_group_id: None,
+    });
+    let set_running = async {
+        tokio::time::sleep(std::time::Duration::from_millis(1_000)).await;
+        sqlx::query("UPDATE syntheses SET status = 'running' WHERE agent_id = $1")
+            .bind(me.agent)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .rows_affected()
+    };
+    let started = std::time::Instant::now();
+    let (result, updated) = tokio::join!(server.synthesize(args, caller), set_running);
+    let waited = started.elapsed();
+    assert_eq!(updated, 1, "the row was there before the wait ended");
+    let body = body_json(&result.expect("an expired wait is not an error"));
+    assert_eq!(body["status"], "running", "{body}");
+    let id: Uuid = body["synthesis_id"].as_str().unwrap().parse().unwrap();
+    let mine: Uuid = sqlx::query_scalar("SELECT id FROM syntheses WHERE agent_id = $1")
+        .bind(me.agent)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(id, mine);
+    assert!((3..10).contains(&waited.as_secs()), "{waited:?}");
+    cleanup_synthesis(&pool, id).await;
+}
+
 /// `synthesize` refuses input the pipeline cannot use as invalid params, with
 /// nothing written: a query over the limit, an unknown `traversal_config`
 /// field, an out-of-range value. A partial config is accepted and queued as

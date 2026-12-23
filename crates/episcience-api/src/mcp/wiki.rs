@@ -59,15 +59,13 @@ pub struct WikiGenerateArticleArgs {
     #[serde(default)]
     pub wait_for_completion: bool,
 
-    /// Polling timeout in seconds. Clamped to 600 s. Only consulted when
+    /// Polling timeout in seconds. Clamped to 240 s. Only consulted when
     /// `wait_for_completion=true`.
-    #[schemars(description = "Polling timeout (s) when wait_for_completion=true. Clamp: 600.")]
-    #[serde(default = "default_timeout")]
+    #[schemars(
+        description = "Polling timeout (s) when wait_for_completion=true. Clamp: 240. When it expires the result has the id and the current status (pending, running)."
+    )]
+    #[serde(default = "crate::mcp::synthesize::default_timeout")]
     pub timeout_seconds: u64,
-}
-
-fn default_timeout() -> u64 {
-    600
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
