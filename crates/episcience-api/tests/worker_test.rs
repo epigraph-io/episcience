@@ -2643,7 +2643,9 @@ async fn workflow(a: &PgPool, owner: Uuid, visibility: &str) -> Uuid {
 /// retried: a query over the limit (whatever the row's visibility), and a
 /// public synthesis whose workflow does not exist, or is a group's that its
 /// principal can read but not write (its edge to either would be refused only
-/// at publishing, after every call). Kills: any check missing from the worker,
+/// at publishing, after every call). What the public row and its event say does
+/// not depend on whether the workflow is missing, unreadable or not writable.
+/// Kills: the submission's messages published, any check missing from the worker,
 /// a workflow check that tests read access only, one placed after stage 4, and
 /// one that is retried.
 #[tokio::test]
@@ -2655,6 +2657,8 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
     let admin = support::principal(a, "t-admin").await;
     let team = support::team_group(a, &admin, &[(h1.agent, "reader")]).await;
     let read_only = workflow(a, team, "group").await;
+    let unreadable = workflow(a, admin.personal_group, "group").await;
+    let mut refusals = Vec::new();
     for (visibility, field, value, says) in [
         (
             Visibility::Group,
@@ -2666,17 +2670,23 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
             Visibility::Public,
             "workflow_run_id",
             serde_json::json!(Uuid::now_v7()),
-            "names no workflow",
+            "a public synthesis cannot be linked to workflow_run_id",
+        ),
+        (
+            Visibility::Public,
+            "workflow_run_id",
+            serde_json::json!(unreadable),
+            "a public synthesis cannot be linked to workflow_run_id",
         ),
         (
             Visibility::Public,
             "workflow_run_id",
             serde_json::json!(read_only),
-            "may not write to",
+            "a public synthesis cannot be linked to workflow_run_id",
         ),
     ] {
         let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, visibility).await;
-        set_payload(a, s, field, value).await;
+        set_payload(a, s, field, value.clone()).await;
         let llm = Arc::new(RefusingLlm::default());
         let w = worker(&db, llm.clone()).await;
         match w.run_once().await.unwrap() {
@@ -2689,7 +2699,28 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
         assert_eq!(*llm.calls.lock().unwrap(), 0, "{field}: no model call");
         assert_eq!(job(a, s).await.2, 1, "{field}: one attempt");
         assert_eq!(status(a, s).await.0, "failed");
+        if field == "workflow_run_id" {
+            let (_, reason, _) = told(a, s).await;
+            let event: String = sqlx::query_scalar(
+                "SELECT payload->>'failure_reason' FROM events
+                 WHERE event_type = 'synthesis.failed' AND payload->>'synthesis_id' = $1",
+            )
+            .bind(s.to_string())
+            .fetch_one(a)
+            .await
+            .unwrap();
+            let id = value.as_str().unwrap();
+            refusals.push([reason.unwrap(), event].map(|said| said.replace(id, "ID")));
+        }
     }
+    assert_eq!(refusals.len(), 3);
+    assert!(
+        refusals
+            .iter()
+            .flatten()
+            .all(|said| *said == refusals[0][0]),
+        "the row and the event say the same whatever the workflow is: {refusals:#?}"
+    );
 }
 
 /// The workflow check refuses only what publishing would: a public synthesis

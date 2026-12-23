@@ -781,10 +781,18 @@ async fn check_runnable(
             .await
             .map_err(db_err)?;
     if public {
-        check_public_workflow(conn, workflow)
+        // The refusal goes on a public row and into its event: one text,
+        // whether the workflow is missing, unreadable or not writable.
+        if let Err(why) = check_public_workflow(conn, workflow)
             .await
             .map_err(db_err)?
-            .map_err(SynthesisError::InvalidRequest)?;
+        {
+            tracing::warn!(synthesis_id = %payload.synthesis_id, why, "refusing a queued job's workflow");
+            return Err(SynthesisError::InvalidRequest(format!(
+                "a public synthesis cannot be linked to workflow_run_id {workflow}"
+            ))
+            .into());
+        }
     }
     Ok(())
 }
