@@ -2369,7 +2369,8 @@ async fn deleting_a_completed_synthesis_removes_it_from_lists_and_search() {
         .expect("its vector");
     }
     let token = mint_test_jwt(owner.agent);
-    // The ids of `gone` and `kept` the list and the search return, in that order.
+    // Which of `gone` and `kept` the list and the search return, in that order
+    // (the suite's database holds other tests' public rows too).
     let seen = || async {
         let mut out = Vec::new();
         let (hn, hv) = bearer(&token);
@@ -2386,6 +2387,7 @@ async fn deleting_a_completed_synthesis_removes_it_from_lists_and_search() {
             let mut ids: Vec<Uuid> = body
                 .iter()
                 .map(|v| v[key].as_str().unwrap().parse().unwrap())
+                .filter(|id| [gone, kept].contains(id))
                 .collect();
             ids.sort();
             out.push(ids);

@@ -1449,6 +1449,15 @@ async fn retiring_a_cited_claim_marks_the_synthesis_stale_with_its_belief_unchan
 
     retire(vec![uncited, hidden]).await;
     assert_eq!(recheck().await, (1, 0, None), "nothing it can see changed");
+    // The query filters by itself, also where row security does not (this
+    // connection is a superuser's).
+    let owner = support::viewer_of(a, h1.agent).await;
+    let mut admin = a.acquire().await.unwrap();
+    let seen = episcience_db::synthesis::staleness::retired_cited_claims(&mut admin, &owner, id)
+        .await
+        .expect("retired_cited_claims");
+    assert_eq!(seen, Vec::<Uuid>::new());
+    drop(admin);
 
     retire(vec![retired]).await;
     assert_eq!(recheck().await, (1, 1, Some("claim_superseded".into())));
