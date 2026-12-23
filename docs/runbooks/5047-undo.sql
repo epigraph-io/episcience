@@ -1,6 +1,6 @@
 -- docs/runbooks/5047-undo.sql -- compensating SQL for migration 5047: puts the
--- queue definers of 5037 and 5046 back (verbatim) and drops the lease columns
--- of `synthesis_jobs`.
+-- queue definers of 5037 and 5046 back (verbatim), sends the jobs left
+-- `running` back to the queue, and drops 5047's columns of `synthesis_jobs`.
 --
 -- NOT a migration (the ledger is forward-only), and run ONLY on the
 -- operator's request. Run by the operator, as the migration owner, in ONE
@@ -9,8 +9,13 @@
 --   psql -X -v ON_ERROR_STOP=1 --single-transaction -f docs/runbooks/5047-undo.sql
 --
 -- PRECONDITION: stop the worker first, and start the pre-5047 worker after:
--- neither worker can use the other's queue definers. A job that is `running`
--- when this runs stays `running` until an operator puts it back.
+-- neither worker can use the other's queue definers. With no worker, a job that
+-- is still `running` was cut off: it becomes `retry`, due at once, since the
+-- 5037 claim never takes a `running` job. The attempt it used stays used; one
+-- that used its last gets one more run. A failure not announced yet is not
+-- announced any more.
+--
+-- It refuses a session that row security keeps from seeing every job.
 --
 -- It deletes the 5047 ledger row, so a later `episcience-migrate run`
 -- re-applies 5047. It is the step before docs/runbooks/5046-undo.sql, which
@@ -20,6 +25,11 @@ SET LOCAL lock_timeout = '5s';
 
 DO $guard$
 BEGIN
+    IF NOT (public.epigraph_bypass()
+            OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles r
+                        WHERE r.rolname = current_user AND (r.rolsuper OR r.rolbypassrls))) THEN
+        RAISE EXCEPTION 'this session cannot see every synthesis_jobs row (row security); run as the migration owner in a kernel maintenance, superuser or BYPASSRLS session';
+    END IF;
     IF NOT EXISTS (SELECT 1 FROM episcience_meta._sqlx_migrations WHERE version = 5047) THEN
         RAISE EXCEPTION '5047 is not recorded; nothing to undo';
     END IF;
@@ -35,6 +45,13 @@ DROP FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text);
 DROP FUNCTION public.episcience_queue_defer(uuid, uuid, interval, text);
 DROP FUNCTION public.episcience_queue_hold(uuid, uuid);
 DROP FUNCTION public.episcience_queue_take_failure();
+
+UPDATE public.synthesis_jobs
+   SET state = 'retry',
+       started_at = NULL,
+       scheduled_at = now(),
+       updated_at = now()
+ WHERE state = 'running';
 
 DROP INDEX public.synthesis_jobs_principal_claimed_idx;
 DROP INDEX public.synthesis_jobs_failure_unannounced_idx;

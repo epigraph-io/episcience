@@ -144,8 +144,9 @@ A worker session waits at most 10 seconds for a lock (`lock_timeout`, set at con
 the queue's claim and finish calls: 1 second). A stage that meets a longer one fails, and its job is tried again.
 
 **Turns, limits and prerequisites.** The worker takes the callers' jobs in turn: the next job is one of the
-caller whose last turn is longest ago. A caller may have 50 jobs open (queued or running); a request over that is
-refused (409, or the MCP tool's error) until one ends. A synthesis may name at most 10 prerequisites; its job
+caller whose last turn is longest ago (best effort when two claims run at the same moment). A caller may have 50
+jobs open (queued or running), counted over the jobs its own session can see; a request over that is refused (409,
+or the MCP tool's error) until one ends. The refinement of a rejected synthesis is not held to the limit. A synthesis may name at most 10 prerequisites; its job
 waits until theirs have ended, and the narratives of those that completed are given to its compose step. A
 prerequisite that failed holds nothing back and adds no text. A job still waiting 24 hours after it was created
 ends `failed: expired`.
@@ -487,7 +488,7 @@ It is the step before `5042-undo.sql`, which refuses while 5043 is recorded.
 ## The queue leases (5047)
 
 ```sh
-# stop episcience-worker first
+# stop episcience-worker first, and check that it is gone
 episcience-migrate run      # 5047: claim leases and tokens; the queue definers take them
 episcience-migrate verify   # must exit 0
 # install and start the 5047+ worker
@@ -495,11 +496,15 @@ episcience-migrate verify   # must exit 0
 
 The worker and the migration go together: the queue calls changed, so an earlier worker claims nothing once 5047
 is applied, and a 5047+ worker claims nothing before it (each logs a missing function; no job is lost or charged
-an attempt). The API and MCP servers run unchanged on either side. No row changes at migration time. Jobs left
+an attempt). Stop the earlier worker before 5047: a job it is still running can no longer be finished by it, and is
+claimed again ten minutes after it started, at once if it started earlier than that, at the cost of one attempt.
+The API and MCP servers run unchanged on either side. No row's state changes at migration time. Jobs left
 `running` by earlier interruptions are settled by the new worker's first claims: run again when they have
 attempts left, ended when they have none, and ended `failed: expired` when older than 24 hours, each with its
-synthesis. Rollback, on an explicit decision only: stop the worker, run `docs/runbooks/5047-undo.sql` (the step
-before `5046-undo.sql`), then install and start the pre-5047 worker.
+synthesis, and one `synthesis.failed` event for each public one ended. A synthesis left `pending` or `running` by a
+job that had already ended before 5047 is not repaired. Rollback, on an explicit decision only: stop the worker,
+run `docs/runbooks/5047-undo.sql` (the step before `5046-undo.sql`; it sends the jobs left `running` back to the
+queue), then install and start the pre-5047 worker.
 
 ## The queue defer (5046)
 

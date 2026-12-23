@@ -590,6 +590,29 @@ async fn a_failure_the_queue_recorded_is_taken_once() {
     }
 }
 
+/// The 5047 undo sends a job left `running` back to the queue: the 5037 claim
+/// it restores never takes a `running` one. Kills: the reset dropped.
+#[tokio::test]
+async fn the_5047_undo_puts_running_jobs_back() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let s = admin_synthesis(a, h1.agent, "running", "group", h1.personal_group, None).await;
+    admin_job(a, s, h1.agent, "queued", "-1 minute").await;
+    let w = login_pool(&db, WORKER_LOGIN).await;
+    assert_eq!(claim_next(&w).await.expect("claimed").0, s);
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5047-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5047-undo");
+    let claimed: Option<Uuid> =
+        sqlx::query_scalar("SELECT job_id FROM public.episcience_queue_claim('old')")
+            .fetch_optional(&w)
+            .await
+            .unwrap();
+    assert_eq!(claimed, Some(s));
+}
+
 /// A PUBLIC synthesis whose prerequisite stopped being public is narrowed as it
 /// is marked failed (5035's publish rule), its job row with it, on both ways a
 /// job ends `failed`. And a synthesis whose row cannot be updated at all stops
