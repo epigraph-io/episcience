@@ -7,6 +7,21 @@ use serde_json::json;
 pub const TENANCY_REFUSED: &str =
     "refused by the tenancy guard: not permitted for the caller's groups";
 
+/// The whole answer when the kernel refuses a claim because its author is not
+/// linked to a human operator (`OPL01`, `OperatorLinkRequired`). The kernel's
+/// own words name the agent: they go only to the server log.
+pub const OPERATOR_LINK_REQUIRED: &str =
+    "refused by the kernel: this deployment accepts claims only from a human operator or from an \
+     agent bound to one, and the caller is neither; an operator must bind the agent first";
+
+/// The whole answer when the kernel refuses a claim because the caller's human
+/// operator may not write the group that would own it (`OPL02`,
+/// `OperatorScopeRefused`). The kernel's own words name the agent, the
+/// operator and the group: they go only to the server log.
+pub const OPERATOR_SCOPE_REFUSED: &str =
+    "refused by the kernel: the group that would own this record is not one the caller's human \
+     operator may write; use a record owned by a team that both may write";
+
 /// The whole `Internal` text of a missing grant under SQLSTATE 42501, the one
 /// `Internal` text MCP sends to the caller as it is (REST answers a generic
 /// 500). The driver's own message names the table ("permission denied for
@@ -138,6 +153,8 @@ fn from_database_failure(source: &sqlx::Error, detail: String) -> ApiError {
 /// or a commit). A row-security or guard refusal
 /// (SQLSTATE 42501) is the caller's: 403, as for EpiScience's own guards; a
 /// missing grant under the same SQLSTATE is 500 ([`from_insufficient_privilege`]).
+/// The kernel's operator binding refuses a claim's author or owner group with a
+/// type of its own: 403 with a fixed text, the kernel's words logged.
 /// Everything else is 503 or 500 ([`from_database_failure`]).
 impl From<epigraph_db::DbError> for ApiError {
     fn from(e: epigraph_db::DbError) -> Self {
@@ -151,6 +168,14 @@ impl From<epigraph_db::DbError> for ApiError {
             } if d.code().as_deref() == Some("42501") => from_insufficient_privilege(d.as_ref()),
             K::QueryFailed { source } | K::ConnectionFailed { source } => {
                 from_database_failure(source, e.to_string())
+            }
+            K::OperatorLinkRequired { .. } => {
+                tracing::warn!(detail = %e, "request refused by the kernel's operator binding");
+                ApiError::Forbidden(OPERATOR_LINK_REQUIRED.to_string())
+            }
+            K::OperatorScopeRefused { .. } => {
+                tracing::warn!(detail = %e, "request refused by the kernel's operator binding");
+                ApiError::Forbidden(OPERATOR_SCOPE_REFUSED.to_string())
             }
             _ => ApiError::Internal(e.to_string()),
         }

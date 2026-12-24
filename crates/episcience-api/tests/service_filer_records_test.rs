@@ -14,14 +14,19 @@
 //! the checks a deployment has. The token is minted here in the kernel's
 //! shape: this repository runs no token endpoint.
 //!
+//! Also here: the answer to each refusal of the kernel's operator binding.
+//!
 //! Not covered here: a run recorded as `public` (this one is kept to the
 //! team), and reporting the workflow outcome, which is a kernel route.
 
+#[path = "support/mcp_http.rs"]
+mod mcp_http;
 #[path = "../../episcience-db/tests/support/mod.rs"]
 mod testdb;
 #[path = "support/token.rs"]
 mod token;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
@@ -29,13 +34,15 @@ use axum::http::StatusCode;
 use axum_test::multipart::{MultipartForm, Part};
 use axum_test::{TestResponse, TestServer};
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+use episcience_api::errors::{OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED};
 use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
 use episcience_db::RecordSigner;
+use mcp_http::{bearer_auth, start_mcp, McpClient};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use testdb::{human_operator, principal, Principal, TestDb};
-use token::{jwt_secret_bytes, mint, TokenSpec};
+use token::{jwt_secret_bytes, mcp_jwt, mint, mint_test_jwt, TokenSpec};
 use uuid::Uuid;
 
 /// The scopes the kernel's documentation gives a filer. No admin scope.
@@ -202,6 +209,16 @@ async fn totals(pool: &PgPool) -> (i64, i64, i64, i64) {
     .expect("totals")
 }
 
+/// Arm the kernel's operator binding on this clone.
+async fn arm(pool: &PgPool) {
+    let armed: bool =
+        sqlx::query_scalar("SELECT armed_now FROM public.epigraph_arm_operator_binding()")
+            .fetch_one(pool)
+            .await
+            .expect("arm the binding");
+    assert!(armed, "CALIBRATION: this call armed the binding");
+}
+
 /// A run record for `group`, kept to the group.
 fn run(group: Uuid, name: &str) -> Value {
     json!({
@@ -229,12 +246,7 @@ async fn an_allowlisted_service_filer_files_a_run_as_itself_into_its_team() {
     let g = team(a, "filer target", &h).await;
     let other = team(a, "another team of the operator", &h).await;
     let f = filer(a, &h, g).await;
-    let armed: bool =
-        sqlx::query_scalar("SELECT armed_now FROM public.epigraph_arm_operator_binding()")
-            .fetch_one(a)
-            .await
-            .expect("arm the binding");
-    assert!(armed, "CALIBRATION: this call armed the binding");
+    arm(a).await;
     let (links, human): (i64, Option<Uuid>) = sqlx::query_as(
         "SELECT (SELECT count(*) FROM public.operator_links WHERE agent_id = $1), \
                 public.epigraph_human_of($1, true)",
@@ -334,4 +346,175 @@ async fn an_allowlisted_service_filer_files_a_run_as_itself_into_its_team() {
     assert_eq!(r.status_code(), StatusCode::FORBIDDEN, "{}", r.text());
     assert!(r.text().contains("owner_group_id"), "{}", r.text());
     assert_eq!(totals(a).await, before, "a refusal writes nothing");
+}
+
+/// Post an observation on `sample` as `agent` over REST.
+async fn rest_observe(srv: &TestServer, agent: Uuid, sample: Uuid, content: &str) -> TestResponse {
+    srv.post(&format!("/api/v1/eln/samples/{sample}/observations"))
+        .add_header(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {}", mint_test_jwt(agent))).expect("bearer"),
+        )
+        .json(&json!({ "content": content }))
+        .await
+}
+
+/// The JSON-RPC answer to the same observation over MCP.
+async fn mcp_observe(mcp: SocketAddr, agent: Uuid, sample: Uuid, content: &str) -> Value {
+    let mut client = McpClient::new(mcp, Some(mcp_jwt(agent)));
+    assert!(client.initialize().await.is_success());
+    client
+        .call_tool(
+            "add_observation",
+            json!({"sample_id": sample, "content": content}),
+        )
+        .await
+        .body
+        .expect("a JSON-RPC body")
+}
+
+/// Both servers on `pool`'s database.
+async fn servers(pool: &PgPool, blob_dir: &std::path::Path) -> (TestServer, SocketAddr) {
+    let (srv, _) = rest(pool, blob_dir).await;
+    let mcp = start_mcp(
+        pool.clone(),
+        blob_dir.to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    (srv, mcp)
+}
+
+/// A public sample `by` prepared, owned by `group`, put there on the admin
+/// pool so that no route under test decides its owner.
+async fn public_sample(pool: &PgPool, by: Uuid, group: Uuid) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO samples (id, name, sample_type, prepared_by, content_hash, owner_group_id, \
+                              visibility) \
+         VALUES ($1, 'public fixture', 'chemical', $2, $3, $4, 'public')",
+    )
+    .bind(id)
+    .bind(by)
+    .bind(id.as_bytes().repeat(2))
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("a public sample");
+    id
+}
+
+/// The claim, its evidence and the edge between them are all `public`; the
+/// claim is `author`'s, and the claim and its evidence belong to `owner`. The
+/// edge belongs to `edge_owner`: the kernel gives a public edge to its
+/// writer's personal group, whatever its ends are owned by.
+async fn assert_public_observation(
+    pool: &PgPool,
+    recorded: &Value,
+    author: Uuid,
+    owner: Uuid,
+    edge_owner: Uuid,
+) {
+    let (claim, evidence) = (id(recorded, "claim_id"), id(recorded, "evidence_id"));
+    let sql = "SELECT agent_id, owner_group_id, visibility::text FROM claims WHERE id = $1";
+    let public = "public".to_string();
+    assert_eq!(
+        row(pool, sql, claim).await,
+        (author, owner, public.clone()),
+        "the claim"
+    );
+    let sql = "SELECT claim_id, owner_group_id, visibility::text FROM evidence WHERE id = $1";
+    assert_eq!(
+        row(pool, sql, evidence).await,
+        (claim, owner, public.clone()),
+        "the evidence"
+    );
+    let sql = "SELECT target_id, owner_group_id, visibility::text FROM edges WHERE source_id = $1";
+    assert_eq!(
+        row(pool, sql, evidence).await,
+        (claim, edge_owner, public),
+        "the edge"
+    );
+}
+
+/// `agent`'s observation of `sample` is refused with `text` on both surfaces:
+/// 403 over REST, a caller error over MCP. Nothing is written.
+async fn assert_refused(
+    pool: &PgPool,
+    (srv, mcp): (&TestServer, SocketAddr),
+    agent: Uuid,
+    sample: Uuid,
+    text: &str,
+) {
+    let before = totals(pool).await;
+    let r = rest_observe(srv, agent, sample, "refused over rest").await;
+    assert_eq!(r.status_code(), StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json::<Value>(), json!({ "error": text }));
+    let body = mcp_observe(mcp, agent, sample, "refused over mcp").await;
+    assert_eq!(body["error"]["code"], json!(-32602), "{body}");
+    assert_eq!(body["error"]["message"], json!(text), "{body}");
+    assert_eq!(totals(pool).await, before, "a refusal writes nothing");
+}
+
+/// A PUBLIC sample owned by a PERSONAL group, observed by an agent that may
+/// write in that group: the claim stays the agent's default group's. Once the
+/// binding is armed the kernel refuses that owner, since the agent's operator
+/// does not write it (`OPL02`): 403 with the fixed text on both surfaces.
+///
+/// Kills: `OperatorScopeRefused` answered as a server failure.
+#[tokio::test]
+async fn an_observation_of_a_personal_public_sample_keeps_the_default_owner() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "filer-operator").await;
+    let g = team(a, "the filer's team", &h).await;
+    let f = filer(a, &h, g).await;
+    let own = testdb::personal_group_of(a, f.agent).await;
+    sqlx::query("SELECT 1 FROM public.epigraph_team_group_add_member($1, $2, 'writer', 'filer')")
+        .bind(h.personal_group)
+        .bind(f.agent)
+        .execute(a)
+        .await
+        .expect("the filer writes in its operator's personal group");
+    let sample = public_sample(a, h.agent, h.personal_group).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let r = rest_observe(&srv, f.agent, sample, "before arming").await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    assert_public_observation(a, &r.json(), f.agent, own, own).await;
+
+    arm(a).await;
+    assert_refused(a, (&srv, mcp), f.agent, sample, OPERATOR_SCOPE_REFUSED).await;
+}
+
+/// An agent bound to no human operator, on an armed database: the kernel
+/// refuses its claim (`OPL01`), both where its default group would own the
+/// claim and where the sample's team would. 403 with the fixed text on both
+/// surfaces.
+///
+/// Kills: `OperatorLinkRequired` answered as a server failure.
+#[tokio::test]
+async fn an_observation_by_an_unbound_agent_is_refused_with_a_clear_text() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "team-owner").await;
+    let unbound = principal(a, "unbound").await;
+    let g = testdb::team_group(a, &h, &[(unbound.agent, "writer")]).await;
+    let own = public_sample(a, unbound.agent, unbound.personal_group).await;
+    let teams = public_sample(a, h.agent, g).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+    arm(a).await;
+
+    for sample in [own, teams] {
+        assert_refused(
+            a,
+            (&srv, mcp),
+            unbound.agent,
+            sample,
+            OPERATOR_LINK_REQUIRED,
+        )
+        .await;
+    }
 }
