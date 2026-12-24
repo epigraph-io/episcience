@@ -2,18 +2,19 @@
 //! two change at the same time, the maintenance sweep narrows a derived row
 //! left public under a group parent, and `verify` names every derived row whose
 //! pair is not its parent's. Migration 5051: the same order holds when the
-//! writer can read the parent but not write it.
+//! writer can read the parent but not write it. Migration 5052: the same for a
+//! protocol and the version it supersedes.
 //!
 //! The concurrent cases run two transactions on the APPLICATION login, in both
 //! orders, and state the outcome of each.
 mod support;
 
 use epigraph_core::TenancyDecl;
-use episcience_core::Visibility;
+use episcience_core::{Ownership, ProtocolSections, Visibility};
 use episcience_db::errors::DbError;
 use episcience_db::ledger;
 use episcience_db::tenancy::EpiscienceDb;
-use episcience_db::SynthesisMembershipRepository;
+use episcience_db::{ProtocolRepository, SynthesisMembershipRepository};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
@@ -854,4 +855,186 @@ async fn the_derived_row_check_refuses_a_session_that_does_not_see_every_row() {
         findings[0].contains("does not see every row"),
         "{findings:?}"
     );
+}
+
+// ─── 5052: a protocol version and the version it supersedes ─────────────────
+
+/// A public or group protocol of `w.who`'s own group.
+async fn protocol(w: &World, vis: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO protocols (id, title, authored_by, content_hash, owner_group_id, visibility) \
+         VALUES ($1, 'p', $2, decode(repeat('01', 32), 'hex'), $3, $4)",
+    )
+    .bind(id)
+    .bind(w.who.agent)
+    .bind(w.who.personal_group)
+    .bind(vis)
+    .execute(&w.db.admin)
+    .await
+    .expect("protocol");
+    id
+}
+
+/// The INSERT of a version of `prev`, declaring `pair` (its owner and
+/// visibility) or nothing.
+fn version_of(prev: Uuid, who: &Principal, pair: Option<(Uuid, &str)>) -> Child {
+    let (owner, vis) = pair.map_or(("NULL".into(), "NULL".into()), |(o, v)| {
+        (format!("'{o}'"), format!("'{v}'"))
+    });
+    Child {
+        table: "protocols",
+        parent: "protocols",
+        column: "supersedes",
+        insert: format!(
+            "INSERT INTO protocols (title, version, authored_by, content_hash, supersedes, \
+                 owner_group_id, visibility) \
+             VALUES ('next', 2, '{}', decode(repeat('02', 32), 'hex'), '{prev}', {owner}, {vis})",
+            who.agent
+        ),
+    }
+}
+
+/// `ProtocolRepository::create`, committed: the visibility it answers with.
+async fn create_version(w: &World, prev: Uuid, asked: Visibility) -> Option<Visibility> {
+    let v = viewer_of(&w.db.admin, w.who.agent).await;
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    let made = ProtocolRepository::create(
+        &mut tx,
+        "next",
+        w.who.agent,
+        &[],
+        &[],
+        None,
+        Some(prev),
+        &[],
+        &serde_json::json!({}),
+        &[2; 32],
+        &ProtocolSections::default(),
+        Ownership::new(w.who.personal_group, asked),
+    )
+    .await
+    .expect("the version is stored");
+    tx.commit().await.expect("commit");
+    made.visibility
+}
+
+/// The predecessor is being narrowed when its next version is inserted, asking
+/// for `public` or for nothing: the insert waits and is stored as `group`, and
+/// the application's own write answers with what was stored. Kills: a guard that
+/// reads the predecessor without the lock, and one that keeps a declared
+/// `public` after a group version.
+#[tokio::test]
+async fn a_version_inserted_while_its_predecessor_narrows_is_group() {
+    let w = world().await;
+    let a = &w.db.admin;
+    for pair in [None, Some((w.who.personal_group, "public"))] {
+        let prev = protocol(&w, "public").await;
+        let next = version_of(prev, &w.who, pair);
+        let waited = overlap(&w, &narrow(&next, prev), &next.insert).await;
+        assert_eq!(child_visibility(a, &next, prev).await, "group", "{pair:?}");
+        assert!(waited, "{pair:?}: the insert waits for the narrowing");
+    }
+
+    let prev = protocol(&w, "public").await;
+    let next = version_of(prev, &w.who, None);
+    let mut held = a.begin().await.unwrap();
+    sqlx::query(&narrow(&next, prev))
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let create = create_version(&w, prev, Visibility::Public);
+    tokio::pin!(create);
+    let early = tokio::time::timeout(Duration::from_secs(2), &mut create).await;
+    held.commit().await.unwrap();
+    assert!(early.is_err(), "the write did not wait: {early:?}");
+    assert_eq!(create.await, Some(Visibility::Group));
+    assert_eq!(child_visibility(a, &next, prev).await, "group");
+    verify(&w.db).await.expect("nothing to report");
+}
+
+/// The other order: a public version is open when its predecessor is narrowed.
+/// The narrowing waits and then succeeds; `verify` names the predecessor, one
+/// sweep narrows the version and the version after it, each with an audit row,
+/// and `verify` passes. Public and group versions of public protocols are
+/// neither reported nor changed. Kills: a sweep or a check without the
+/// versions, a sweep that stops after one link of the chain, and one that
+/// touches a version of a public protocol.
+#[tokio::test]
+async fn a_narrowed_protocols_later_versions_are_named_and_swept() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let own = w.who.personal_group;
+    let (open, closed) = (protocol(&w, "public").await, protocol(&w, "public").await);
+    assert_eq!(
+        create_version(&w, open, Visibility::Public).await,
+        Some(Visibility::Public)
+    );
+    assert_eq!(
+        create_version(&w, closed, Visibility::Group).await,
+        Some(Visibility::Group)
+    );
+
+    let first = protocol(&w, "public").await;
+    let next = version_of(first, &w.who, Some((own, "public")));
+    assert!(
+        overlap(&w, &next.insert, &narrow(&next, first)).await,
+        "the narrowing waits for the insert"
+    );
+    let second: Uuid = sqlx::query_scalar("SELECT id FROM protocols WHERE supersedes = $1")
+        .bind(first)
+        .fetch_one(a)
+        .await
+        .unwrap();
+    assert_eq!(
+        create_version(&w, second, Visibility::Public).await,
+        Some(Visibility::Public)
+    );
+    let e = verify(&w.db).await.expect_err("a public version is left");
+    let named = |id| {
+        e.contains(&format!(
+            "1 protocols rows (1 public) differ from the pair of their group parent protocols {id}"
+        ))
+    };
+    assert!(named(first), "{e}");
+    for id in [open, closed, second] {
+        assert!(!named(id), "{e}");
+    }
+
+    assert_eq!(sweep(&w.db).await, 2);
+    let third = version_of(second, &w.who, None);
+    assert_eq!(child_visibility(a, &next, first).await, "group");
+    assert_eq!(child_visibility(a, &third, second).await, "group");
+    assert_eq!(child_visibility(a, &next, open).await, "public");
+    let audited = "SELECT count(*) FROM security_events \
+        WHERE event_type = 'episcience.maint.sweep_narrowed' AND success \
+          AND details->>'protocol_id' IN (SELECT id::text FROM protocols WHERE visibility = 'group')";
+    assert_eq!(count(a, audited).await, 2);
+    verify(&w.db).await.expect("repaired");
+    assert_eq!(sweep(&w.db).await, 0, "idempotent");
+}
+
+/// A version of a group protocol stays in the protocol's group, whatever the
+/// writer declares: another of its groups is refused, and `public` is stored as
+/// `group`. Kills: either arm of the guard removed.
+#[tokio::test]
+async fn a_version_of_a_group_protocol_stays_in_its_group() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let own = w.who.personal_group;
+    let team = support::team_group(a, &w.who, &[]).await;
+    let prev = protocol(&w, "group").await;
+    for vis in ["group", "public"] {
+        let r = as_who(&w, &version_of(prev, &w.who, Some((team, vis))).insert).await;
+        assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{vis}: {r:?}");
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("predecessor's group"), "{vis}: {e}");
+    }
+    let next = version_of(prev, &w.who, Some((own, "public")));
+    run(&w, &next.insert).await;
+    assert_eq!(child_visibility(a, &next, prev).await, "group");
+    // The same team takes a version of a public protocol: the row above was
+    // refused for the predecessor's visibility.
+    let prev = protocol(&w, "public").await;
+    run(&w, &version_of(prev, &w.who, Some((team, "public"))).insert).await;
 }

@@ -52,6 +52,10 @@
 #   sweep skipping derived rows.
 #   5051: the lock on a parent of another group removed from each guard; the
 #   lock helper exclusive, or answering for rows the caller cannot read.
+#   5052: the lock on a superseded protocol, and the pair a version of a
+#   group protocol gets; the sweep, the pair check and the blocked-row detector
+#   without the protocol versions (the detector and the retry are killed by the
+#   tick test in the api crate, as above).
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -245,6 +249,13 @@ a file's link does not lock its claim|DO $m$ DECLARE d text; m text; BEGIN SELEC
 the lock helper excludes other attaches|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, 'FOR SHARE', 'FOR NO KEY UPDATE'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the lock helper locks rows the caller cannot read|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, '(v_all OR ', '(true OR '); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the lock helper accepts its own maintenance bypass|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, 'public.epigraph_bypass()', 'public.epigraph_definer_bypass()'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol version reads its predecessor unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'p.id = NEW.supersedes FOR SHARE', 'p.id = NEW.supersedes'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a version of a group protocol keeps the visibility it asks|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'IF v_vis <> ''public'' AND NEW.visibility = ''public'' THEN', 'IF false THEN'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a version of a group protocol may name another group|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'RAISE EXCEPTION ''a new version', 'RAISE WARNING ''a new version'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the sweep skips protocol versions|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := replace(d, 'SELECT x.id FROM protocols x', 'SELECT x.id FROM (SELECT * FROM protocols LIMIT 0) x'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the pair check skips protocol versions|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_derived_pair_mismatches()'::regprocedure) INTO d; m := replace(d, 'FROM protocols x JOIN', 'FROM (SELECT * FROM protocols LIMIT 0) x JOIN'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the blocked-row detector skips protocol versions|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_unpublishable_public()'::regprocedure) INTO d; m := replace(d, 'FROM public.protocols x', 'FROM (SELECT * FROM public.protocols LIMIT 0) x'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a blocked protocol version is retried within the call|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := replace(d, 'AND NOT (x.id = ANY (v_blocked_protocols))', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EOF
 )
 

@@ -228,6 +228,74 @@ async fn the_tick_alerts_while_the_sweep_is_blocked_and_clears_after_the_remedy(
     assert_eq!(visibility(a, "samples", sm).await, "group");
 }
 
+/// A public version of a group protocol that cannot be narrowed alerts in the
+/// same way: the tick names it, exits 3 and records it once per run, while it
+/// narrows the version of another one; it clears with the cause. The refusal is
+/// a trigger of this clone. Kills: the detector without the protocol versions,
+/// one refused row stopping the rest, and a refused row tried twice in one run.
+#[tokio::test]
+async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = principal(a, "h1").await;
+    let mut versions = Vec::new();
+    for _ in 0..2 {
+        let (first, next) = (Uuid::now_v7(), Uuid::now_v7());
+        for (id, version, prev) in [(first, 1, None), (next, 2, Some(first))] {
+            sqlx::query(
+                "INSERT INTO protocols (id, title, version, authored_by, content_hash, supersedes, \
+                                        owner_group_id, visibility) \
+                 VALUES ($1, 'p', $2, $3, decode(repeat('01', 32), 'hex'), $4, $5, 'public')",
+            )
+            .bind(id)
+            .bind(version)
+            .bind(h1.agent)
+            .bind(prev)
+            .bind(h1.personal_group)
+            .execute(a)
+            .await
+            .expect("protocol");
+        }
+        sqlx::query("UPDATE protocols SET visibility = 'group' WHERE id = $1")
+            .bind(first)
+            .execute(a)
+            .await
+            .expect("narrow the first version");
+        versions.push(next);
+    }
+    let (blocked, free) = (versions[0], versions[1]);
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.fixture_stop() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'fixture'; END $$;
+         CREATE TRIGGER fixture_stop BEFORE UPDATE ON public.protocols FOR EACH ROW
+             WHEN (OLD.id = '{blocked}') EXECUTE FUNCTION public.fixture_stop();"
+    ))
+    .execute(a)
+    .await
+    .expect("plant");
+
+    for run in 1..=2 {
+        let (code, out) = tick(&db);
+        assert_eq!(code, 3, "run {run}:\n{out}");
+        assert!(out.contains(&format!("protocol {blocked}")), "{out}");
+        assert!(out.contains("blocked 1"), "{out}");
+        assert_eq!(visibility(a, "protocols", blocked).await, "public");
+        assert_eq!(visibility(a, "protocols", free).await, "group");
+        assert_eq!(
+            audit(a, "episcience.maint.sweep_blocked", "protocol_id", blocked).await,
+            run
+        );
+    }
+    sqlx::raw_sql("DROP TRIGGER fixture_stop ON public.protocols")
+        .execute(a)
+        .await
+        .expect("remove the cause");
+    let (code, out) = tick(&db);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("narrowed 1; blocked 0"), "{out}");
+    assert_eq!(visibility(a, "protocols", blocked).await, "group");
+}
+
 /// The maintenance login's privileged-session refusal judges the EFFECTIVE
 /// role (the reviewer's reproduction, on `episcience-maint`): a login that is
 /// a member of a BYPASSRLS role, switched onto it by the DSN
