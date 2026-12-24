@@ -239,11 +239,31 @@ pub async fn narrow_for_prerequisites(
     Ok(visibility)
 }
 
+/// Whether the caller may write `group` and it is a TEAM group, not somebody's
+/// personal group. Row security shows the caller only groups it belongs to, so
+/// the writable set is asked first.
+async fn is_writable_team(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    group: Uuid,
+) -> Result<bool, ApiError> {
+    if !viewer.writable_groups().contains(&group) {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1 AND kind = 'team')")
+        .bind(group)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| epigraph_db::DbError::from(e).into())
+}
+
 /// The tenancy declaration of an observation claim: as private as its sample
 /// (`('group', <the sample's group>)`) when the sample is `group`; otherwise
-/// `public`, owned by the author's (the caller's) default group, which the
-/// caller must be able to write ([`default_group`]). Never the world or seed
-/// group.
+/// `public`. A public observation is owned by the sample's team when the
+/// caller may write in that team. For any other sample (one owned by a
+/// personal or `community` group, or by a team the caller may not write in) it
+/// is owned by the caller's default group, which the caller must be able to
+/// write ([`default_group`]). Never the world or seed group.
 pub async fn observation_decl(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -251,6 +271,9 @@ pub async fn observation_decl(
 ) -> Result<TenancyDecl, ApiError> {
     match (sample.visibility, sample.owner_group_id) {
         (Some(Visibility::Group), Some(g)) => Ok(TenancyDecl::group(g)),
+        (Some(Visibility::Public), Some(g)) if is_writable_team(conn, viewer, g).await? => {
+            Ok(TenancyDecl::public(g))
+        }
         _ => Ok(TenancyDecl::public(default_group(conn, viewer).await?)),
     }
 }

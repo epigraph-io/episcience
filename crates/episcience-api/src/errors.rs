@@ -7,6 +7,35 @@ use serde_json::json;
 pub const TENANCY_REFUSED: &str =
     "refused by the tenancy guard: not permitted for the caller's groups";
 
+/// The whole answer when the kernel refuses a claim because its author is not
+/// linked to a human operator (`OPL01`, `OperatorLinkRequired`). The kernel's
+/// own words name the agent: they go only to the server log.
+pub const OPERATOR_LINK_REQUIRED: &str =
+    "refused by the kernel: this deployment accepts claims only from a human operator or from an \
+     agent bound to one, and the caller is neither; an operator must bind the agent first";
+
+/// The whole answer when the kernel refuses a claim because the caller's human
+/// operator may not write the group that would own it (`OPL02`,
+/// `OperatorScopeRefused`). The kernel's own words name the agent, the
+/// operator and the group: they go only to the server log.
+pub const OPERATOR_SCOPE_REFUSED: &str =
+    "refused by the kernel: the group that would own this record is not one the caller's human \
+     operator may write; use a record owned by a team that both may write";
+
+/// The whole answer when the kernel refuses a claim because the author is
+/// attached to a role that its human operator does not hold (`ROL01`,
+/// `RoleHolderRequired`). The kernel's own words name the role and the agent:
+/// they go only to the server log.
+pub const ROLE_HOLDER_REQUIRED: &str =
+    "refused by the kernel: the caller is attached to a role that its human operator does not \
+     hold; an operator must assign the role or detach the caller first";
+
+/// The whole answer to any other refusal of the caller's authority that the
+/// kernel gives a type of its own. The kernel's words go only to the server
+/// log.
+pub const AUTHORITY_REFUSED: &str =
+    "refused by the kernel: the caller does not have the authority for this write";
+
 /// The whole `Internal` text of a missing grant under SQLSTATE 42501, the one
 /// `Internal` text MCP sends to the caller as it is (REST answers a generic
 /// 500). The driver's own message names the table ("permission denied for
@@ -133,11 +162,32 @@ fn from_database_failure(source: &sqlx::Error, detail: String) -> ApiError {
     }
 }
 
+/// The fixed text for a kernel error that refuses the caller's authority by its
+/// own type; `None` for every other error.
+fn typed_authority_refusal(e: &epigraph_db::DbError) -> Option<&'static str> {
+    use epigraph_db::{DbError as K, RefusalKind};
+    match e {
+        K::OperatorLinkRequired { .. } => Some(OPERATOR_LINK_REQUIRED),
+        K::OperatorScopeRefused { .. } => Some(OPERATOR_SCOPE_REFUSED),
+        K::RoleHolderRequired { .. } => Some(ROLE_HOLDER_REQUIRED),
+        K::WriteRefused { .. }
+        | K::Refused {
+            kind: RefusalKind::Authority,
+            ..
+        } => Some(AUTHORITY_REFUSED),
+        _ if e.is_write_authority_refusal() => Some(AUTHORITY_REFUSED),
+        _ => None,
+    }
+}
+
 /// A kernel repository error on a request transaction (a kernel write such as
 /// an observation claim, reached through `episcience_db::errors::DbError::Kernel`,
 /// or a commit). A row-security or guard refusal
 /// (SQLSTATE 42501) is the caller's: 403, as for EpiScience's own guards; a
 /// missing grant under the same SQLSTATE is 500 ([`from_insufficient_privilege`]).
+/// A refusal of the caller's authority that the kernel gives a type of its own
+/// (its operator binding, a role without a holder, ...) is 403 with a fixed
+/// text, the kernel's words logged ([`typed_authority_refusal`]).
 /// Everything else is 503 or 500 ([`from_database_failure`]).
 impl From<epigraph_db::DbError> for ApiError {
     fn from(e: epigraph_db::DbError) -> Self {
@@ -152,7 +202,13 @@ impl From<epigraph_db::DbError> for ApiError {
             K::QueryFailed { source } | K::ConnectionFailed { source } => {
                 from_database_failure(source, e.to_string())
             }
-            _ => ApiError::Internal(e.to_string()),
+            _ => match typed_authority_refusal(&e) {
+                Some(text) => {
+                    tracing::warn!(detail = %e, "request refused by the kernel");
+                    ApiError::Forbidden(text.to_string())
+                }
+                None => ApiError::Internal(e.to_string()),
+            },
         }
     }
 }
@@ -189,6 +245,68 @@ impl From<episcience_db::errors::DbError> for ApiError {
             }
             episcience_db::errors::DbError::Sqlx(e) => from_database_failure(&e, e.to_string()),
             other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epigraph_db::{DbError as K, RefusalKind};
+
+    /// Kills: an authority refusal the kernel types answered as a server
+    /// failure, its own words sent to the caller, and a refusal of another
+    /// kind answered as one of authority.
+    #[test]
+    fn a_typed_authority_refusal_is_403_without_the_kernels_words() {
+        let message = || "PLANTED".to_string();
+        let refused = |kind| K::Refused {
+            kind,
+            message: message(),
+        };
+        for (e, text) in [
+            (
+                K::OperatorLinkRequired { message: message() },
+                OPERATOR_LINK_REQUIRED,
+            ),
+            (
+                K::OperatorScopeRefused { message: message() },
+                OPERATOR_SCOPE_REFUSED,
+            ),
+            (
+                K::RoleHolderRequired { message: message() },
+                ROLE_HOLDER_REQUIRED,
+            ),
+            (
+                K::MembershipRevoked { message: message() },
+                AUTHORITY_REFUSED,
+            ),
+            (
+                K::PersonalGroupNotOwned { message: message() },
+                AUTHORITY_REFUSED,
+            ),
+            (K::ElevatedReadOnly, AUTHORITY_REFUSED),
+            (
+                K::WriteRefused {
+                    entity: message(),
+                    id: uuid::Uuid::nil(),
+                    action: message(),
+                },
+                AUTHORITY_REFUSED,
+            ),
+            (refused(RefusalKind::Authority), AUTHORITY_REFUSED),
+        ] {
+            let kernel = e.to_string();
+            assert!(
+                matches!(ApiError::from(e), ApiError::Forbidden(m) if m == text),
+                "{kernel}"
+            );
+        }
+        for kind in [RefusalKind::Input, RefusalKind::State] {
+            assert!(matches!(
+                ApiError::from(refused(kind)),
+                ApiError::Internal(_)
+            ));
         }
     }
 }
