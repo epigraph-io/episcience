@@ -93,6 +93,14 @@ jobs:
       - name: Build
         run: cargo build --workspace --all-targets
 
+      # Kernel tenancy (kernel migration 216): the kernel refuses (23502) a claim
+      # or other guarded row that neither declares its tenancy nor inherits it
+      # from a parent, on a superuser session too, unless that session was
+      # granted `epigraph_seed` explicitly. The fixtures here declare the owner
+      # group and visibility of what they write (scripts/ci-seed.sql,
+      # crates/episcience-db/tests/support/mod.rs), so
+      # EPIGRAPH_MIGRATE_GRANT_SEED_TO_SELF is deliberately not set. A 23502
+      # after a kernel pin bump means a fixture must declare its pair.
       - name: Tests (fresh kernel schema per run, clone per test)
         run: |
           scripts/e1-test-db.sh ci -- \
