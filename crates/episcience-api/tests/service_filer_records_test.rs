@@ -36,7 +36,9 @@ use axum_test::multipart::{MultipartForm, Part};
 use axum_test::{TestResponse, TestServer};
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
 use episcience_api::auth::tenancy::observation_decl;
-use episcience_api::errors::{OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED};
+use episcience_api::errors::{
+    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, ROLE_HOLDER_REQUIRED,
+};
 use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
 use episcience_db::{RecordSigner, SampleRepository};
@@ -219,6 +221,32 @@ async fn arm(pool: &PgPool) {
             .await
             .expect("arm the binding");
     assert!(armed, "CALIBRATION: this call armed the binding");
+}
+
+/// A new role whose holder writes in `group`, by the kernel's own verb.
+async fn writer_role(pool: &PgPool, role: &str, group: Uuid) {
+    sqlx::query(
+        "SELECT public.epigraph_define_group_role($1, 'fixture role', $2, 'writer', \
+                                                  'holder_only'::text, 'filer fixture')",
+    )
+    .bind(role)
+    .bind(group)
+    .execute(pool)
+    .await
+    .expect("define the role");
+}
+
+/// `holder` holds `role` from a few seconds ago on.
+async fn grant_role(pool: &PgPool, role: &str, holder: Uuid) {
+    sqlx::query(
+        "SELECT public.epigraph_grant_role($1, $2, now() - interval '5 seconds', NULL, NULL, \
+                                           'filer fixture')",
+    )
+    .bind(role)
+    .bind(holder)
+    .execute(pool)
+    .await
+    .expect("grant the role");
 }
 
 /// A run record for `group`, kept to the group.
@@ -458,6 +486,28 @@ async fn assert_refused(
     assert_eq!(totals(pool).await, before, "a refusal writes nothing");
 }
 
+/// `agent` observes `sample` over REST and over MCP; each time the claim and
+/// its evidence are public and `team`'s, and the edge `edge_owner`'s.
+async fn observe_for_the_team(
+    pool: &PgPool,
+    (srv, mcp): (&TestServer, SocketAddr),
+    agent: Uuid,
+    sample: Uuid,
+    team: Uuid,
+    edge_owner: Uuid,
+) {
+    let r = rest_observe(srv, agent, sample, "seen over rest").await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    assert_public_observation(pool, &r.json(), agent, team, edge_owner).await;
+
+    let body = mcp_observe(mcp, agent, sample, "seen over mcp").await;
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a tool result: {body}"));
+    let recorded: Value = serde_json::from_str(text).expect("the tool's JSON");
+    assert_public_observation(pool, &recorded, agent, team, edge_owner).await;
+}
+
 /// On an armed database the filer observes a PUBLIC run of its team, over
 /// REST and over MCP: the claim and its evidence are public and the team's.
 ///
@@ -486,16 +536,7 @@ async fn an_observation_of_a_teams_public_run_belongs_to_the_team() {
         "CALIBRATION: a public sample of the team"
     );
 
-    let r = rest_observe(&srv, f.agent, sample, "seen over rest").await;
-    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
-    assert_public_observation(a, &r.json(), f.agent, g, own).await;
-
-    let body = mcp_observe(mcp, f.agent, sample, "seen over mcp").await;
-    let text = body["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_else(|| panic!("a tool result: {body}"));
-    let recorded: Value = serde_json::from_str(text).expect("the tool's JSON");
-    assert_public_observation(a, &recorded, f.agent, g, own).await;
+    observe_for_the_team(a, (&srv, mcp), f.agent, sample, g, own).await;
 }
 
 /// A caller who may not write in the sample's team gives the team no row. Both
@@ -603,4 +644,39 @@ async fn an_observation_by_an_unbound_agent_is_refused_with_a_clear_text() {
         )
         .await;
     }
+}
+
+/// The filer is attached to a role nobody holds, on an armed database: the
+/// kernel refuses its claim (`ROL01`), 403 with the fixed text on both
+/// surfaces. Once its operator holds the role the same call is served.
+///
+/// Kills: `RoleHolderRequired` answered as a server failure.
+#[tokio::test]
+async fn an_observation_by_an_agent_of_a_role_without_a_holder_is_refused() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "filer-operator").await;
+    let g = team(a, "filer target", &h).await;
+    let f = filer(a, &h, g).await;
+    let own = testdb::personal_group_of(a, f.agent).await;
+    let role = "role:fixture-vacant";
+    writer_role(a, role, g).await;
+    sqlx::query(
+        "SELECT public.epigraph_attach_agent_to_role($1, $2, now() - interval '5 seconds', \
+                                                     NULL, 'filer fixture')",
+    )
+    .bind(role)
+    .bind(f.agent)
+    .execute(a)
+    .await
+    .expect("attach the filer to the role");
+    let sample = public_sample(a, h.agent, g).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+    arm(a).await;
+
+    assert_refused(a, (&srv, mcp), f.agent, sample, ROLE_HOLDER_REQUIRED).await;
+
+    grant_role(a, role, h.agent).await;
+    observe_for_the_team(a, (&srv, mcp), f.agent, sample, g, own).await;
 }
