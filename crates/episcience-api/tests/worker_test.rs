@@ -2994,6 +2994,129 @@ async fn a_publish_the_database_stops_records_a_fixed_reason() {
     }
 }
 
+/// [`TestEmbedder`], but its first `generate_query` (the step just before the
+/// job resolves the principal its stages read as) makes the next resolution on
+/// this clone, and only that one, fail with SQLSTATE `code`.
+#[derive(Debug)]
+struct NextResolveFails {
+    admin: PgPool,
+    code: &'static str,
+    armed: Mutex<bool>,
+}
+
+#[async_trait]
+impl EmbeddingService for NextResolveFails {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        TestEmbedder.generate(text).await
+    }
+    async fn batch_generate(&self, t: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        TestEmbedder.batch_generate(t).await
+    }
+    fn dimension(&self) -> usize {
+        TestEmbedder.dimension()
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TestEmbedder.token_usage()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        TestEmbedder.health_check().await
+    }
+    async fn generate_query(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        let first = !std::mem::replace(&mut *self.armed.lock().unwrap(), true);
+        if first {
+            // A sequence keeps its count when the failing statement rolls back.
+            let plant =
+                "ALTER FUNCTION public.epigraph_readable_teams(uuid) RENAME TO fixture_teams;
+                CREATE SEQUENCE public.fixture_resolves;
+                CREATE FUNCTION public.epigraph_readable_teams(p_agent uuid)
+                    RETURNS TABLE (group_id uuid, via text)
+                    LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN
+                        IF nextval('public.fixture_resolves') = 1 THEN
+                            RAISE EXCEPTION 'PLANTED text' USING ERRCODE = '<code>';
+                        END IF;
+                        RETURN QUERY SELECT t.group_id, t.via FROM public.fixture_teams(p_agent) t;
+                    END $$;
+                GRANT EXECUTE ON FUNCTION public.epigraph_readable_teams(uuid) TO PUBLIC;";
+            sqlx::raw_sql(&plant.replace("<code>", self.code))
+                .execute(&self.admin)
+                .await
+                .expect("plant");
+        }
+        TestEmbedder.generate_query(text).await
+    }
+}
+
+/// The principal a job's stages read as cannot be resolved, once, after the
+/// job has started. A transient failure is a database failure like any other:
+/// the job is retried and then completes, or, on its last attempt, the job,
+/// the synthesis and `synthesis.failed` get the fixed reason. Any other
+/// failure is an authority refusal: ended at once, attempts left or not.
+/// Neither seeds nor stores a snapshot. Kills: the database's own words in a
+/// stored reason, one class for the two failures, and a run that goes on
+/// without the principal's authority.
+#[tokio::test]
+async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reason() {
+    use episcience_core::synthesis::errors::REASON_DATABASE;
+    for (code, attempts) in [("40001", 3), ("40001", 1), ("XX000", 3)] {
+        let what = format!("{code}, {attempts} attempts");
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = $2 WHERE id = $1")
+            .bind(s)
+            .bind(attempts)
+            .execute(a)
+            .await
+            .unwrap();
+        let mut w = worker(&db, valid_llm(&db, s)).await;
+        w.handler.embedder = Arc::new(NextResolveFails {
+            admin: a.clone(),
+            code,
+            armed: Mutex::new(false),
+        });
+        let outcome = w.run_once().await.unwrap();
+        let (_, last_error, used, _) = job(a, s).await;
+        let snapshot: String =
+            sqlx::query_scalar("SELECT subgraph_snapshot::text FROM syntheses WHERE id = $1")
+                .bind(s)
+                .fetch_one(a)
+                .await
+                .unwrap();
+        assert_eq!(snapshot, "{}", "{what}: no snapshot");
+        assert_eq!(derived(a, s).await, (0, 0, 0, 0), "{what}");
+        assert_eq!(used, 1, "{what}");
+
+        let of_the_job = format!("job processing failed: {REASON_DATABASE}");
+        let refused = "authority: the acting principal cannot be resolved".to_string();
+        let (reason, ends) = match (code, attempts) {
+            ("40001", 3) => (of_the_job, false),
+            ("40001", _) => (of_the_job, true),
+            _ => (refused, true),
+        };
+        assert_eq!(last_error.as_deref(), Some(reason.as_str()), "{what}");
+        if !ends {
+            assert_eq!(outcome, JobOutcome::Retried { job: s, reason }, "{what}");
+            assert_eq!(told(a, s).await, ("pending".into(), None, vec![]), "{what}");
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Completed(s));
+            continue;
+        }
+        assert_eq!(outcome, JobOutcome::Failed { job: s, reason }, "{what}");
+        let (row, stored, announced) = told(a, s).await;
+        assert_eq!(row, "failed", "{what}");
+        assert_eq!(announced, ["synthesis.failed"], "{what}");
+        let stored = stored.expect("a reason");
+        assert!(!stored.contains("PLANTED"), "{what}: {stored}");
+        if code == "40001" {
+            assert_eq!(stored, REASON_DATABASE, "{what}");
+        }
+        let events = failures(a, s).await;
+        assert_eq!(events.len(), 1, "{what}");
+        assert_eq!(events[0].1["failure_reason"], stored.as_str(), "{what}");
+    }
+}
+
 /// The workflow check refuses only what publishing would: a public synthesis
 /// naming a public workflow, or one of a group its principal writes to,
 /// publishes its edge to it, and a group synthesis (whose edges are deferred)

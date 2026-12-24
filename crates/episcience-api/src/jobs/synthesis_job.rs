@@ -1169,16 +1169,11 @@ impl SynthesisJobHandler {
         let workflow_run_id = payload.workflow_run_id;
 
         // 3b. The acting principal's read authority. Stages 1, 2 and 4 read
-        //     kernel claims AS this viewer. An unresolvable principal fails
-        //     the job CLOSED before any stage runs (no seed, no snapshot).
-        let owner = match session.viewer(acting).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(StageError::Synth(SynthesisError::Validation(format!(
-                    "synthesis owner could not be resolved; failing closed: {e}"
-                ))))
-            }
-        };
+        //     kernel claims AS this viewer. Without it the attempt stops
+        //     before any stage runs (no seed, no snapshot): a database failure
+        //     is retried like any other, a principal that cannot be resolved
+        //     is an authority refusal.
+        let owner = session.viewer(acting).await?;
 
         // 4. Stage 1 — Seed (theme-anchored for a wiki article, text recall
         //    otherwise), then the seed filter on the stamped session: a
