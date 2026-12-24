@@ -1038,3 +1038,107 @@ async fn a_version_of_a_group_protocol_stays_in_its_group() {
     let prev = protocol(&w, "public").await;
     run(&w, &version_of(prev, &w.who, Some((team, "public"))).insert).await;
 }
+
+/// Two versions of one protocol do not wait for each other. Kills: a guard that
+/// locks the predecessor exclusively.
+#[tokio::test]
+async fn two_versions_of_one_protocol_do_not_wait_for_each_other() {
+    let w = world().await;
+    let prev = protocol(&w, "public").await;
+    let second = version_of(prev, &w.who, None).insert;
+    let third = second.replace("'next', 2,", "'next', 3,");
+    assert_ne!(second, third);
+    assert!(!overlap(&w, &second, &third).await);
+}
+
+/// A chain of versions `first <- second <- third`, all public, each of the
+/// group given for it.
+async fn chain(w: &World, owners: [Uuid; 3]) -> [Uuid; 3] {
+    let ids = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    for (i, owner) in owners.into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO protocols (id, title, version, authored_by, content_hash, supersedes, \
+                                    owner_group_id, visibility) \
+             VALUES ($1, 'p', $2, $3, decode(repeat('01', 32), 'hex'), $4, $5, 'public')",
+        )
+        .bind(ids[i])
+        .bind(i as i32 + 1)
+        .bind(w.who.agent)
+        .bind(i.checked_sub(1).map(|prev| ids[prev]))
+        .bind(owner)
+        .execute(&w.db.admin)
+        .await
+        .expect("version");
+    }
+    ids
+}
+
+async fn pairs(a: &PgPool, ids: &[Uuid]) -> Vec<(Uuid, String)> {
+    let mut pairs = Vec::new();
+    for id in ids {
+        pairs.push(
+            sqlx::query_as("SELECT owner_group_id, visibility FROM protocols WHERE id = $1")
+                .bind(id)
+                .fetch_one(a)
+                .await
+                .expect("protocol"),
+        );
+    }
+    pairs
+}
+
+const CLOSE: &str = "UPDATE protocols SET visibility = 'group' WHERE id = $1";
+
+/// The versions of one chain belong to three groups: the sweep makes each
+/// `group` in its own group, which its audit row names. Kills: a sweep that
+/// gives a version its predecessor's owner.
+#[tokio::test]
+async fn the_sweep_keeps_each_versions_own_group() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let team = support::team_group(a, &w.who, &[]).await;
+    let other = principal(a, "other").await.personal_group;
+    let owners = [w.who.personal_group, team, other];
+    let ids = chain(&w, owners).await;
+    sqlx::query(CLOSE).bind(ids[0]).execute(a).await.unwrap();
+
+    assert_eq!(sweep(&w.db).await, 2);
+    assert_eq!(pairs(a, &ids).await, owners.map(|o| (o, "group".into())));
+    for i in [1, 2] {
+        let named: Vec<String> = sqlx::query_scalar(
+            "SELECT details->>'owner_group_id' FROM security_events \
+              WHERE event_type = 'episcience.maint.sweep_narrowed' AND details->>'protocol_id' = $1",
+        )
+        .bind(ids[i].to_string())
+        .fetch_all(a)
+        .await
+        .unwrap();
+        assert_eq!(named, [owners[i].to_string()]);
+    }
+    verify(&w.db).await.expect("nothing to report");
+}
+
+/// Versions that supersede each other in a circle (only a privileged session
+/// can write one) do not keep the sweep running: it changes nothing while all
+/// are public, and narrows the other two once one is `group`. Kills: a walk
+/// along the chain that does not stop at a `group` version.
+#[tokio::test]
+async fn the_sweep_ends_on_a_circle_of_versions() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let ids = chain(&w, [w.who.personal_group; 3]).await;
+    sqlx::query("UPDATE protocols SET supersedes = $2 WHERE id = $1")
+        .bind(ids[0])
+        .bind(ids[2])
+        .execute(a)
+        .await
+        .expect("a circle");
+    let limit = Duration::from_secs(20);
+    let swept = tokio::time::timeout(limit, sweep(&w.db)).await;
+    assert_eq!(swept, Ok(0));
+    sqlx::query(CLOSE).bind(ids[1]).execute(a).await.unwrap();
+    let swept = tokio::time::timeout(limit, sweep(&w.db)).await;
+    assert_eq!(swept, Ok(2));
+    let all_group = ids.map(|_| (w.who.personal_group, "group".to_string()));
+    assert_eq!(pairs(a, &ids).await, all_group);
+}

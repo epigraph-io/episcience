@@ -230,9 +230,11 @@ async fn the_tick_alerts_while_the_sweep_is_blocked_and_clears_after_the_remedy(
 
 /// A public version of a group protocol that cannot be narrowed alerts in the
 /// same way: the tick names it, exits 3 and records it once per run, while it
-/// narrows the version of another one; it clears with the cause. The refusal is
-/// a trigger of this clone. Kills: the detector without the protocol versions,
-/// one refused row stopping the rest, and a refused row tried twice in one run.
+/// narrows the version of another one. The version after the refused one waits
+/// for it, and both are narrowed once the cause is gone. The refusal is a
+/// trigger of this clone. Kills: the detector without the protocol versions,
+/// one refused row stopping the rest, a refused row tried twice in one run, and
+/// a sweep that goes past it along the chain.
 #[tokio::test]
 async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
     let db = TestDb::fresh().await;
@@ -240,8 +242,12 @@ async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
     let h1 = principal(a, "h1").await;
     let mut versions = Vec::new();
     for _ in 0..2 {
-        let (first, next) = (Uuid::now_v7(), Uuid::now_v7());
-        for (id, version, prev) in [(first, 1, None), (next, 2, Some(first))] {
+        let (first, next, last) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        for (id, version, prev) in [
+            (first, 1, None),
+            (next, 2, Some(first)),
+            (last, 3, Some(next)),
+        ] {
             sqlx::query(
                 "INSERT INTO protocols (id, title, version, authored_by, content_hash, supersedes, \
                                         owner_group_id, visibility) \
@@ -261,9 +267,9 @@ async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
             .execute(a)
             .await
             .expect("narrow the first version");
-        versions.push(next);
+        versions.push((next, last));
     }
-    let (blocked, free) = (versions[0], versions[1]);
+    let ((blocked, waiting), (free, after)) = (versions[0], versions[1]);
     sqlx::raw_sql(&format!(
         "CREATE FUNCTION public.fixture_stop() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN RAISE EXCEPTION 'fixture'; END $$;
@@ -279,8 +285,14 @@ async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
         assert_eq!(code, 3, "run {run}:\n{out}");
         assert!(out.contains(&format!("protocol {blocked}")), "{out}");
         assert!(out.contains("blocked 1"), "{out}");
-        assert_eq!(visibility(a, "protocols", blocked).await, "public");
-        assert_eq!(visibility(a, "protocols", free).await, "group");
+        for (id, expected) in [
+            (blocked, "public"),
+            (waiting, "public"),
+            (free, "group"),
+            (after, "group"),
+        ] {
+            assert_eq!(visibility(a, "protocols", id).await, expected);
+        }
         assert_eq!(
             audit(a, "episcience.maint.sweep_blocked", "protocol_id", blocked).await,
             run
@@ -292,8 +304,9 @@ async fn the_tick_alerts_on_a_protocol_version_it_cannot_narrow() {
         .expect("remove the cause");
     let (code, out) = tick(&db);
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("narrowed 1; blocked 0"), "{out}");
+    assert!(out.contains("narrowed 2; blocked 0"), "{out}");
     assert_eq!(visibility(a, "protocols", blocked).await, "group");
+    assert_eq!(visibility(a, "protocols", waiting).await, "group");
 }
 
 /// The maintenance login's privileged-session refusal judges the EFFECTIVE
