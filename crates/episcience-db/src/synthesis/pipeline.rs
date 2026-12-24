@@ -699,7 +699,18 @@ fn answer_text<'a>(json: &'a serde_json::Value, name: &str) -> Result<&'a str, S
 async fn sourced_addresses(sources: Vec<String>) -> Result<Sourced, SynthesisError> {
     tokio::task::spawn_blocking(move || Sourced::from_texts(sources.iter().map(String::as_str)))
         .await
-        .map_err(|e| SynthesisError::Validation(format!("reading the sources: {e}")))
+        .map_err(|e| sources_unread(&e))
+}
+
+/// The error of a source reading that did not end. A panic's message can quote
+/// claim text and the error's text is stored, so the message is only logged.
+fn sources_unread(e: &tokio::task::JoinError) -> SynthesisError {
+    tracing::error!(error = %e, "reading the sources did not end");
+    if e.is_panic() {
+        SynthesisError::Panicked
+    } else {
+        SynthesisError::Validation("reading the sources was cut off".into())
+    }
 }
 
 /// The [`SynthesisError`] a citation rule's `reason` is reported as while
@@ -2565,6 +2576,18 @@ mod tests {
         assert!(!prompt.contains("{{CLUSTER_3}}"), "{prompt}");
         assert!(!prompt.contains("<<<CLUSTER:"), "{prompt}");
         assert!(!prompt.to_lowercase().contains("verbatim"), "{prompt}");
+    }
+
+    /// Kills: a panic's own message in the error, whose text is stored.
+    #[tokio::test]
+    async fn a_panic_while_reading_the_sources_is_told_without_its_message() {
+        let e = tokio::task::spawn_blocking(|| panic!("PLANTED"))
+            .await
+            .expect_err("it panics");
+        assert!(e.to_string().contains("PLANTED"), "the log has it: {e}");
+        let told = sources_unread(&e);
+        assert!(matches!(told, SynthesisError::Panicked), "{told:?}");
+        assert!(!told.recorded_reason().contains("PLANTED"), "{told}");
     }
 
     /// The JSON objects of `prompt`'s one [`data_block`], its marker, and the
