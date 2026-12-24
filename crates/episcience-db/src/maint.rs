@@ -41,8 +41,9 @@ pub async fn backfill_reverse(
     )
 }
 
-/// `episcience_maint_sweep_narrowed()` (5037, 5050): rows narrowed by this
-/// call, derived rows left public under a group parent included.
+/// `episcience_maint_sweep_narrowed()` (5037, 5050, 5052): rows narrowed by
+/// this call, derived rows left public under a group parent and public versions
+/// of a group protocol included.
 pub async fn sweep_narrowed(conn: &mut PgConnection) -> Result<i32, DbError> {
     Ok(
         sqlx::query_scalar("SELECT public.episcience_maint_sweep_narrowed()")
@@ -51,8 +52,9 @@ pub async fn sweep_narrowed(conn: &mut PgConnection) -> Result<i32, DbError> {
     )
 }
 
-/// `episcience_maint_unpublishable_public()` (5039): every PUBLIC synthesis
-/// or sample that is not publishable, as `(kind, id)`. Right after a sweep
+/// `episcience_maint_unpublishable_public()` (5039, 5052): every PUBLIC
+/// synthesis or sample that is not publishable, and every public version of a
+/// group protocol, as `(kind, id)`. Right after a sweep
 /// these are exactly the rows the sweep could not narrow (it audited each as
 /// `episcience.maint.sweep_blocked`).
 pub async fn unpublishable_public(conn: &mut PgConnection) -> Result<Vec<(String, Uuid)>, DbError> {

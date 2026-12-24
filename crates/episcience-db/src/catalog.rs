@@ -444,7 +444,8 @@ pub async fn sentinel_findings(conn: &mut PgConnection) -> Result<Vec<String>, s
 
 /// Every derived row carries its parent's ownership pair (5050's
 /// `episcience_derived_pair_mismatches`): one finding per child table and
-/// parent that has rows in another pair. The helper counts what the session can
+/// parent that has rows in another pair, and one per group protocol with a
+/// public version (5052). The helper counts what the session can
 /// see, so a session that does not see every row is itself a finding.
 pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let sees_every_row: bool =

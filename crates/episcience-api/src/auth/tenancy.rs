@@ -335,8 +335,10 @@ pub async fn blob_ownership(
 /// `group` row in the other team: the owning team could neither see it nor
 /// supersede its own protocol, and its refused supersede would disclose that
 /// a hidden successor exists. A new version of a `public` protocol takes the
-/// requested visibility. This rule is enforced here, in the application; the
-/// database's supersede trigger only fills a missing pair.
+/// requested visibility. The database keeps the rule for a `group`
+/// predecessor (5052), also when it was narrowed after this read; for a
+/// `public` one its guard only fills a missing pair, and the owner is enforced
+/// here.
 pub async fn protocol_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
