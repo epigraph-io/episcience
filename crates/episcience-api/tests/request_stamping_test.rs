@@ -159,18 +159,26 @@ async fn t_a6_an_operated_principal_is_refused_on_rest_and_mcp() {
     assert_eq!(syntheses_by(&a, agent.agent).await, 0, "nothing written");
 }
 
-/// Review E1g finding 3, on REST: when the resolve path's operator-link read
-/// fails, an UNLINKED principal with a writable group gets 403 (never 500,
-/// never served) on a write, and nothing is written; the same write
-/// succeeds before the failure (control). The link function's EXECUTE is
-/// revoked on this clone only, after the server connected (its boot probe
-/// checks the grant). Kills: `resolve_principal` failing open on a link-read
-/// error, or `RequestRefusal::Unresolvable` mapped to a non-403 answer.
+/// Review E1g finding 3: when the resolve path's operator-link read fails, an
+/// UNLINKED principal with a writable group gets a retryable refusal (503 on
+/// REST, an internal error over MCP) on a write, in fixed words, and nothing is
+/// written; the same write succeeds before the failure (control). The link
+/// function's EXECUTE is revoked on this clone only, after the servers
+/// connected (their boot probe checks the grant). Kills: `resolve_principal`
+/// failing open on a link-read error, the failure told as an answer about the
+/// caller, and the database's own words in either answer.
 #[tokio::test]
-async fn a_failed_operator_link_read_is_403_on_rest_with_nothing_written() {
+async fn a_failed_operator_link_read_is_503_with_nothing_written() {
     let db = TestDb::fresh().await;
     let a = db.admin.clone();
     let (srv, _) = rest(&a).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let addr = start_mcp(
+        a.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
     let h1 = principal(&a, "h1").await;
     let (n, v) = bearer(h1.agent);
     let ok = srv
@@ -205,16 +213,82 @@ async fn a_failed_operator_link_read_is_403_on_rest_with_nothing_written() {
         .await;
     assert_eq!(
         refused.status_code(),
-        StatusCode::FORBIDDEN,
+        StatusCode::SERVICE_UNAVAILABLE,
         "{}",
         refused.text()
     );
-    assert!(
-        refused.text().contains("cannot be resolved"),
-        "{}",
-        refused.text()
-    );
+    let mut client = McpClient::new(addr, Some(mcp_jwt(h1.agent)));
+    assert!(client.initialize().await.is_success());
+    let over_mcp = client
+        .call_tool("synthesize", json!({"query": "after the failure"}))
+        .await
+        .body
+        .expect("a JSON-RPC body");
+    assert_eq!(over_mcp["error"]["code"], json!(-32603), "{over_mcp}");
+    for said in [refused.text(), over_mcp.to_string()] {
+        assert!(
+            said.contains("authority could not be read; try again later"),
+            "{said}"
+        );
+        for leak in ["permission denied", "epigraph_operator_of_author"] {
+            assert!(!said.contains(leak), "{leak:?} leaked: {said}");
+        }
+    }
     assert_eq!(syntheses_by(&a, h1.agent).await, 1, "nothing more written");
+}
+
+/// A request that meets a schema being changed under the running servers (here
+/// a column renamed on this clone after both connected) gets a retryable
+/// answer in fixed words on REST and MCP, and is served again once the schema
+/// fits. Kills: the schema SQLSTATEs left out of the retryable answer, and the
+/// database's own words (it names the column) in either answer.
+#[tokio::test]
+async fn a_schema_being_changed_is_a_retryable_answer_in_fixed_words() {
+    let db = TestDb::fresh().await;
+    let a = db.admin.clone();
+    let (srv, _) = rest(&a).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let addr = start_mcp(
+        a.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    let h1 = principal(&a, "h1").await;
+    let mut client = McpClient::new(addr, Some(mcp_jwt(h1.agent)));
+    assert!(client.initialize().await.is_success());
+    let rename = |from: &str, to: &str| {
+        let sql = format!("ALTER TABLE public.syntheses RENAME COLUMN {from} TO {to}");
+        let a = a.clone();
+        async move { sqlx::query(&sql).execute(&a).await.expect("rename") }
+    };
+
+    rename("content_hash", "content_hash_moved").await;
+    let (n, v) = bearer(h1.agent);
+    let r = srv.get("/api/v1/eln/syntheses").add_header(n, v).await;
+    assert_eq!(
+        r.status_code(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r.text()
+    );
+    let over_mcp = client
+        .call_tool("list_syntheses", json!({}))
+        .await
+        .body
+        .expect("a JSON-RPC body");
+    assert_eq!(over_mcp["error"]["code"], json!(-32603), "{over_mcp}");
+    for said in [r.text(), over_mcp.to_string()] {
+        assert!(said.contains("try again later"), "{said}");
+        for leak in ["content_hash", "does not exist", "42703"] {
+            assert!(!said.contains(leak), "{leak:?} leaked: {said}");
+        }
+    }
+
+    rename("content_hash_moved", "content_hash").await;
+    let (n, v) = bearer(h1.agent);
+    let r = srv.get("/api/v1/eln/syntheses").add_header(n, v).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
 }
 
 /// T-A7 (REST and MCP): a principal that may write NO group gets 403 on every
