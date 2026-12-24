@@ -10,7 +10,8 @@ SET LOCAL lock_timeout = '5s';
 --      other. A version of a `group` protocol is stored as `group`, whatever
 --      the insert asked, and one that names another group is refused (42501);
 --   2. episcience_maint_sweep_narrowed() also narrows a public version of a
---      `group` protocol, along the whole chain of versions, one audit row each;
+--      `group` protocol, the whole chain of versions in one pass, each in its
+--      own group with one audit row;
 --      episcience_maint_unpublishable_public() lists one it could not narrow;
 --   3. episcience_derived_pair_mismatches() reports a public version of a
 --      `group` protocol, so `episcience-migrate verify` names it.
@@ -240,13 +241,23 @@ BEGIN
                         jsonb_build_object('sample_id', v_id, 'sqlstate', v_state, 'error', v_error));
             END;
         END LOOP;
+        -- The whole chain in one pass, each version after the one it
+        -- supersedes. The walk ends on a cycle too: a version supersedes one
+        -- protocol, so a cycle is entered only at its `group` row and the walk
+        -- ends when it is back there.
         FOR v_id IN
-            SELECT x.id FROM protocols x
-              JOIN protocols p ON p.id = x.supersedes
-             WHERE x.visibility = 'public'
-               AND p.visibility <> 'public'
-               AND NOT (x.id = ANY (v_blocked_protocols))
-             ORDER BY x.id
+            WITH RECURSIVE v (id, depth) AS (
+                SELECT x.id, 1 FROM protocols x
+                  JOIN protocols p ON p.id = x.supersedes
+                 WHERE x.visibility = 'public'
+                   AND p.visibility <> 'public'
+                   AND NOT (x.id = ANY (v_blocked_protocols))
+                UNION ALL
+                SELECT x.id, v.depth + 1 FROM protocols x
+                  JOIN v ON x.supersedes = v.id
+                 WHERE x.visibility = 'public'
+            )
+            SELECT v.id FROM v ORDER BY v.depth, v.id
         LOOP
             BEGIN
                 UPDATE protocols x
