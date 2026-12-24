@@ -5,7 +5,9 @@ use epigraph_crypto::ContentHasher;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::auth::tenancy::{bound_identity, observation_decl, root_ownership, RequestedVisibility};
+use crate::auth::tenancy::{
+    bound_identity, is_writable_team, observation_decl, root_ownership, RequestedVisibility,
+};
 use crate::config::SIGNING_KEY_MISSING;
 use crate::errors::ApiError;
 use crate::middleware::{AuthContext, CallerViewer};
@@ -36,8 +38,9 @@ pub struct CreateSampleRequest {
     #[serde(default)]
     pub properties: serde_json::Value,
     /// The owning group (a group the caller may write); default: the caller's
-    /// default group. A child of a `group` sample is owned by the parent's
-    /// group regardless.
+    /// default group, or for a `public` child of a team's `public` sample that
+    /// team, when the caller may write in it. A child of a `group` sample is
+    /// owned by the parent's group regardless.
     #[serde(default)]
     pub owner_group_id: Option<Uuid>,
     /// `public` (default) or `group`.
@@ -76,10 +79,20 @@ async fn create_sample(
     let owner = match req.parent_sample_id {
         // A child of a GROUP sample stays in the parent's group: the caller
         // must be able to write it, and may not name another (the database
-        // refuses the same). A public parent does not constrain the child.
+        // refuses the same). A public parent does not constrain the child: a
+        // public child whose request names no group belongs to the parent's
+        // team when the caller may write in that team, and any other child is
+        // owned like a root.
         Some(parent_id) => {
             let parent = SampleRepository::get_readable(&mut *tx, parent_id, &viewer).await?;
             match (parent.visibility, parent.owner_group_id) {
+                (Some(Visibility::Public), Some(g))
+                    if req.owner_group_id.is_none()
+                        && visibility == Visibility::Public
+                        && is_writable_team(&mut tx, &viewer, g).await? =>
+                {
+                    Ownership::new(g, Visibility::Public)
+                }
                 (Some(Visibility::Public), _) => {
                     root_ownership(&mut tx, &viewer, req.owner_group_id, visibility).await?
                 }

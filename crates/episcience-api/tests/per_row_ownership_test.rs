@@ -1094,3 +1094,114 @@ async fn rest_upload_declared_hash_and_cap_refuse_without_residue() {
     assert_eq!(blob_dir_files(blobs.path()), vec![expect.clone()]);
     assert_eq!(std::fs::read(expect).unwrap(), payload);
 }
+
+/// A public child of a team's public sample belongs to the team when the
+/// request names no group and the caller may write in the team; the caller
+/// stays its preparer. A named group is kept, a `group` child stays in the
+/// caller's default group (the team must not gain a row its author kept from
+/// it), and a reader, an outsider, and a writer in the PERSONAL group that
+/// owns the parent keep their own default group.
+///
+/// Kills: the caller's default group for a team's writer; the team put over a
+/// named group; a `group` child shown to the team; the team for a caller who
+/// may not write in it; somebody's personal group treated as a team.
+#[tokio::test]
+async fn a_public_child_of_a_teams_public_sample_belongs_to_the_team() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let lead = testdb::principal(&pool, "child-lead").await;
+    let writer = seed_agent(&pool).await;
+    let reader = seed_agent(&pool).await;
+    let outsider = seed_agent(&pool).await;
+    let team = testdb::team_group(&pool, &lead, &[(writer, "writer"), (reader, "reader")]).await;
+    sqlx::query(
+        "INSERT INTO public.group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, '\\x00'::bytea, 0, 'writer')",
+    )
+    .bind(lead.personal_group)
+    .bind(writer)
+    .execute(&pool)
+    .await
+    .expect("the writer also writes in the lead's personal group");
+    let personal_parent = seed_sample(&pool, lead.agent).await;
+
+    // The parent itself goes through the route, which takes a named group.
+    let create = |caller: Uuid, extra: serde_json::Value| {
+        let (n, v) = bearer(&mint_test_jwt(caller));
+        let mut body = json!({
+            "name": format!("child-{}", Uuid::now_v7()), "sample_type": "biological",
+        });
+        for (k, val) in extra.as_object().expect("an object") {
+            body[k] = val.clone();
+        }
+        let req = server
+            .post("/api/v1/eln/samples")
+            .add_header(n, v)
+            .json(&body);
+        async move {
+            let resp = req.await;
+            assert_eq!(resp.status_code(), StatusCode::OK, "{}", resp.text());
+            let body: serde_json::Value = resp.json();
+            body["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+        }
+    };
+    let team_parent = create(lead.agent, json!({"owner_group_id": team})).await;
+
+    let own = |agent| testdb::personal_group_of(&pool, agent);
+    let writers = own(writer).await;
+    for (who, caller, body, owner, visibility) in [
+        (
+            "a team writer",
+            writer,
+            json!({"parent_sample_id": team_parent}),
+            team,
+            "public",
+        ),
+        (
+            "a team writer naming a group",
+            writer,
+            json!({"parent_sample_id": team_parent, "owner_group_id": writers}),
+            writers,
+            "public",
+        ),
+        (
+            "a team writer asking for a group child",
+            writer,
+            json!({"parent_sample_id": team_parent, "visibility": "group"}),
+            writers,
+            "group",
+        ),
+        (
+            "a team reader",
+            reader,
+            json!({"parent_sample_id": team_parent}),
+            own(reader).await,
+            "public",
+        ),
+        (
+            "an outsider",
+            outsider,
+            json!({"parent_sample_id": team_parent}),
+            own(outsider).await,
+            "public",
+        ),
+        (
+            "a writer in the owner's personal group",
+            writer,
+            json!({"parent_sample_id": personal_parent}),
+            writers,
+            "public",
+        ),
+    ] {
+        let child = create(caller, body).await;
+        let row: (Uuid, String, Uuid) = sqlx::query_as(
+            "SELECT owner_group_id, visibility::text, prepared_by FROM samples WHERE id = $1",
+        )
+        .bind(child)
+        .fetch_one(&pool)
+        .await
+        .expect("the child sample");
+        assert_eq!(row, (owner, visibility.to_string(), caller), "{who}");
+    }
+}

@@ -242,7 +242,7 @@ pub async fn narrow_for_prerequisites(
 /// Whether the caller may write `group` and it is a TEAM group, not somebody's
 /// personal group. Row security shows the caller only groups it belongs to, so
 /// the writable set is asked first.
-async fn is_writable_team(
+pub async fn is_writable_team(
     conn: &mut PgConnection,
     viewer: &Viewer,
     group: Uuid,
