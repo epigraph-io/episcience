@@ -131,7 +131,7 @@ pub async fn stage6_plan_edges_conn(
     // claims this attempt no longer cites.
     SynthesisProvoEdgesRepository::replace_unwritten(&mut *conn, synthesis_id, &edges)
         .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))?;
+        .map_err(|e| stage_error(&e))?;
     Ok(())
 }
 
@@ -230,9 +230,7 @@ pub async fn is_publishable<'e, E>(executor: E, id: Uuid) -> Result<bool, Synthe
 where
     E: sqlx::PgExecutor<'e>,
 {
-    publishable(executor, id)
-        .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))
+    publishable(executor, id).await.map_err(|e| stage_error(&e))
 }
 
 /// [`is_publishable`] with the database's own error.
@@ -277,6 +275,37 @@ pub fn is_provo_edge_shape(predicate: &str, target_kind: &str) -> bool {
         .any(|(p, k)| *p == predicate && *k == target_kind)
 }
 
+/// Whether `e` is the database refusing a write to the session's principal: row
+/// security or a row guard, SQLSTATE 42501. A missing grant has the same
+/// SQLSTATE and is a fault of the deployment, so it is not one.
+#[must_use]
+pub fn is_write_refusal(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(e) = next {
+        if let Some(sqlx::Error::Database(d)) = e.downcast_ref::<sqlx::Error>() {
+            return d.code().as_deref() == Some("42501")
+                && !d.message().starts_with("permission denied for ");
+        }
+        next = match e.downcast_ref::<crate::errors::DbError>() {
+            // Not a `source()` of the EpiScience error.
+            Some(crate::errors::DbError::Kernel(k)) => Some(k),
+            _ => e.source(),
+        };
+    }
+    false
+}
+
+/// A failed write or read of the publish stage: a refusal of the principal
+/// ([`is_write_refusal`]) or a database failure.
+#[must_use]
+pub fn stage_error(e: &(dyn std::error::Error + 'static)) -> SynthesisError {
+    if is_write_refusal(e) {
+        SynthesisError::WriteRefused(e.to_string())
+    } else {
+        SynthesisError::Db(e.to_string())
+    }
+}
+
 /// What an in-process stage-6 write did. The caller COMMITS its transaction
 /// in every case (the written edges, their events and a failed row's attempt
 /// counter are all meant to persist), then treats `failure` as the stage's
@@ -294,9 +323,23 @@ pub struct EdgeWriteOutcome {
     /// The first failure, if any; the row carries it in `last_error` and one
     /// more `attempt_count`, and the remaining rows were not attempted.
     pub failure: Option<String>,
+    /// The failure is the database refusing the write to this principal
+    /// ([`is_write_refusal`]).
+    pub refused: bool,
 }
 
 impl EdgeWriteOutcome {
+    /// [`Self::failure`] as the stage's error, if there is one.
+    #[must_use]
+    pub fn error(&self) -> Option<SynthesisError> {
+        let text = self.failure.clone()?;
+        Some(if self.refused {
+            SynthesisError::WriteRefused(text)
+        } else {
+            SynthesisError::EdgeWrite(text)
+        })
+    }
+
     /// Log the rows this call deferred as `private`, if any (backlog
     /// 28a94e93). Deferral is by design (E1-D10: a synthesis' PROV edges are
     /// written only once it is public and publishable), but it must not be
@@ -351,7 +394,7 @@ pub async fn stage6_write_edges_conn(
     let discarded =
         SynthesisProvoEdgesRepository::discard_uncited_unwritten(&mut *conn, synthesis_id)
             .await
-            .map_err(|e| SynthesisError::Db(e.to_string()))?;
+            .map_err(|e| stage_error(&e))?;
     let mut outcome = EdgeWriteOutcome {
         discarded,
         ..EdgeWriteOutcome::default()
@@ -360,12 +403,12 @@ pub async fn stage6_write_edges_conn(
         outcome.deferred =
             SynthesisProvoEdgesRepository::defer_unwritten(&mut *conn, synthesis_id, "private")
                 .await
-                .map_err(|e| SynthesisError::Db(e.to_string()))?;
+                .map_err(|e| stage_error(&e))?;
         return Ok(outcome);
     }
     let pending = SynthesisProvoEdgesRepository::list_pending(&mut *conn, synthesis_id)
         .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))?;
+        .map_err(|e| stage_error(&e))?;
     for edge in pending {
         let written: Result<Uuid, String> =
             if !is_provo_edge_shape(&edge.predicate, &edge.target_kind) {
@@ -374,10 +417,7 @@ pub async fn stage6_write_edges_conn(
                     edge.predicate, edge.target_kind
                 ))
             } else {
-                let mut sp = conn
-                    .begin()
-                    .await
-                    .map_err(|e| SynthesisError::Db(e.to_string()))?;
+                let mut sp = conn.begin().await.map_err(|e| stage_error(&e))?;
                 match epigraph_db::EdgeRepository::create(
                     &mut *sp,
                     synthesis_id,
@@ -392,15 +432,12 @@ pub async fn stage6_write_edges_conn(
                 .await
                 {
                     Ok(id) => {
-                        sp.commit()
-                            .await
-                            .map_err(|e| SynthesisError::Db(e.to_string()))?;
+                        sp.commit().await.map_err(|e| stage_error(&e))?;
                         Ok(id)
                     }
                     Err(e) => {
-                        sp.rollback()
-                            .await
-                            .map_err(|re| SynthesisError::Db(re.to_string()))?;
+                        outcome.refused = is_write_refusal(&e);
+                        sp.rollback().await.map_err(|e| stage_error(&e))?;
                         Err(e.to_string())
                     }
                 }
@@ -416,7 +453,7 @@ pub async fn stage6_write_edges_conn(
                     edge_id,
                 )
                 .await
-                .map_err(|e| SynthesisError::Db(e.to_string()))?;
+                .map_err(|e| stage_error(&e))?;
                 epigraph_db::EventRepository::publish_or_log_conn(
                     &mut *conn,
                     "edge.added",
@@ -443,7 +480,7 @@ pub async fn stage6_write_edges_conn(
                     &msg,
                 )
                 .await
-                .map_err(|e| SynthesisError::Db(e.to_string()))?;
+                .map_err(|e| stage_error(&e))?;
                 outcome.failure = Some(msg);
                 return Ok(outcome);
             }
@@ -451,7 +488,7 @@ pub async fn stage6_write_edges_conn(
     }
     let remaining = SynthesisProvoEdgesRepository::count_pending(&mut *conn, synthesis_id)
         .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))?;
+        .map_err(|e| stage_error(&e))?;
     if remaining > 0 {
         outcome.failure = Some(format!("{remaining} edges still pending after write loop"));
     }
@@ -542,7 +579,7 @@ pub async fn stage6_mark_complete_conn(
 ) -> Result<(), SynthesisError> {
     let pending = SynthesisProvoEdgesRepository::count_pending(&mut *conn, synthesis_id)
         .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))?;
+        .map_err(|e| stage_error(&e))?;
     if pending > 0 {
         return Err(SynthesisError::EdgeWrite(format!(
             "cannot mark complete: {pending} edges pending"
@@ -550,7 +587,7 @@ pub async fn stage6_mark_complete_conn(
     }
     SynthesisRepository::save_narrative(&mut *conn, synthesis_id, narrative, content_hash)
         .await
-        .map_err(|e| SynthesisError::Db(e.to_string()))?;
+        .map_err(|e| stage_error(&e))?;
     Ok(())
 }
 

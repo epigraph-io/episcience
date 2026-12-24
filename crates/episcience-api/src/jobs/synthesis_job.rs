@@ -468,7 +468,7 @@ impl SynthesisJobHandler {
             };
         }
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
-        let failure_reason = e.to_string();
+        let failure_reason = e.recorded_reason();
         let job_err = synth_err_to_job_err(e);
         let written = async {
             let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
@@ -497,7 +497,7 @@ impl SynthesisJobHandler {
             tracing::warn!(
                 %synthesis_id,
                 error = %db_e,
-                "failed to record the failed attempt; original error: {failure_reason}"
+                "failed to record the failed attempt: {failure_reason}"
             );
         }
         RunError::Failed(job_err)
@@ -757,6 +757,9 @@ pub async fn check_public_workflow(
 /// worker retries. Validation / hallucination / anchor-violation failures are
 /// also reported as `ProcessingFailed` for now; they may be classified
 /// permanent once we have observed which retries are useful in production.
+///
+/// The message is stored as the job's `last_error`, so it is the error's
+/// [`SynthesisError::recorded_reason`].
 fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
         SynthesisError::Refused(_)
@@ -764,10 +767,10 @@ fn synth_err_to_job_err(e: SynthesisError) -> JobError {
         | SynthesisError::CostBudgetExceeded { .. }
         | SynthesisError::BudgetTooSmall { .. }
         | SynthesisError::InvalidRequest(_) => JobError::PermanentFailure {
-            message: e.to_string(),
+            message: e.recorded_reason(),
         },
         e => JobError::ProcessingFailed {
-            message: e.to_string(),
+            message: e.recorded_reason(),
         },
     }
 }
@@ -1392,7 +1395,7 @@ impl SynthesisJobHandler {
                 "narrative_head",
             )
             .await
-            .map_err(db_err)?;
+            .map_err(|e| StageError::Synth(publish::stage_error(&e)))?;
             tx.commit().await.map_err(db_err)?;
         }
 
@@ -1413,9 +1416,9 @@ impl SynthesisJobHandler {
             let mut tx = begin_live(session, synthesis_id).await?;
             let written =
                 publish::stage6_write_edges_conn(&mut tx, synthesis_id, Some(acting)).await?;
-            if let Some(f) = written.failure {
+            if let Some(e) = written.error() {
                 tx.commit().await.map_err(db_err)?;
-                return Err(StageError::Synth(SynthesisError::EdgeWrite(f)));
+                return Err(StageError::Synth(e));
             }
             publish::stage6_mark_complete_conn(&mut tx, synthesis_id, &narrative, &content_hash)
                 .await?;

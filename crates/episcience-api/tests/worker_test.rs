@@ -2932,6 +2932,68 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
     );
 }
 
+/// The reasons a last attempt that fails at publishing records on the
+/// synthesis, on its job and in `synthesis.failed`, when the database refuses
+/// the kernel edge or the completion to the principal (write access that
+/// changed while the job ran; SQLSTATE 42501) or fails at the completion. The
+/// refusals are made real on this clone only. Kills: the database's own words
+/// in any of the three, a refusal recorded like any other failure (the
+/// SQLSTATE lost on either path), and a failure recorded as a refusal.
+#[tokio::test]
+async fn a_publish_the_database_stops_records_a_fixed_reason() {
+    use episcience_core::synthesis::errors::{REASON_DATABASE, REASON_WRITE_REFUSED};
+    const COMPLETION: &str = "CREATE FUNCTION public.fixture_stop() RETURNS trigger
+        LANGUAGE plpgsql AS $$ BEGIN
+            RAISE EXCEPTION 'PLANTED text' USING ERRCODE = '<code>';
+        END $$;
+        CREATE TRIGGER fixture_stop BEFORE UPDATE ON public.syntheses FOR EACH ROW
+            WHEN (NEW.status = 'complete') EXECUTE FUNCTION public.fixture_stop();";
+    for (stop, reason) in [
+        (
+            "CREATE POLICY \"PLANTED\" ON public.edges AS RESTRICTIVE FOR INSERT
+                WITH CHECK (source_type <> 'synthesis')"
+                .to_string(),
+            REASON_WRITE_REFUSED,
+        ),
+        (COMPLETION.replace("<code>", "42501"), REASON_WRITE_REFUSED),
+        (COMPLETION.replace("<code>", "XX000"), REASON_DATABASE),
+    ] {
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        sqlx::raw_sql(&stop).execute(a).await.expect("plant");
+        let w = worker(&db, valid_llm(&db, s)).await;
+        let of_the_job = format!("job processing failed: {reason}");
+        assert_eq!(
+            w.run_once().await.unwrap(),
+            JobOutcome::Failed {
+                job: s,
+                reason: of_the_job.clone()
+            },
+            "{stop}"
+        );
+        assert_eq!(job(a, s).await.1, Some(of_the_job), "{stop}");
+        let (row, event): (String, String) = sqlx::query_as(
+            "SELECT s.failure_reason, e.payload->>'failure_reason'
+               FROM syntheses s JOIN events e
+                 ON e.event_type = 'synthesis.failed'
+                AND e.payload->>'synthesis_id' = s.id::text
+              WHERE s.id = $1",
+        )
+        .bind(s)
+        .fetch_one(a)
+        .await
+        .expect("one failed row and one event");
+        assert_eq!([row, event], [reason, reason], "{stop}");
+    }
+}
+
 /// The workflow check refuses only what publishing would: a public synthesis
 /// naming a public workflow, or one of a group its principal writes to,
 /// publishes its edge to it, and a group synthesis (whose edges are deferred)
@@ -3869,7 +3931,14 @@ async fn a_run_blocked_on_a_locked_synthesis_gives_the_queue_back() {
     match ran {
         JobOutcome::Retried { job, reason } => {
             assert_eq!(job, s);
-            assert!(reason.contains("lock timeout"), "{reason}");
+            // The lock timeout's own words go to the log only.
+            assert_eq!(
+                reason,
+                format!(
+                    "job processing failed: {}",
+                    episcience_core::synthesis::errors::REASON_DATABASE
+                )
+            );
         }
         o => panic!("expected a retry, got {o:?}"),
     }
