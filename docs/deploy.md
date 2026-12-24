@@ -229,7 +229,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
 env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
-# `episcience-maint tick` between the two (see "The parent locks (5050)"). One `run` applies every pending version.
+# `episcience-maint tick` between the two (see "The parent locks (5050)"). 5051 needs neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -519,6 +519,19 @@ episcience-migrate recompute-embeddings --apply   # one embedder call per comple
 
 It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
 a real model's name before this version may be a mock one (both had the same name), so recompute them all.
+
+## The attach locks (5051)
+
+```sh
+episcience-migrate run      # 5051: an attach locks a parent of another group, through a definer
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version. `run` refuses while `epigraph_maintenance` has no UPDATE on `public.claims` (the kernel grants it); if
+the kernel ever revokes it, every attach to a claim is refused until it is granted again. While an
+attach is open, a write of the claim it names waits for it, and the reverse. Rollback, on an explicit decision
+only: `docs/runbooks/5051-undo.sql`, the step before `5050-undo.sql`; then use a pre-5051 `episcience-migrate`.
 
 ## The parent locks (5050)
 

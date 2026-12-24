@@ -50,6 +50,8 @@
 #   as well.
 #   5050: the lock removed from each insert guard that copies a pair; the
 #   sweep skipping derived rows.
+#   5051: the lock on a parent of another group removed from each guard; the
+#   lock helper exclusive, or answering for rows the caller cannot read.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -236,6 +238,13 @@ a root insert reads its parent unlocked|DO $m$ DECLARE d text; m text; BEGIN SEL
 a synthesis child reads its parent unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_inherit_from_synthesis()'::regprocedure) INTO d; m := replace(d, ' FOR SHARE', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 a sample claim reads its sample unlocked|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_inherit_from_sample()'::regprocedure) INTO d; m := replace(d, ' FOR SHARE', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the sweep skips derived rows|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := replace(d, 'AND m.n_public > 0', 'AND false'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a refinement does not lock another group's parent|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''synthesis'', NEW.parent_synthesis_id);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a child sample does not lock another group's parent|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''sample'', NEW.parent_sample_id);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+an attach does not lock its claim|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_claim_attach_guard()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''claim'', NEW.claim_id);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a file's link does not lock its claim|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_blob_claim_guard()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''claim'', NEW.claim_id);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the lock helper excludes other attaches|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, 'FOR SHARE', 'FOR NO KEY UPDATE'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the lock helper locks rows the caller cannot read|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, '(v_all OR ', '(true OR '); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the lock helper accepts its own maintenance bypass|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, 'public.epigraph_bypass()', 'public.epigraph_definer_bypass()'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EOF
 )
 
