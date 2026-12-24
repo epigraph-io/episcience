@@ -13,6 +13,7 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::pdf_text::{wrap, Font, Fonts};
 use crate::state::ElnState;
+use episcience_db::errors::DbError;
 
 #[derive(Deserialize)]
 pub struct ExportParams {
@@ -211,10 +212,7 @@ async fn export_notebook_pdf(
     if let Some(groups) = viewer.group_bind() {
         q = q.bind(groups);
     }
-    let rows = q
-        .fetch_all(&mut *conn)
-        .await
-        .map_err(|e| ApiError::Internal(format!("query failed: {e}")))?;
+    let rows = q.fetch_all(&mut *conn).await.map_err(DbError::from)?;
     drop(conn);
     if rows.len() > EXPORT_MAX_ROWS {
         return Err(ApiError::Validation(format!(

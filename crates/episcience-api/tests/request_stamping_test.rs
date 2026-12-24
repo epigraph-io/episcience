@@ -291,6 +291,113 @@ async fn a_schema_being_changed_is_a_retryable_answer_in_fixed_words() {
     assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
 }
 
+/// The same answer from every statement a REST handler runs itself, not only
+/// from the repositories: each case renames what one statement reads, sends the
+/// request that runs it, and puts the name back. The control is the same
+/// request on the restored schema, which is served. Kills: a handler that
+/// makes its own `Internal` of a database error.
+#[tokio::test]
+async fn a_schema_being_changed_is_retryable_in_every_handlers_own_statement() {
+    let db = TestDb::fresh().await;
+    let a = db.admin.clone();
+    let (srv, _) = rest(&a).await;
+    let h1 = principal(&a, "h1").await;
+    let synthesis = testdb::pending_synthesis(&a, &h1, episcience_core::Visibility::Public).await;
+    let workflow = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, visibility, owner_group_id) \
+         VALUES ($1, 'wf', 'a goal', 'public', $2)",
+    )
+    .bind(workflow)
+    .bind(h1.personal_group)
+    .execute(&a)
+    .await
+    .expect("a public workflow");
+    let base = "/api/v1/eln";
+    let run = json!({"workflow_id": workflow, "canonical_name": "a run",
+                     "started_at": "2026-01-02T03:04:05Z"});
+    let column = |table: &str, name: &str| {
+        let sql = |from: &str, to: &str| {
+            format!("ALTER TABLE public.{table} RENAME COLUMN {from} TO {to}")
+        };
+        let moved = format!("{name}_moved");
+        (sql(name, &moved), sql(&moved, name))
+    };
+    let function = (
+        "ALTER FUNCTION public.epigraph_require_bound_author(uuid) RENAME TO bound_moved".into(),
+        "ALTER FUNCTION public.bound_moved(uuid) RENAME TO epigraph_require_bound_author".into(),
+    );
+    let cases = [
+        (
+            "the caller's default group",
+            function,
+            format!("{base}/syntheses"),
+            Some(json!({"query": "q"})),
+        ),
+        (
+            "the workflow of a public synthesis",
+            column("workflows", "visibility"),
+            format!("{base}/syntheses"),
+            Some(json!({"query": "q", "visibility": "public", "workflow_run_id": workflow})),
+        ),
+        (
+            "the parent's skill",
+            column("syntheses", "skill_name"),
+            format!("{base}/syntheses/{synthesis}/refine"),
+            Some(json!({})),
+        ),
+        (
+            "the snapshot",
+            column("syntheses", "subgraph_snapshot"),
+            format!("{base}/syntheses/{synthesis}/snapshot"),
+            None,
+        ),
+        (
+            "the export",
+            column("claims", "labels"),
+            format!("{base}/export/notebook.pdf?from=2026-01-01&to=2026-01-02"),
+            None,
+        ),
+        (
+            "a run's look-up",
+            column("samples", "name"),
+            format!("{base}/workflow_runs"),
+            Some(run.clone()),
+        ),
+        (
+            "a run's insert",
+            column("samples", "hazard_info"),
+            format!("{base}/workflow_runs"),
+            Some(run),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, (change, restore), path, body) in cases {
+        let send = || async {
+            let (n, v) = bearer(h1.agent);
+            let r = match &body {
+                Some(body) => srv.post(&path).json(body),
+                None => srv.get(&path),
+            }
+            .add_header(n, v)
+            .await;
+            let status = r.status_code();
+            let said = String::from_utf8_lossy(r.as_bytes()).into_owned();
+            (status, said.chars().take(300).collect::<String>())
+        };
+        sqlx::query(&change).execute(&a).await.expect("change");
+        let (status, said) = send().await;
+        sqlx::query(&restore).execute(&a).await.expect("restore");
+        let told = said.contains("does not exist") || said.contains("_moved");
+        if status != StatusCode::SERVICE_UNAVAILABLE || told || !said.contains("try again later") {
+            wrong.push(format!("{what}: {status} {said}"));
+        }
+        let (status, said) = send().await;
+        assert!(status.is_success(), "{what}, restored: {status} {said}");
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// T-A7 (REST and MCP): a principal that may write NO group gets 403 on every
 /// write before anything is written, and reads public rows only. Kills: the
 /// writable check removed from `write_as` (the create would reach the
