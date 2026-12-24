@@ -528,10 +528,12 @@ episcience-migrate verify   # must exit 0
 ```
 
 No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
-the version. `run` refuses while `epigraph_maintenance` has no UPDATE on `public.claims` (the kernel grants it); if
+the version. The new server and MCP call the lock helper when they attach figures, so 5051 goes in before them.
+`run` refuses while `epigraph_maintenance` has no UPDATE on `public.claims` (the kernel grants it); if
 the kernel ever revokes it, every attach to a claim is refused until it is granted again. While an
 attach is open, a write of the claim it names waits for it, and the reverse. Rollback, on an explicit decision
-only: `docs/runbooks/5051-undo.sql`, the step before `5050-undo.sql`; then use a pre-5051 `episcience-migrate`.
+only: the previous server and MCP first, then `docs/runbooks/5051-undo.sql`, the step before `5050-undo.sql`; then use
+a pre-5051 `episcience-migrate`.
 
 ## The parent locks (5050)
 

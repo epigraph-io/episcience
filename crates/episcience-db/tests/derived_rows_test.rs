@@ -10,8 +10,10 @@ mod support;
 
 use epigraph_core::TenancyDecl;
 use episcience_core::Visibility;
+use episcience_db::errors::DbError;
 use episcience_db::ledger;
 use episcience_db::tenancy::EpiscienceDb;
+use episcience_db::SynthesisMembershipRepository;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
@@ -538,6 +540,56 @@ async fn two_attaches_to_one_claim_do_not_wait_for_each_other() {
         sample(a, &w.who, "public").await,
     );
     assert!(!overlap(&w, &claim_of(s1, c).insert, &claim_of(s2, c).insert).await);
+}
+
+/// A synthesis' members are stored while another transaction writes two of its
+/// claims in claim id order: given in the other order, the members still take
+/// the lower claim first, and both finish. Kills: members inserted in the
+/// caller's order.
+#[tokio::test]
+async fn members_are_inserted_in_claim_id_order() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let y = pending_synthesis(a, &w.who, Visibility::Public).await;
+    let mut claims = [public_claim(a, &w.who).await, public_claim(a, &w.who).await];
+    claims.sort_unstable();
+    let [low, high] = claims;
+    const WRITE: &str = "UPDATE claims SET visibility = 'group' WHERE id = $1";
+
+    let mut other = a.begin().await.unwrap();
+    sqlx::query(WRITE)
+        .bind(low)
+        .execute(&mut *other)
+        .await
+        .expect("the first claim");
+    let v = viewer_of(a, w.who.agent).await;
+    let store = async {
+        let mut tx = w.app.write_as(&v).await.expect("write_as");
+        SynthesisMembershipRepository::replace_for_synthesis(&mut tx, y, &[high, low]).await?;
+        tx.commit().await.expect("commit");
+        Ok::<(), DbError>(())
+    };
+    tokio::pin!(store);
+    // Longer than `deadlock_timeout` (1 s), so another order fails every time.
+    let early = tokio::time::timeout(Duration::from_secs(3), &mut store).await;
+    assert!(early.is_err(), "the members did not wait: {early:?}");
+    sqlx::query(WRITE)
+        .bind(high)
+        .execute(&mut *other)
+        .await
+        .expect("the other writer takes the second claim");
+    other.commit().await.expect("the other writer commits");
+    store.await.expect("the members are stored");
+
+    let members: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT claim_id, visibility FROM synthesis_claim_membership \
+          WHERE synthesis_id = $1 ORDER BY claim_id",
+    )
+    .bind(y)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(members, claims.map(|c| (c, "group".to_string())));
 }
 
 /// `episcience_lock_readable` answers the same for a row the caller cannot read

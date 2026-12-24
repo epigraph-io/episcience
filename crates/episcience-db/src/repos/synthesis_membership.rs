@@ -7,7 +7,9 @@ pub struct SynthesisMembershipRepository;
 
 impl SynthesisMembershipRepository {
     /// Replaces the full membership set for a synthesis in a single transaction.
-    /// Deletes existing rows, then bulk-inserts the new claim_ids.
+    /// Deletes existing rows, then inserts the new claim_ids in claim id order
+    /// (each insert locks its claim, 5051: every transaction that locks several
+    /// claims takes them in that order, so none waits in a circle).
     ///
     /// The claim-attach rule (5035's `tenancy_20_claim_guard`, applied here
     /// as well so that it holds before that guard exists, in the deploy
@@ -47,8 +49,10 @@ impl SynthesisMembershipRepository {
             .execute(&mut *conn)
             .await?;
 
-        // Insert new members
-        for &claim_id in claim_ids {
+        // Insert new members, in claim id order
+        let mut members = claim_ids.to_vec();
+        members.sort_unstable();
+        for claim_id in members {
             sqlx::query(
                 "INSERT INTO synthesis_claim_membership (synthesis_id, claim_id)
                  VALUES ($1, $2)

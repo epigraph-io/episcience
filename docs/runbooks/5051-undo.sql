@@ -8,7 +8,9 @@
 --
 --   psql -X -v ON_ERROR_STOP=1 --single-transaction -f docs/runbooks/5051-undo.sql
 --
--- PRECONDITION: none for the running services, which call nothing 5051 added.
+-- PRECONDITION: the running server and MCP are of a version that does not call
+-- the helper: a later one locks the claims of a figure through it
+-- (`figures.rs::link_all`) and answers "try again later" without it.
 -- Afterwards only a pre-5051 `episcience-migrate verify` passes.
 --
 -- No row changes. It deletes the 5051 ledger row, so a later
