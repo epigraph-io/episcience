@@ -591,3 +591,68 @@ async fn concurrent_replays_of_a_workflow_run_insert_one_row() {
     }
     cleanup_agent(&pool, agent).await;
 }
+
+/// Two requests for one run take turns on a lock of the run's key. One that
+/// cannot have it in time is answered 503 "try again later" and stores nothing;
+/// the same request is stored once the lock is free. Kills: the lock left out
+/// (the request is stored beside the holder), a wait that fails answered as a
+/// server fault (500), and the database's own words in the answer.
+#[tokio::test]
+async fn a_run_whose_lock_is_held_is_answered_try_again() {
+    let db = testdb::TestDb::fresh().await;
+    let a = &db.admin;
+    // Of this clone, for the sessions opened from here on: the server's.
+    sqlx::raw_sql(
+        "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET lock_timeout = ''500ms''', \
+             current_database()); END $$",
+    )
+    .execute(a)
+    .await
+    .expect("lock timeout");
+    let agent = seed_agent(a).await;
+    let server = build_test_server(a.clone()).await;
+
+    let workflow_id = Uuid::now_v7();
+    let started_at = "2026-01-02T03:04:05+00:00";
+    let post = || {
+        let (name, value) = bearer(&mint_test_jwt(agent));
+        server
+            .post("/api/v1/eln/workflow_runs")
+            .add_header(name, value)
+            .json(&serde_json::json!({
+                "workflow_id": workflow_id,
+                "canonical_name": "test/held",
+                "started_at": started_at,
+            }))
+    };
+    let stored = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM samples")
+            .fetch_one(a)
+            .await
+            .expect("count")
+    };
+
+    // The route's lock: its class, and the first four bytes of the run's hash.
+    let mut key = b"test/held".to_vec();
+    key.extend_from_slice(workflow_id.as_bytes());
+    key.extend_from_slice(started_at.as_bytes());
+    let hash = epigraph_crypto::ContentHasher::hash(&key);
+    let mut holder = a.begin().await.expect("begin");
+    sqlx::query("SELECT pg_advisory_xact_lock($1, $2)")
+        .bind(0x5746_5255_i32)
+        .bind(i32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]))
+        .execute(&mut *holder)
+        .await
+        .expect("hold the lock");
+
+    let held = post().await;
+    assert_eq!(held.status_code(), 503, "{}", held.text());
+    assert!(held.text().contains("try again later"), "{}", held.text());
+    assert!(!held.text().contains("lock"), "{}", held.text());
+    assert_eq!(stored().await, 0);
+
+    holder.rollback().await.expect("release the lock");
+    let free = post().await;
+    assert_eq!(free.status_code(), 201, "{}", free.text());
+    assert_eq!(stored().await, 1);
+}
