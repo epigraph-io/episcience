@@ -68,6 +68,8 @@ A *sample* is a tracked physical or digital artifact — DNA origami batch, prot
 
 Samples can have parent samples — an aliquot, a derivative, a fraction — via `parent_sample_id`. Migration `5009_samples_parent_restrict.sql` changes the parent FK from `ON DELETE SET NULL` to `ON DELETE RESTRICT`, so you cannot delete a sample that still has children — the lineage is preserved or the deletion fails. (Circular lineage is structurally prevented because the FK requires the parent to exist before the child is inserted; you cannot retroactively cycle the chain without first violating that constraint.) The status check constraint enforces a narrow set; transitions between them are validated server-side by `SampleStatus::can_transition_to`, so the database holds the spelling and the API holds the lifecycle.
 
+A child of a `group` sample stays in the parent's group. A public child of a team's public sample belongs to that team when the caller may write in it, unless the request names another `owner_group_id`; `prepared_by` stays the caller. Any other child is owned like a sample without a parent.
+
 A `POST /api/v1/eln/samples` request, grounded in `CreateSampleRequest`:
 
 ```json

@@ -149,7 +149,7 @@ and bound to the calling principal, never consulted for access.
 
 | Class | Tables | Pair |
 |---|---|---|
-| ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
+| ROOT | `syntheses`, `samples`, `protocols`, `blobs` without a sample | declared by the write (requested group if writable, else the caller's default group); a child of a non-public synthesis / group sample stays in the parent's group (as `group`); a public child of a team's public sample that names no group belongs to that team when the caller may write in it; every new version of a protocol stays in its predecessor's group (as `group` when the predecessor is `group`; another group is 403), enforced by the application only (the protocols supersede trigger fills a missing pair but does not refuse a wrong one) |
 | DERIVED | the six synthesis children, `sample_claims`, `blobs` on a sample, `blob_claims` | always the parent's; follows the parent (propagation). The insert guard reads the parent `FOR SHARE` (5045, 5050), so an insert and a change of the parent wait for each other. A refinement or a child sample may hang under a public row of another group, which row security keeps from such a read; the guard then takes the lock through `episcience_lock_readable` (5051). A refinement is a ROOT: its insert waits for the parent synthesis the same way, but a later narrowing of the parent is not carried to it; the next maintenance sweep (or its next status change) narrows it |
 | CLAIM-ATTACH | membership, `sample_claims`, `blob_claims`, `countersignatures` | the claim must be visible and public or owned by the row's group; a public sample or blob takes public claims only. The guard locks the claim (`episcience_lock_readable`, 5051), so an attach and a change of the claim's pair wait for each other: an attach that comes second is judged by the new pair, one that came first is hidden with its claim and the sweep narrows the row that cites it. A transaction that attaches several claims locks them in claim id order (`SynthesisMembershipRepository::replace_for_synthesis`, `figures.rs::link_all`). That `attach_figure` and its upload take a public claim only from a caller who may write the claim's owner group is a rule of the application (`figures.rs::refuse_another_teams_public_claim`), not of the database |
 | FROZEN | `synthesis_shares`, `episcience_worker_state` | no pair; the share routes answer 410 |
@@ -193,7 +193,11 @@ vocabulary back for the previous binary.
 Countersignatures: `countersigned_by` is the recording principal; `signer_id`
 is proven by an Ed25519 signature that STRICTLY verifies (no small-order key
 or `R`) against the signer's registered signing key (`agents.key_kind =
-'ed25519'`; a `derived` placeholder key has no holder).
+'ed25519'`; a `derived` placeholder key has no holder). A `group` claim's
+countersignature stays in the claim's group. A public claim's is `public`, and
+belongs to the claim's team when the recording principal may write in that
+team; otherwise to that principal's default group. Both columns are recorded
+whoever owns the row.
 
 ## Row security and the definer set (migrations 5036, 5037)
 
