@@ -160,7 +160,8 @@ narrowing sweep and then the blocked-row check: exit 0 when nothing is blocked, 
 could not narrow a row (each named on stderr; each audited as `episcience.maint.sweep_blocked`). Treat exit
 3 as an alert (the unit's `OnFailure=` hook); it repeats every run until an operator remedies the row: for a
 public sample blocked by another owner's public child, a privileged session detaches the child
-(`parent_sample_id = NULL`) or re-owns it; the next tick then narrows the sample.
+(`parent_sample_id = NULL`) or re-owns it; the next tick then narrows the sample. For a protocol version, see
+"The protocol versions (5052)".
 
 ### `episcience-filer` (names only)
 
@@ -546,9 +547,26 @@ episcience-migrate verify   # must exit 0
 ```
 
 No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
-the version. A version the tick cannot narrow is named with exit 3, as a synthesis or a sample is. Rollback, on an
-explicit decision only: `docs/runbooks/5052-undo.sql`, the step before `5051-undo.sql`; then use a pre-5052
-`episcience-migrate`. Rows already narrowed stay narrowed.
+the version.
+
+**Exit 3 naming a `protocol`:** the tick could not narrow that version. The versions after it wait for it and are not
+named. No rule of the data model refuses this change, so something outside the migrations does. As the migration
+owner, read the cause from the last audit row of the version:
+
+```sql
+SELECT created_at, details->>'sqlstate' AS sqlstate, details->>'error' AS error FROM security_events
+ WHERE event_type = 'episcience.maint.sweep_blocked' AND details->>'protocol_id' = '<protocol id>'
+ ORDER BY created_at DESC LIMIT 1;
+```
+
+Remove the cause: end the session that holds the row (55P03, 40P01), restore the grant of `epigraph_maintenance`
+(42501), or repair the trigger or constraint the text names, which was added outside the migrations. The next tick
+then narrows the version and the ones after it, and exits 0. If the version has no such audit row, its predecessor
+changed while the tick ran, and the next tick narrows it. Do not detach or re-own the version: a sample may need that,
+a protocol does not.
+
+Rollback, on an explicit decision only: `docs/runbooks/5052-undo.sql`, the step before `5051-undo.sql`; then use a
+pre-5052 `episcience-migrate`. Rows already narrowed stay narrowed.
 
 ## The attach locks (5051)
 
