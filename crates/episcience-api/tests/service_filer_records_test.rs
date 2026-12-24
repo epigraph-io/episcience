@@ -14,10 +14,11 @@
 //! the checks a deployment has. The token is minted here in the kernel's
 //! shape: this repository runs no token endpoint.
 //!
-//! Also here: the answer to each refusal of the kernel's operator binding.
+//! Also here: who owns an observation of a `public` sample, for the filer and
+//! for writers without its team, and the answer to each refusal of the
+//! kernel's operator binding.
 //!
-//! Not covered here: a run recorded as `public` (this one is kept to the
-//! team), and reporting the workflow outcome, which is a kernel route.
+//! Not covered here: reporting the workflow outcome, which is a kernel route.
 
 #[path = "support/mcp_http.rs"]
 mod mcp_http;
@@ -34,10 +35,11 @@ use axum::http::StatusCode;
 use axum_test::multipart::{MultipartForm, Part};
 use axum_test::{TestResponse, TestServer};
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+use episcience_api::auth::tenancy::observation_decl;
 use episcience_api::errors::{OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED};
 use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
-use episcience_db::RecordSigner;
+use episcience_db::{RecordSigner, SampleRepository};
 use mcp_http::{bearer_auth, start_mcp, McpClient};
 use serde_json::{json, Value};
 use sqlx::PgPool;
@@ -456,12 +458,96 @@ async fn assert_refused(
     assert_eq!(totals(pool).await, before, "a refusal writes nothing");
 }
 
+/// On an armed database the filer observes a PUBLIC run of its team, over
+/// REST and over MCP: the claim and its evidence are public and the team's.
+///
+/// Kills: a public observation owned by the author's default group.
+#[tokio::test]
+async fn an_observation_of_a_teams_public_run_belongs_to_the_team() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "filer-operator").await;
+    let g = team(a, "public target", &h).await;
+    let f = filer(a, &h, g).await;
+    let own = testdb::personal_group_of(a, f.agent).await;
+    arm(a).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let mut open = run(g, "public campaign");
+    open["visibility"] = json!("public");
+    let r = f.post(&srv, "/api/v1/eln/workflow_runs", &open).await;
+    assert_eq!(r.status_code(), StatusCode::CREATED, "{}", r.text());
+    let sample = id(&r.json(), "sample_id");
+    let sql = "SELECT prepared_by, owner_group_id, visibility::text FROM samples WHERE id = $1";
+    assert_eq!(
+        row(a, sql, sample).await,
+        (f.agent, g, "public".to_string()),
+        "CALIBRATION: a public sample of the team"
+    );
+
+    let r = rest_observe(&srv, f.agent, sample, "seen over rest").await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
+    assert_public_observation(a, &r.json(), f.agent, g, own).await;
+
+    let body = mcp_observe(mcp, f.agent, sample, "seen over mcp").await;
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a tool result: {body}"));
+    let recorded: Value = serde_json::from_str(text).expect("the tool's JSON");
+    assert_public_observation(a, &recorded, f.agent, g, own).await;
+}
+
+/// A caller who may not write in the sample's team gives the team no row. Both
+/// surfaces answer as for a missing sample, a reader of the team included, and
+/// the owner rule itself falls back to the caller's default group.
+///
+/// Kills: the team taken as owner without the caller's write access.
+#[tokio::test]
+async fn an_observer_outside_the_samples_team_gives_the_team_no_row() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "team-owner").await;
+    let outsider = principal(a, "outsider").await;
+    let reader = principal(a, "reader").await;
+    let g = testdb::team_group(a, &h, &[(reader.agent, "reader")]).await;
+    let sample = public_sample(a, h.agent, g).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let before = totals(a).await;
+    for p in [outsider, reader] {
+        let r = rest_observe(&srv, p.agent, sample, "from outside").await;
+        assert_eq!(r.status_code(), StatusCode::NOT_FOUND, "{}", r.text());
+        let body = mcp_observe(mcp, p.agent, sample, "from outside").await;
+        assert_eq!(
+            body["error"]["message"],
+            json!(format!("sample {sample} not found")),
+            "{body}"
+        );
+
+        let viewer = testdb::viewer_of(a, p.agent).await;
+        let mut conn = a.acquire().await.expect("a connection");
+        let seen = SampleRepository::get_readable(&mut *conn, sample, &viewer)
+            .await
+            .expect("a public sample is readable");
+        assert_eq!(seen.owner_group_id, Some(g), "CALIBRATION");
+        let decl = observation_decl(&mut conn, &viewer, &seen)
+            .await
+            .unwrap_or_else(|_| panic!("a default declaration"));
+        assert_eq!(decl.visibility_bind(), Some("public"));
+        assert_eq!(decl.owner_group_bind(), Some(p.personal_group));
+    }
+    assert_eq!(totals(a).await, before, "a refusal writes nothing");
+}
+
 /// A PUBLIC sample owned by a PERSONAL group, observed by an agent that may
 /// write in that group: the claim stays the agent's default group's. Once the
 /// binding is armed the kernel refuses that owner, since the agent's operator
 /// does not write it (`OPL02`): 403 with the fixed text on both surfaces.
 ///
-/// Kills: `OperatorScopeRefused` answered as a server failure.
+/// Kills: a personal group taken as the owner like a team, and
+/// `OperatorScopeRefused` answered as a server failure.
 #[tokio::test]
 async fn an_observation_of_a_personal_public_sample_keeps_the_default_owner() {
     let db = TestDb::fresh().await;

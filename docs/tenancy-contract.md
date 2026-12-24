@@ -361,6 +361,13 @@ every write route and MCP write tool goes through the stamped transaction
   observation's `agent_id`) are optional: absent means the caller; present
   and different is 403. A countersignature's `signer_id` is not an identity
   field: it names the key that signed, which may differ from the recorder.
+- **A public observation belongs to the sample's team** when the caller may
+  write in that team: its claim, and the evidence that takes the claim's pair,
+  are `public` and owned by the team. On a public sample of a personal group
+  the caller's default group owns them. A public claim that already states the
+  same text is reused as it is, with the owner it has. The kernel alone picks
+  the owner of the public evidence-to-claim edge: the writer's personal group
+  (its operator's for an operated agent).
 - **An observation's evidence is as private as its sample.** Evidence takes
   its claim's visibility, and an observation's evidence names the sample and
   the observer, so an observation of a `group` sample reuses only a claim of
