@@ -314,8 +314,11 @@ async fn a_schema_being_changed_is_retryable_in_every_handlers_own_statement() {
     .await
     .expect("a public workflow");
     let base = "/api/v1/eln";
-    let run = json!({"workflow_id": workflow, "canonical_name": "a run",
-                     "started_at": "2026-01-02T03:04:05Z"});
+    // Two runs: the second case would only look the first one up again.
+    let run = |name: &str| {
+        json!({"workflow_id": workflow, "canonical_name": name,
+               "started_at": "2026-01-02T03:04:05Z"})
+    };
     let column = |table: &str, name: &str| {
         let sql = |from: &str, to: &str| {
             format!("ALTER TABLE public.{table} RENAME COLUMN {from} TO {to}")
@@ -355,20 +358,20 @@ async fn a_schema_being_changed_is_retryable_in_every_handlers_own_statement() {
         (
             "the export",
             column("claims", "labels"),
-            format!("{base}/export/notebook.pdf?from=2026-01-01&to=2026-01-02"),
+            format!("{base}/export/notebook.pdf"),
             None,
         ),
         (
             "a run's look-up",
             column("samples", "name"),
             format!("{base}/workflow_runs"),
-            Some(run.clone()),
+            Some(run("looked up")),
         ),
         (
             "a run's insert",
             column("samples", "hazard_info"),
             format!("{base}/workflow_runs"),
-            Some(run),
+            Some(run("inserted")),
         ),
     ];
     let mut wrong = Vec::new();
@@ -377,7 +380,11 @@ async fn a_schema_being_changed_is_retryable_in_every_handlers_own_statement() {
             let (n, v) = bearer(h1.agent);
             let r = match &body {
                 Some(body) => srv.post(&path).json(body),
-                None => srv.get(&path),
+                // The dates are the export's; the snapshot takes none.
+                None => srv
+                    .get(&path)
+                    .add_query_param("from", "2026-01-01")
+                    .add_query_param("to", "2026-01-02"),
             }
             .add_header(n, v)
             .await;
