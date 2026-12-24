@@ -371,11 +371,15 @@ pub async fn protocol_ownership(
     root_ownership(conn, viewer, requested_group, visibility).await
 }
 
-/// The pair of a countersignature of a claim with the given pair (brief 7.1):
-/// a PUBLIC claim's attestation is `public`, owned by the writer's default
-/// group; a GROUP claim's attestation is `('group', <the claim's group>)`,
-/// and the writer must be able to write that group (403 otherwise). The
-/// caller has already established that it can read the claim.
+/// The pair of a countersignature of a claim with the given pair. A PUBLIC
+/// claim's attestation is `public`: owned by the claim's team when the caller
+/// may write in that team, and otherwise (a claim owned by a personal group,
+/// or by a team the caller may not write in) by the caller's default group. A
+/// GROUP claim's attestation is `('group', <the claim's group>)`, and the
+/// caller must be able to write that group (403 otherwise). The caller is the
+/// recording principal, not the signer; both stay on the row
+/// (`countersigned_by`, `signer_id`) whoever owns it. The caller has already
+/// established that it can read the claim.
 pub async fn countersign_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -383,6 +387,9 @@ pub async fn countersign_ownership(
     claim_owner: Uuid,
 ) -> Result<Ownership, ApiError> {
     if claim_visibility == "public" {
+        if is_writable_team(conn, viewer, claim_owner).await? {
+            return Ok(Ownership::new(claim_owner, Visibility::Public));
+        }
         return root_ownership(conn, viewer, None, Visibility::Public).await;
     }
     if !viewer.writable_groups().contains(&claim_owner) {

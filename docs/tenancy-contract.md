@@ -193,7 +193,11 @@ vocabulary back for the previous binary.
 Countersignatures: `countersigned_by` is the recording principal; `signer_id`
 is proven by an Ed25519 signature that STRICTLY verifies (no small-order key
 or `R`) against the signer's registered signing key (`agents.key_kind =
-'ed25519'`; a `derived` placeholder key has no holder).
+'ed25519'`; a `derived` placeholder key has no holder). A `group` claim's
+countersignature stays in the claim's group. A public claim's is `public`, and
+belongs to the claim's team when the recording principal may write in that
+team; otherwise to that principal's default group. Both columns are recorded
+whoever owns the row.
 
 ## Row security and the definer set (migrations 5036, 5037)
 

@@ -723,6 +723,134 @@ async fn a_countersignature_records_its_author_and_proves_its_signer() {
     );
 }
 
+/// `(owner_group_id, visibility, countersigned_by, signer_id)` of the claim's
+/// countersignature with this meaning.
+async fn countersignature_row(
+    pool: &PgPool,
+    claim: Uuid,
+    meaning: &str,
+) -> (Uuid, String, Uuid, Uuid) {
+    sqlx::query_as(
+        "SELECT owner_group_id, visibility::text, countersigned_by, signer_id \
+           FROM countersignatures WHERE claim_id = $1 AND signature_meaning = $2",
+    )
+    .bind(claim)
+    .bind(meaning)
+    .fetch_one(pool)
+    .await
+    .expect("one countersignature")
+}
+
+/// `caller` records `signer`'s signature of `claim` over REST (`approved`)
+/// and over MCP (`reviewed`); both rows are public, credit the caller as
+/// recorder and the signer as signer, and belong to `owner`.
+async fn assert_countersignatures_owned_by(
+    pool: &PgPool,
+    (server, mcp): (&TestServer, std::net::SocketAddr),
+    caller: Uuid,
+    (signer, key): (Uuid, &epigraph_crypto::AgentSigner),
+    (claim, content): (Uuid, &str),
+    owner: Uuid,
+) {
+    let body = |meaning: &str| {
+        let sig = key.sign(format!("{claim}|{signer}|{meaning}|{content}").as_bytes());
+        json!({
+            "claim_id": claim, "signer_id": signer, "signature_meaning": meaning,
+            "signature_hex": hex::encode(sig),
+        })
+    };
+    let (n, v) = bearer(&mint_test_jwt(caller));
+    let resp = server
+        .post("/api/v1/eln/countersign")
+        .add_header(n, v)
+        .json(&body("approved"))
+        .await;
+    assert_eq!(resp.status_code(), StatusCode::OK, "{}", resp.text());
+    let mut client = McpClient::new(mcp, Some(mcp_jwt(caller)));
+    assert_eq!(client.initialize().await, reqwest::StatusCode::OK);
+    client
+        .call_tool("countersign", body("reviewed"))
+        .await
+        .result();
+    for meaning in ["approved", "reviewed"] {
+        assert_eq!(
+            countersignature_row(pool, claim, meaning).await,
+            (owner, "public".to_string(), caller, signer),
+            "{meaning}"
+        );
+    }
+}
+
+/// A countersignature of a team's public claim belongs to the team when the
+/// caller may write in it; the caller stays its recorder, and the signer (who
+/// is not a member) its signer. A reader of the team, a principal outside it,
+/// and a writer in the PERSONAL group that owns a public claim keep the
+/// attestation in their own default group. REST and MCP.
+///
+/// Kills: the caller's default group for a team's writer; the team for a
+/// caller who may not write in it; somebody's personal group treated as a
+/// team; write access judged on the signer.
+#[tokio::test]
+async fn a_countersignature_of_a_teams_public_claim_belongs_to_the_team() {
+    let pool = connect().await;
+    let blobs = tempfile::TempDir::new().unwrap();
+    let server = rest_server(pool.clone(), blobs.path()).await;
+    let mcp = start_mcp(
+        pool.clone(),
+        blobs.path().to_path_buf(),
+        bearer_auth(&jwt_secret_bytes()),
+    )
+    .await;
+    let lead = testdb::principal(&pool, "cs-lead").await;
+    let writer = seed_agent(&pool).await;
+    let reader = seed_agent(&pool).await;
+    let outsider = seed_agent(&pool).await;
+    let (signer, key) = signing_agent(&pool).await;
+    let team = testdb::team_group(&pool, &lead, &[(writer, "writer"), (reader, "reader")]).await;
+    sqlx::query(
+        "INSERT INTO public.group_memberships (group_id, agent_id, wrapped_key_share, epoch, role) \
+         VALUES ($1, $2, '\\x00'::bytea, 0, 'writer')",
+    )
+    .bind(lead.personal_group)
+    .bind(writer)
+    .execute(&pool)
+    .await
+    .expect("the writer also writes in the lead's personal group");
+
+    let own = |agent| testdb::personal_group_of(&pool, agent);
+    for (who, caller, claim_owner, owner) in [
+        ("a team writer", writer, team, team),
+        ("a team reader", reader, team, own(reader).await),
+        ("an outsider", outsider, team, own(outsider).await),
+        (
+            "a writer in the owner's personal group",
+            writer,
+            lead.personal_group,
+            own(writer).await,
+        ),
+    ] {
+        let content = format!("countersigned by {who} {}", Uuid::new_v4());
+        let claim = testdb::claim(
+            &pool,
+            lead.agent,
+            &content,
+            0.8,
+            epigraph_core::TenancyDecl::public(claim_owner),
+        )
+        .await;
+        println!("case: {who}");
+        assert_countersignatures_owned_by(
+            &pool,
+            (&server, mcp),
+            caller,
+            (signer, &key),
+            (claim, &content),
+            owner,
+        )
+        .await;
+    }
+}
+
 /// The reviewer's countersignature forgery (E1d review, HIGH): once the
 /// caller may name ANY signer, a signer whose registered key is a
 /// small-order point is forgeable by anyone: with `A` = the identity

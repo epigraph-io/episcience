@@ -86,7 +86,8 @@ async fn create_countersignature(
     )
     .await?;
 
-    // 5. The attestation's owner follows the claim (brief 7.1).
+    // 5. The attestation's owner follows the claim: its team, where the
+    // caller may write in it (`countersign_ownership`).
     let owner = crate::auth::tenancy::countersign_ownership(
         &mut tx,
         &viewer,
