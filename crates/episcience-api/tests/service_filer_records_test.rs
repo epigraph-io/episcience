@@ -223,17 +223,18 @@ async fn arm(pool: &PgPool) {
     assert!(armed, "CALIBRATION: this call armed the binding");
 }
 
-/// A new role whose holder writes in `group`, by the kernel's own verb.
-async fn writer_role(pool: &PgPool, role: &str, group: Uuid) {
-    sqlx::query(
+/// A new role whose holder writes in `group`, by the kernel's own verb. The
+/// binding's id.
+async fn writer_role(pool: &PgPool, role: &str, group: Uuid) -> Uuid {
+    sqlx::query_scalar(
         "SELECT public.epigraph_define_group_role($1, 'fixture role', $2, 'writer', \
                                                   'holder_only'::text, 'filer fixture')",
     )
     .bind(role)
     .bind(group)
-    .execute(pool)
+    .fetch_one(pool)
     .await
-    .expect("define the role");
+    .expect("define the role")
 }
 
 /// `holder` holds `role` from a few seconds ago on.
@@ -437,7 +438,8 @@ async fn public_sample(pool: &PgPool, by: Uuid, group: Uuid) -> Uuid {
 /// The claim, its evidence and the edge between them are all `public`; the
 /// claim is `author`'s, and the claim and its evidence belong to `owner`. The
 /// edge belongs to `edge_owner`: the kernel gives a public edge to its
-/// writer's personal group, whatever its ends are owned by.
+/// writer's personal group (the world group if the writer has none live),
+/// whatever its ends are owned by.
 async fn assert_public_observation(
     pool: &PgPool,
     recorded: &Value,
@@ -644,6 +646,80 @@ async fn an_observation_by_an_unbound_agent_is_refused_with_a_clear_text() {
         )
         .await;
     }
+}
+
+/// A writer of the team whose own personal-group membership is revoked still
+/// observes the team's public sample: the claim and its evidence are the
+/// team's. The kernel gives the edge to the world group, since the writer has
+/// no live personal group.
+///
+/// Kills: the caller's default group asked for although the team is the owner.
+#[tokio::test]
+async fn a_team_writer_without_a_personal_group_observes_for_the_team() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "team-owner").await;
+    let writer = principal(a, "writer").await;
+    let g = testdb::team_group(a, &h, &[(writer.agent, "writer")]).await;
+    let sample = public_sample(a, h.agent, g).await;
+    let revoked = sqlx::query(
+        "UPDATE public.group_memberships SET revoked_at = now() \
+          WHERE group_id = $1 AND agent_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(writer.personal_group)
+    .bind(writer.agent)
+    .execute(a)
+    .await
+    .expect("revoke the personal membership");
+    assert_eq!(revoked.rows_affected(), 1, "CALIBRATION");
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let world = Uuid::nil();
+    observe_for_the_team(a, (&srv, mcp), writer.agent, sample, g, world).await;
+}
+
+/// A person who writes in the team only through a role bound to it: the
+/// observation of the team's public sample is the team's. Once the binding has
+/// ended, the sample answers as a missing one.
+///
+/// Kills: write access read from the membership rows alone.
+#[tokio::test]
+async fn a_writer_by_role_observes_for_the_team() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "team-owner").await;
+    let holder = operator(a, "role-holder").await;
+    let g = team(a, "role target", &h).await;
+    let binding = writer_role(a, "role:fixture-observer", g).await;
+    grant_role(a, "role:fixture-observer", holder.agent).await;
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM public.group_memberships WHERE group_id = $1 AND agent_id = $2",
+    )
+    .bind(g)
+    .bind(holder.agent)
+    .fetch_one(a)
+    .await
+    .expect("membership rows");
+    assert_eq!(rows, 0, "CALIBRATION: no membership row of its own");
+    let sample = public_sample(a, h.agent, g).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let own = holder.personal_group;
+    observe_for_the_team(a, (&srv, mcp), holder.agent, sample, g, own).await;
+
+    let ended: bool =
+        sqlx::query_scalar("SELECT public.epigraph_end_group_role_binding($1, 'filer fixture')")
+            .bind(binding)
+            .fetch_one(a)
+            .await
+            .expect("end the binding");
+    assert!(ended, "CALIBRATION");
+    let before = totals(a).await;
+    let r = rest_observe(&srv, holder.agent, sample, "after the end").await;
+    assert_eq!(r.status_code(), StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(totals(a).await, before, "a refusal writes nothing");
 }
 
 /// The filer is attached to a role nobody holds, on an armed database: the

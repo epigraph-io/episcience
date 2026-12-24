@@ -362,12 +362,15 @@ every write route and MCP write tool goes through the stamped transaction
   and different is 403. A countersignature's `signer_id` is not an identity
   field: it names the key that signed, which may differ from the recorder.
 - **A public observation belongs to the sample's team** when the caller may
-  write in that team: its claim, and the evidence that takes the claim's pair,
-  are `public` and owned by the team. On a public sample of a personal group
-  the caller's default group owns them. A public claim that already states the
-  same text is reused as it is, with the owner it has. The kernel alone picks
-  the owner of the public evidence-to-claim edge: the writer's personal group
-  (its operator's for an operated agent).
+  write in that team: its claim and evidence are `public` and owned by the
+  team. Only a group of kind `team` counts. On a public sample of any other
+  group (personal or `community`) the caller's default group owns the claim.
+  When a public claim with the same text already exists, it is reused as it
+  is, with the owner it has; the new evidence then belongs to the claim's
+  group if the caller may write in it, and otherwise to the caller's personal
+  group. The kernel picks the owner of the public evidence-to-claim edge: the
+  caller's personal group, or the world group when the caller has no live
+  personal group.
 - **An observation's evidence is as private as its sample.** Evidence takes
   its claim's visibility, and an observation's evidence names the sample and
   the observer, so an observation of a `group` sample reuses only a claim of

@@ -261,9 +261,9 @@ async fn is_writable_team(
 /// (`('group', <the sample's group>)`) when the sample is `group`; otherwise
 /// `public`. A public observation is owned by the sample's team when the
 /// caller may write in that team. For any other sample (one owned by a
-/// personal group, or by a team the caller may not write in) it is owned by
-/// the caller's default group, which the caller must be able to write
-/// ([`default_group`]). Never the world or seed group.
+/// personal or `community` group, or by a team the caller may not write in) it
+/// is owned by the caller's default group, which the caller must be able to
+/// write ([`default_group`]). Never the world or seed group.
 pub async fn observation_decl(
     conn: &mut PgConnection,
     viewer: &Viewer,
