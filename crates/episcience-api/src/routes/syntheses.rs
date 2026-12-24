@@ -120,7 +120,7 @@ async fn enqueue_synthesis(
     if let (Some(workflow), Visibility::Public) = (workflow_run_id, owner.visibility) {
         check_public_workflow(&mut *tx, workflow)
             .await
-            .map_err(|e| ApiError::Internal(format!("read the workflow: {e}")))?
+            .map_err(DbError::from)?
             .map_err(ApiError::Validation)?;
     }
     let id = Uuid::now_v7();
@@ -362,7 +362,7 @@ async fn refine_synthesis(
         .bind(parent_id)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| ApiError::Internal(format!("read parent skill_name: {e}")))?;
+        .map_err(DbError::from)?;
     // A wiki article is regenerated through `wiki_generate_article`, never
     // refined here. This route takes `owner_group_id` and `query` overrides
     // and runs no thin-theme gate, so it cannot carry the parent's page key
@@ -473,7 +473,7 @@ async fn get_snapshot(
             .bind(id)
             .fetch_one(&mut *conn)
             .await
-            .map_err(|e| ApiError::Internal(format!("snapshot: {e}")))?;
+            .map_err(DbError::from)?;
     Ok(Json(snap))
 }
 

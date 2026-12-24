@@ -383,16 +383,18 @@ pub(crate) fn caller(extensions: &Extensions) -> Result<(AuthContext, CallerView
 }
 
 /// A request-path refusal as an MCP error: the caller's problem (no
-/// principal, operated, unresolvable, may write no group) is
-/// `invalid_request` with the refusal's words; a session that cannot be
-/// opened is internal.
+/// principal, operated, may write no group) is `invalid_request` with the
+/// refusal's words; an authority that could not be read or a session that could
+/// not be opened is internal, as REST's 503.
 pub fn from_refusal(r: RequestRefusal) -> McpError {
     match r {
         RequestRefusal::PrincipalRequired => invalid_request(format!("Unauthorized: {r}")),
-        RequestRefusal::Operated(_)
-        | RequestRefusal::Unresolvable(_)
-        | RequestRefusal::NoWritableGroup => invalid_request(format!("Forbidden: {r}")),
-        RequestRefusal::Session(_) => crate::mcp::errors::internal_error(r),
+        RequestRefusal::Operated(_) | RequestRefusal::NoWritableGroup => {
+            invalid_request(format!("Forbidden: {r}"))
+        }
+        RequestRefusal::Unresolvable(_) | RequestRefusal::Session(_) => {
+            crate::mcp::errors::from_api(r.into())
+        }
     }
 }
 

@@ -124,6 +124,12 @@ reason every object an EpiScience migration creates or references is
   while any row differs. No row changes in the migration. (5049 is
   unused.) Undo (operator request only; the step before
   `5048-undo.sql`): `docs/runbooks/5050-undo.sql`.
+- `5051_attach_waits_for_its_parent.sql` — a row attached to a synthesis,
+  sample or claim the writer can read but not write locks it too
+  (`episcience_lock_readable`, a definer the insert guards call), so the attach
+  and a change of that parent wait for each other. No row changes in the
+  migration. Undo (operator request only; the step before `5050-undo.sql`):
+  `docs/runbooks/5051-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.

@@ -44,6 +44,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use testdb::{claim, claim_pair, principal, team_group, Principal, TestDb};
 use token::{jwt_secret_bytes, mcp_jwt, mint, mint_test_jwt, TokenSpec};
 use uuid::Uuid;
@@ -1203,6 +1204,68 @@ async fn opposite_order_batches_do_not_deadlock() {
                 assert_eq!(figure["links"][1]["claim_id"], json!(claims[1]));
             }
         }
+    }
+}
+
+// One call puts two files on two claims while another transaction writes the
+// claims in claim id order. The file stored first is on the higher claim; the
+// call still locks the lower claim first, and both finish.
+// Kills: a claim locked only when its link is written.
+#[tokio::test]
+async fn a_batch_locks_its_claims_in_claim_id_order() {
+    const WRITE: &str = "UPDATE claims SET visibility = 'group' WHERE id = $1";
+    let fx = setup().await;
+    let own = fx.h1.personal_group;
+    let mut claims = [
+        fx.public_claim(&fx.h1, own).await,
+        fx.public_claim(&fx.h1, own).await,
+    ];
+    claims.sort_unstable();
+    let [low, high] = claims;
+    let mut files = [b"one figure".to_vec(), b"another figure".to_vec()];
+    files.sort_by_key(|bytes| {
+        let owner = Ownership {
+            owner_group_id: own,
+            visibility: Visibility::Group,
+        };
+        figure_blob_id(fx.h1.agent, &owner, &Sha256::digest(bytes).into())
+    });
+
+    let mut other = fx.db.admin.begin().await.unwrap();
+    sqlx::query(WRITE)
+        .bind(low)
+        .execute(&mut *other)
+        .await
+        .expect("the lower claim");
+    let attach = fx.attach(
+        fx.h1.agent,
+        AttachFigureArgs {
+            visibility: Some(FigureVisibility::Group),
+            ..many(vec![inline(&files[0], &[high]), inline(&files[1], &[low])])
+        },
+    );
+    tokio::pin!(attach);
+    // Longer than `deadlock_timeout` (1 s), so another order fails every time.
+    let early = tokio::time::timeout(Duration::from_secs(3), &mut attach).await;
+    assert!(early.is_err(), "the call did not wait: {early:?}");
+    sqlx::query(WRITE)
+        .bind(high)
+        .execute(&mut *other)
+        .await
+        .expect("the other writer takes the higher claim");
+    other.commit().await.expect("the other writer commits");
+    let stored = attach.await.expect("the files are attached");
+
+    let ids = [0, 1].map(|i| id_of(&stored["figures"][i]["blob_id"]));
+    assert!(ids[0] < ids[1], "the file on the higher claim is first");
+    for (blob, claim) in [(ids[0], high), (ids[1], low)] {
+        let on: Vec<(Uuid, String)> =
+            sqlx::query_as("SELECT claim_id, visibility FROM blob_claims WHERE blob_id = $1")
+                .bind(blob)
+                .fetch_all(&fx.db.admin)
+                .await
+                .unwrap();
+        assert_eq!(on, [(claim, "group".to_string())]);
     }
 }
 

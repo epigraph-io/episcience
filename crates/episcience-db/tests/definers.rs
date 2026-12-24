@@ -26,6 +26,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
         names,
         vec![
             "episcience_countersign_chain_head",
+            "episcience_lock_readable",
             "episcience_maint_backfill_owners",
             "episcience_maint_backfill_reverse",
             "episcience_maint_sweep_narrowed",

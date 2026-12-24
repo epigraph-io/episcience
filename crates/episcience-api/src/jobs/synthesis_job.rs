@@ -468,7 +468,7 @@ impl SynthesisJobHandler {
             };
         }
         tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
-        let failure_reason = e.to_string();
+        let failure_reason = e.recorded_reason();
         let job_err = synth_err_to_job_err(e);
         let written = async {
             let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
@@ -497,7 +497,7 @@ impl SynthesisJobHandler {
             tracing::warn!(
                 %synthesis_id,
                 error = %db_e,
-                "failed to record the failed attempt; original error: {failure_reason}"
+                "failed to record the failed attempt: {failure_reason}"
             );
         }
         RunError::Failed(job_err)
@@ -757,6 +757,9 @@ pub async fn check_public_workflow(
 /// worker retries. Validation / hallucination / anchor-violation failures are
 /// also reported as `ProcessingFailed` for now; they may be classified
 /// permanent once we have observed which retries are useful in production.
+///
+/// The message is stored as the job's `last_error`, so it is the error's
+/// [`SynthesisError::recorded_reason`].
 fn synth_err_to_job_err(e: SynthesisError) -> JobError {
     match e {
         SynthesisError::Refused(_)
@@ -764,10 +767,10 @@ fn synth_err_to_job_err(e: SynthesisError) -> JobError {
         | SynthesisError::CostBudgetExceeded { .. }
         | SynthesisError::BudgetTooSmall { .. }
         | SynthesisError::InvalidRequest(_) => JobError::PermanentFailure {
-            message: e.to_string(),
+            message: e.recorded_reason(),
         },
         e => JobError::ProcessingFailed {
-            message: e.to_string(),
+            message: e.recorded_reason(),
         },
     }
 }
@@ -1166,16 +1169,11 @@ impl SynthesisJobHandler {
         let workflow_run_id = payload.workflow_run_id;
 
         // 3b. The acting principal's read authority. Stages 1, 2 and 4 read
-        //     kernel claims AS this viewer. An unresolvable principal fails
-        //     the job CLOSED before any stage runs (no seed, no snapshot).
-        let owner = match session.viewer(acting).await {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(StageError::Synth(SynthesisError::Validation(format!(
-                    "synthesis owner could not be resolved; failing closed: {e}"
-                ))))
-            }
-        };
+        //     kernel claims AS this viewer. Without it the attempt stops
+        //     before any stage runs (no seed, no snapshot): a database failure
+        //     is retried like any other, a principal that cannot be resolved
+        //     is an authority refusal.
+        let owner = session.viewer(acting).await?;
 
         // 4. Stage 1 — Seed (theme-anchored for a wiki article, text recall
         //    otherwise), then the seed filter on the stamped session: a
@@ -1392,7 +1390,7 @@ impl SynthesisJobHandler {
                 "narrative_head",
             )
             .await
-            .map_err(db_err)?;
+            .map_err(|e| StageError::Synth(publish::stage_error(&e)))?;
             tx.commit().await.map_err(db_err)?;
         }
 
@@ -1413,9 +1411,9 @@ impl SynthesisJobHandler {
             let mut tx = begin_live(session, synthesis_id).await?;
             let written =
                 publish::stage6_write_edges_conn(&mut tx, synthesis_id, Some(acting)).await?;
-            if let Some(f) = written.failure {
+            if let Some(e) = written.error() {
                 tx.commit().await.map_err(db_err)?;
-                return Err(StageError::Synth(SynthesisError::EdgeWrite(f)));
+                return Err(StageError::Synth(e));
             }
             publish::stage6_mark_complete_conn(&mut tx, synthesis_id, &narrative, &content_hash)
                 .await?;

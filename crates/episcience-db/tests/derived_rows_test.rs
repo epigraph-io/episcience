@@ -1,7 +1,8 @@
 //! Migration 5050: a derived row ends with its parent's ownership pair when the
 //! two change at the same time, the maintenance sweep narrows a derived row
 //! left public under a group parent, and `verify` names every derived row whose
-//! pair is not its parent's.
+//! pair is not its parent's. Migration 5051: the same order holds when the
+//! writer can read the parent but not write it.
 //!
 //! The concurrent cases run two transactions on the APPLICATION login, in both
 //! orders, and state the outcome of each.
@@ -9,8 +10,10 @@ mod support;
 
 use epigraph_core::TenancyDecl;
 use episcience_core::Visibility;
+use episcience_db::errors::DbError;
 use episcience_db::ledger;
 use episcience_db::tenancy::EpiscienceDb;
+use episcience_db::SynthesisMembershipRepository;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use std::future::Future;
@@ -281,6 +284,358 @@ async fn a_child_of_another_groups_public_sample_is_still_accepted() {
             .await
             .unwrap();
     assert_eq!(owner_of, w.who.personal_group);
+}
+
+// ─── 5051: a parent the writer can read but not write ───────────────────────
+
+/// A row `w.who` attaches to a PUBLIC row of another group: its label, the
+/// parent's table and id, the INSERT, and a query counting what it stored.
+struct Attach {
+    what: &'static str,
+    parent: &'static str,
+    id: Uuid,
+    insert: String,
+    count: String,
+}
+
+impl Attach {
+    fn narrow(&self) -> String {
+        format!(
+            "UPDATE {} SET visibility = 'group' WHERE id = '{}'",
+            self.parent, self.id
+        )
+    }
+}
+
+/// One attach of every kind to `owner`'s public rows, each to a parent of its
+/// own and from a public row of `w.who`'s: `(the attach, the row of w.who's
+/// that cites the claim: its table and id)`.
+async fn attaches(w: &World, owner: &Principal) -> Vec<(Attach, Option<(&'static str, Uuid)>)> {
+    let (a, who) = (&w.db.admin, &w.who);
+    let (agent, group) = (who.agent, who.personal_group);
+    let y = pending_synthesis(a, owner, Visibility::Public).await;
+    let s = sample(a, owner, "public").await;
+    let mut all = vec![
+        (
+            Attach {
+                what: "a refinement",
+                parent: "syntheses",
+                id: y,
+                insert: format!(
+                    "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, \
+                         clustering_method, llm_provider, llm_model, content_hash, \
+                         parent_synthesis_id, owner_group_id, visibility) \
+                     VALUES (gen_random_uuid(), 'q', '{agent}', 'pending', '{{}}'::jsonb, \
+                             'signed_louvain', 'p', 'm', decode(repeat('00', 32), 'hex'), '{y}', \
+                             '{group}', 'public')"
+                ),
+                count: format!("SELECT count(*) FROM syntheses WHERE parent_synthesis_id = '{y}'"),
+            },
+            None,
+        ),
+        (
+            Attach {
+                what: "a child sample",
+                parent: "samples",
+                id: s,
+                insert: format!(
+                    "INSERT INTO samples (name, sample_type, prepared_by, content_hash, \
+                         parent_sample_id, owner_group_id, visibility) \
+                     VALUES ('child', 'chemical', '{agent}', decode(repeat('02', 32), 'hex'), \
+                             '{s}', '{group}', 'public')"
+                ),
+                count: format!("SELECT count(*) FROM samples WHERE parent_sample_id = '{s}'"),
+            },
+            None,
+        ),
+    ];
+    let mine = sample(a, who, "public").await;
+    let synthesis = pending_synthesis(a, who, Visibility::Public).await;
+    let blob: Uuid = sqlx::query_scalar(
+        "INSERT INTO blobs (filename, mime_type, size_bytes, content_hash, uploader_id, \
+                            owner_group_id, visibility) \
+         VALUES ('f', 'image/png', 1, decode(repeat('05', 32), 'hex'), $1, $2, 'public') RETURNING id",
+    )
+    .bind(agent)
+    .bind(group)
+    .fetch_one(a)
+    .await
+    .expect("blob");
+    for (what, table, cites, columns, values) in [
+        (
+            "a sample's claim",
+            "sample_claims",
+            Some(("samples", mine)),
+            "sample_id",
+            format!("'{mine}'"),
+        ),
+        (
+            "a synthesis member",
+            "synthesis_claim_membership",
+            Some(("syntheses", synthesis)),
+            "synthesis_id",
+            format!("'{synthesis}'"),
+        ),
+        (
+            "a file's link",
+            "blob_claims",
+            None,
+            "blob_id, relation, attached_by",
+            format!("'{blob}', 'illustrates', '{agent}'"),
+        ),
+        (
+            "a countersignature",
+            "countersignatures",
+            None,
+            "signer_id, countersigned_by, signature_meaning, content_hash, signature, \
+             signature_hash, owner_group_id, visibility",
+            format!(
+                "'{agent}', '{agent}', 'witnessed', decode(repeat('01', 32), 'hex'), \
+                 decode(repeat('09', 64), 'hex'), decode(repeat('03', 32), 'hex'), '{group}', 'public'"
+            ),
+        ),
+    ] {
+        let id = public_claim(a, owner).await;
+        all.push((
+            Attach {
+                what,
+                parent: "claims",
+                id,
+                insert: format!("INSERT INTO {table} (claim_id, {columns}) VALUES ('{id}', {values})"),
+                count: format!("SELECT count(*) FROM {table} WHERE claim_id = '{id}'"),
+            },
+            cites,
+        ));
+    }
+    all
+}
+
+fn sqlstate(r: &Result<(), sqlx::Error>) -> Option<String> {
+    let e = r.as_ref().err()?;
+    Some(
+        e.as_database_error()
+            .and_then(|d| d.code())
+            .unwrap_or_else(|| panic!("not a database error: {e}"))
+            .into_owned(),
+    )
+}
+
+/// `sql` in a transaction of `w.who`'s on the application login.
+async fn as_who(w: &World, sql: &str) -> Result<(), sqlx::Error> {
+    let v = viewer_of(&w.db.admin, w.who.agent).await;
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    sqlx::query(sql).execute(&mut *tx).await?;
+    tx.commit().await.expect("commit");
+    Ok(())
+}
+
+async fn count(a: &PgPool, sql: &str) -> i64 {
+    sqlx::query_scalar(sql).fetch_one(a).await.expect("count")
+}
+
+/// The other group's row is being narrowed when the attach starts: the attach
+/// waits, no longer sees the row, and is refused with nothing stored. Kills: a
+/// guard that reads such a parent without the lock (the attach is stored
+/// against a parent that is `group` once both commit), for each kind.
+#[tokio::test]
+async fn an_attach_waits_for_a_narrowing_by_another_group_and_is_then_refused() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let owner = principal(a, "derived-owner").await;
+    for (at, _) in attaches(&w, &owner).await {
+        let what = at.what;
+        let mut held = a.begin().await.unwrap();
+        sqlx::query(&at.narrow())
+            .execute(&mut *held)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let attach = as_who(&w, &at.insert);
+        tokio::pin!(attach);
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut attach).await;
+        held.commit().await.unwrap();
+        assert!(early.is_err(), "{what} did not wait: {early:?}");
+        let r = attach.await;
+        assert_eq!(sqlstate(&r).as_deref(), Some("23503"), "{what}: {r:?}");
+        assert_eq!(count(a, &at.count).await, 0, "{what}");
+    }
+}
+
+/// The other order: the attach is open when the other group narrows its row.
+/// The narrowing waits, then meets the attached row: it is refused over a child
+/// sample of another group, and otherwise succeeds, after which the attached
+/// link is hidden from the writer and one sweep narrows the refinement and the
+/// rows that cite the claim. Kills: the same missing lock (the narrowing does
+/// not wait, and a public child is left under a `group` sample).
+#[tokio::test]
+async fn a_narrowing_waits_for_an_attach_by_another_group_and_then_meets_it() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let owner = principal(a, "derived-owner").await;
+    let v = viewer_of(a, w.who.agent).await;
+    let mut to_narrow = Vec::new();
+    for (at, cites) in attaches(&w, &owner).await {
+        let what = at.what;
+        let mut held = w.app.write_as(&v).await.expect("write_as");
+        sqlx::query(&at.insert)
+            .execute(&mut *held)
+            .await
+            .unwrap_or_else(|e| panic!("{what}: {e}"));
+        let sql = at.narrow();
+        let narrowing = sqlx::query(&sql).execute(a);
+        tokio::pin!(narrowing);
+        let early = tokio::time::timeout(Duration::from_secs(2), &mut narrowing).await;
+        held.commit().await.expect("the attach commits");
+        assert!(
+            early.is_err(),
+            "{what}: the narrowing did not wait: {early:?}"
+        );
+        let r = narrowing.await.map(|_| ());
+        assert_eq!(count(a, &at.count).await, 1, "{what}");
+        if at.parent == "samples" {
+            assert_eq!(sqlstate(&r).as_deref(), Some("42501"), "{what}: {r:?}");
+            continue;
+        }
+        r.unwrap_or_else(|e| panic!("{what}: {e}"));
+        if at.parent == "claims" {
+            let mut tx = w.app.write_as(&v).await.expect("write_as");
+            let seen: i64 = sqlx::query_scalar(&at.count)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            assert_eq!(seen, 0, "{what} is hidden with its claim");
+        } else {
+            let refinement =
+                sqlx::query_scalar("SELECT id FROM syntheses WHERE parent_synthesis_id = $1")
+                    .bind(at.id)
+                    .fetch_one(a)
+                    .await
+                    .unwrap();
+            to_narrow.push(("syntheses", refinement));
+        }
+        to_narrow.extend(cites);
+    }
+    assert_eq!(to_narrow.len(), 3);
+    assert_eq!(sweep(&w.db).await, 3);
+    for (table, id) in to_narrow {
+        let vis: String =
+            sqlx::query_scalar(&format!("SELECT visibility FROM {table} WHERE id = $1"))
+                .bind(id)
+                .fetch_one(a)
+                .await
+                .unwrap();
+        assert_eq!(vis, "group", "{table}");
+    }
+}
+
+/// Two attaches to one claim of another group do not wait for each other.
+/// Kills: a lock that excludes other attaches.
+#[tokio::test]
+async fn two_attaches_to_one_claim_do_not_wait_for_each_other() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let owner = principal(a, "derived-owner").await;
+    let c = public_claim(a, &owner).await;
+    let (s1, s2) = (
+        sample(a, &w.who, "public").await,
+        sample(a, &w.who, "public").await,
+    );
+    assert!(!overlap(&w, &claim_of(s1, c).insert, &claim_of(s2, c).insert).await);
+}
+
+/// A synthesis' members are stored while another transaction writes two of its
+/// claims in claim id order: given in the other order, the members still take
+/// the lower claim first, and both finish. Kills: members inserted in the
+/// caller's order.
+#[tokio::test]
+async fn members_are_inserted_in_claim_id_order() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let y = pending_synthesis(a, &w.who, Visibility::Public).await;
+    let mut claims = [public_claim(a, &w.who).await, public_claim(a, &w.who).await];
+    claims.sort_unstable();
+    let [low, high] = claims;
+    const WRITE: &str = "UPDATE claims SET visibility = 'group' WHERE id = $1";
+
+    let mut other = a.begin().await.unwrap();
+    sqlx::query(WRITE)
+        .bind(low)
+        .execute(&mut *other)
+        .await
+        .expect("the first claim");
+    let v = viewer_of(a, w.who.agent).await;
+    let store = async {
+        let mut tx = w.app.write_as(&v).await.expect("write_as");
+        SynthesisMembershipRepository::replace_for_synthesis(&mut tx, y, &[high, low]).await?;
+        tx.commit().await.expect("commit");
+        Ok::<(), DbError>(())
+    };
+    tokio::pin!(store);
+    // Longer than `deadlock_timeout` (1 s), so another order fails every time.
+    let early = tokio::time::timeout(Duration::from_secs(3), &mut store).await;
+    assert!(early.is_err(), "the members did not wait: {early:?}");
+    sqlx::query(WRITE)
+        .bind(high)
+        .execute(&mut *other)
+        .await
+        .expect("the other writer takes the second claim");
+    other.commit().await.expect("the other writer commits");
+    store.await.expect("the members are stored");
+
+    let members: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT claim_id, visibility FROM synthesis_claim_membership \
+          WHERE synthesis_id = $1 ORDER BY claim_id",
+    )
+    .bind(y)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert_eq!(members, claims.map(|c| (c, "group".to_string())));
+}
+
+/// `episcience_lock_readable` answers the same for a row the caller cannot read
+/// and for no row at all, and takes no lock on the former; on a row the caller
+/// can read it does. Kills: the caller's own check left out of any arm, or made
+/// on the definer's rights.
+#[tokio::test]
+async fn the_lock_helper_locks_only_rows_the_caller_can_read() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let owner = principal(a, "derived-owner").await;
+    let v = viewer_of(a, w.who.agent).await;
+    for (vis, locked) in [("group", false), ("public", true)] {
+        let y = pending_synthesis(a, &owner, vis.parse().unwrap()).await;
+        let s = sample(a, &owner, vis).await;
+        let c = public_claim(a, &owner).await;
+        sqlx::query("UPDATE claims SET visibility = $2 WHERE id = $1")
+            .bind(c)
+            .bind(vis)
+            .execute(a)
+            .await
+            .unwrap();
+        for (kind, table, id) in [
+            ("synthesis", "syntheses", y),
+            ("sample", "samples", s),
+            ("claim", "claims", c),
+        ] {
+            let mut tx = w.app.write_as(&v).await.expect("write_as");
+            for id in [id, Uuid::new_v4()] {
+                sqlx::query("SELECT public.episcience_lock_readable($1, $2)")
+                    .bind(kind)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap_or_else(|e| panic!("{vis} {kind}: {e}"));
+            }
+            let free: Option<Uuid> = sqlx::query_scalar(&format!(
+                "SELECT id FROM {table} WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED"
+            ))
+            .bind(id)
+            .fetch_optional(a)
+            .await
+            .unwrap();
+            assert_eq!(free.is_none(), locked, "{vis} {kind}");
+        }
+    }
 }
 
 /// The nine derived tables: `(table, parent table, column naming the parent)`.

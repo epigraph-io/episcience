@@ -139,11 +139,7 @@ pub async fn default_group(conn: &mut PgConnection, viewer: &Viewer) -> Result<U
             epigraph_db::DbError::MembershipRevoked { .. }
             | epigraph_db::DbError::PersonalGroupNotOwned { .. },
         ) => return Err(ApiError::Forbidden(NO_WRITABLE_DEFAULT_GROUP.into())),
-        Err(e) => {
-            return Err(ApiError::Internal(format!(
-                "resolve the caller's default group: {e}"
-            )))
-        }
+        Err(e) => return Err(e.into()),
     };
     let group = decl.owner_group_bind().ok_or_else(|| {
         ApiError::Internal("the caller's default declaration names no group".into())

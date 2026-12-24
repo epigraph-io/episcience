@@ -59,6 +59,62 @@ pub enum SynthesisError {
     EdgeWrite(String),
     #[error("database error: {0}")]
     Db(String),
+    /// The database refused a write to the acting principal (SQLSTATE 42501):
+    /// its write access changed while the job ran. The next attempt checks the
+    /// access before it does anything else.
+    #[error("write refused by the database: {0}")]
+    WriteRefused(String),
     #[error("validation: {0}")]
     Validation(String),
+}
+
+/// [`SynthesisError::recorded_reason`] of a database failure.
+pub const REASON_DATABASE: &str =
+    "the database could not complete this step; it can be tried again";
+/// [`SynthesisError::recorded_reason`] of edges that were not written.
+pub const REASON_EDGES: &str =
+    "the synthesis' provenance links could not be written; it can be tried again";
+/// [`SynthesisError::recorded_reason`] of a refused write.
+pub const REASON_WRITE_REFUSED: &str =
+    "the principal the job runs as may no longer write this synthesis or its provenance links";
+
+impl SynthesisError {
+    /// The reason stored on the synthesis and its job and sent in
+    /// `synthesis.failed`. A database failure gives a fixed text: the
+    /// database's own words (the `Display` text) are for the server log.
+    #[must_use]
+    pub fn recorded_reason(&self) -> String {
+        match self {
+            Self::Db(_) => REASON_DATABASE.to_string(),
+            Self::EdgeWrite(_) => REASON_EDGES.to_string(),
+            Self::WriteRefused(_) => REASON_WRITE_REFUSED.to_string(),
+            other => other.to_string(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Kills: a database's own words in a stored reason, one reason for a
+    /// failure and a refusal, and a fixed text over an error whose words are
+    /// this code's.
+    #[test]
+    fn the_recorded_reason_never_quotes_the_database() {
+        let planted = || "PLANTED".to_string();
+        for (e, reason) in [
+            (SynthesisError::Db(planted()), REASON_DATABASE),
+            (SynthesisError::EdgeWrite(planted()), REASON_EDGES),
+            (
+                SynthesisError::WriteRefused(planted()),
+                REASON_WRITE_REFUSED,
+            ),
+        ] {
+            assert_eq!(e.recorded_reason(), reason);
+            assert!(e.to_string().contains("PLANTED"), "the log keeps it: {e}");
+        }
+        let own = SynthesisError::Validation("no title".into());
+        assert_eq!(own.recorded_reason(), "validation: no title");
+    }
 }

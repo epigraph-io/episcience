@@ -109,7 +109,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPIGRAPH_SESSION_GUC_MODE` | Optional; `transaction` behind a transaction-mode pooler (the boot probe proves the choice). |
 | `EPISCIENCE_LLM_MODE` | The synthesis LLM: `claude_cli` (the `claude -p` CLI) or `anthropic` (the Messages API; read the note below first). Anything else, or `anthropic` without `ANTHROPIC_API_KEY`, runs the mock. |
 | `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
-| `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. |
+| `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. Every call passes `--no-session-persistence`, so no session transcript is written; the CLI must know the flag (`<binary> --help` lists it; 2.1.354 does). |
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
 | `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (unset or empty: the system's temporary directory). When it is set, in any mode, the worker refuses to start, naming the variable and what is wrong, unless it is a directory the worker can write to that, with every directory above it, is owned by root or the worker's user and not writable by group or others. Symbolic links are resolved first. A sticky directory of root's above it, such as `/tmp`, is accepted. The same is checked before each call, and a directory that has become unsafe fails the call. A systemd `RuntimeDirectory=` fits. |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
@@ -229,7 +229,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
 env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
-# `episcience-maint tick` between the two (see "The parent locks (5050)"). One `run` applies every pending version.
+# `episcience-maint tick` between the two (see "The parent locks (5050)"). 5051 needs neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -519,6 +519,21 @@ episcience-migrate recompute-embeddings --apply   # one embedder call per comple
 
 It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
 a real model's name before this version may be a mock one (both had the same name), so recompute them all.
+
+## The attach locks (5051)
+
+```sh
+episcience-migrate run      # 5051: an attach locks a parent of another group, through a definer
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version. The new server and MCP call the lock helper when they attach figures, so 5051 goes in before them.
+`run` refuses while `epigraph_maintenance` has no UPDATE on `public.claims` (the kernel grants it); if
+the kernel ever revokes it, every attach to a claim is refused until it is granted again. While an
+attach is open, a write of the claim it names waits for it, and the reverse. Rollback, on an explicit decision
+only: the previous server and MCP first, then `docs/runbooks/5051-undo.sql`, the step before `5050-undo.sql`; then use
+a pre-5051 `episcience-migrate`.
 
 ## The parent locks (5050)
 

@@ -545,6 +545,10 @@ pub const DELETED_KEEPS_TEXT_VERSION: i64 = 5048;
 /// narrows derived rows left public under a group parent (5049 is unused).
 pub const DERIVED_ROWS_VERSION: i64 = 5050;
 
+/// An attach to a synthesis, sample or claim the writer can read but not write
+/// locks it as well (`episcience_lock_readable`).
+pub const ATTACH_LOCK_VERSION: i64 = 5051;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -681,7 +685,8 @@ mod tests {
                 QUEUE_DEFER_VERSION,
                 QUEUE_LEASES_VERSION,
                 DELETED_KEEPS_TEXT_VERSION,
-                DERIVED_ROWS_VERSION
+                DERIVED_ROWS_VERSION,
+                ATTACH_LOCK_VERSION
             ]
         );
     }

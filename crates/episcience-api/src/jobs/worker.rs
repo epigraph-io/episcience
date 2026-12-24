@@ -379,6 +379,17 @@ impl Refusal {
     }
 }
 
+/// The [`Refusal`] for an authority read that failed. Its reason is stored with
+/// the job, so it is `what` alone; the database's error goes to the log.
+fn unanswered(what: &str, e: &epigraph_db::DbError) -> Refusal {
+    tracing::warn!(error = %e, "{what}");
+    if is_transient_db(e) {
+        Refusal::Transient(what.to_string())
+    } else {
+        Refusal::Authority(what.to_string())
+    }
+}
+
 /// The worker. See the module documentation.
 #[derive(Clone)]
 pub struct Worker {
@@ -440,22 +451,10 @@ impl Worker {
     pub async fn authorize(&self, principal: Uuid) -> Result<Viewer, Refusal> {
         let viewer = Viewer::resolve(&self.resolve_pool, principal)
             .await
-            .map_err(|e| {
-                if is_transient_db(&e) {
-                    Refusal::Transient(format!("the principal could not be resolved now: {e}"))
-                } else {
-                    Refusal::Authority(format!("the principal cannot be resolved: {e}"))
-                }
-            })?;
+            .map_err(|e| unanswered("the principal could not be resolved", &e))?;
         let operated = AgentRepository::operator_of_author_pool(&self.resolve_pool, principal)
             .await
-            .map_err(|e| {
-                if is_transient_db(&e) {
-                    Refusal::Transient(format!("parity check could not run now: {e}"))
-                } else {
-                    Refusal::Authority(format!("parity check failed: {e}"))
-                }
-            })?;
+            .map_err(|e| unanswered("the operator check could not run", &e))?;
         if operated.is_some() {
             return Err(Refusal::Operated);
         }

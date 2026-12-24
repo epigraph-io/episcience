@@ -130,6 +130,22 @@ impl KernelClaimRepository {
         ))
     }
 
+    /// Lock claim `id` `FOR SHARE` until the transaction ends, if the session
+    /// may read it (`episcience_lock_readable`, 5051). It says nothing about a
+    /// claim it did not lock: the caller's next read or insert answers for it.
+    ///
+    /// A transaction that locks several claims calls this in claim id order.
+    ///
+    /// # Errors
+    /// [`DbError`] when the statement fails.
+    pub async fn lock_readable(conn: &mut sqlx::PgConnection, id: Uuid) -> Result<(), DbError> {
+        sqlx::query("SELECT public.episcience_lock_readable('claim', $1)")
+            .bind(id)
+            .execute(&mut *conn)
+            .await?;
+        Ok(())
+    }
+
     /// The registered Ed25519 SIGNING key of agent `id` (kernel
     /// `agents.public_key`), or `None` when there is no such agent or its key
     /// is not a signing key. The kernel's rule for every signature path
