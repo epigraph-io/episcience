@@ -55,7 +55,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::jobs::announce;
-use crate::jobs::session::{is_transient_db, is_transient_sqlx, OwnerSession, StageSession};
+use crate::jobs::session::{is_retryable_db, is_transient_sqlx, OwnerSession, StageSession};
 use crate::jobs::synthesis_job::{RunError, SynthesisJobHandler, SynthesisJobPayload};
 
 /// Jobs older than this are failed unrun (`expired`): a principal whose
@@ -362,7 +362,7 @@ pub enum Refusal {
     Operated,
     /// Anything else, with the reason (`authority: …`).
     Authority(String),
-    /// The checks could not be made NOW (a transient database failure): not
+    /// The checks could not be made NOW ([`is_retryable_db`]): not
     /// an answer about the principal. A job is retried, never failed for it.
     Transient(String),
 }
@@ -383,7 +383,7 @@ impl Refusal {
 /// the job, so it is `what` alone; the database's error goes to the log.
 fn unanswered(what: &str, e: &epigraph_db::DbError) -> Refusal {
     tracing::warn!(error = %e, "{what}");
-    if is_transient_db(e) {
+    if is_retryable_db(e) {
         Refusal::Transient(what.to_string())
     } else {
         Refusal::Authority(what.to_string())
@@ -444,10 +444,11 @@ impl Worker {
     /// refuses the tokens of an agent that has an operator.
     ///
     /// # Errors
-    /// The [`Refusal`]. A TRANSIENT database failure (a connection, pool or
-    /// lock-timeout failure: [`is_transient_sqlx`]) is [`Refusal::Transient`]
-    /// and the job is retried; any other database failure is an authority
-    /// refusal (fail closed): the job is then failed, not run.
+    /// The [`Refusal`]. A database failure that may pass (a connection, pool
+    /// or lock-timeout failure, or a schema being changed:
+    /// [`is_retryable_db`]) is [`Refusal::Transient`] and the job is retried;
+    /// any other database failure is an authority refusal (fail closed): the
+    /// job is then failed, not run.
     pub async fn authorize(&self, principal: Uuid) -> Result<Viewer, Refusal> {
         let viewer = Viewer::resolve(&self.resolve_pool, principal)
             .await

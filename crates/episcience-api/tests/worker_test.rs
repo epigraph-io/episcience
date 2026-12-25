@@ -3062,7 +3062,8 @@ impl EmbeddingService for NextResolveFails {
 }
 
 /// The principal a job's stages read as cannot be resolved, once, after the
-/// job has started. A transient failure is a database failure like any other:
+/// job has started. A transient failure, or one of a schema that is being
+/// changed (42703), is a database failure like any other:
 /// the job is retried and then completes, or, on its last attempt, the job,
 /// the synthesis and `synthesis.failed` get the fixed reason. Any other
 /// failure is an authority refusal: ended at once, attempts left or not.
@@ -3072,7 +3073,13 @@ impl EmbeddingService for NextResolveFails {
 #[tokio::test]
 async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reason() {
     use episcience_core::synthesis::errors::REASON_DATABASE;
-    for (code, attempts) in [("40001", 3), ("40001", 1), ("XX000", 3)] {
+    for (code, attempts) in [
+        ("40001", 3),
+        ("40001", 1),
+        ("42703", 3),
+        ("42703", 1),
+        ("XX000", 3),
+    ] {
         let what = format!("{code}, {attempts} attempts");
         let db = TestDb::fresh().await;
         let a = &db.admin;
@@ -3105,9 +3112,9 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
         let of_the_job = format!("job processing failed: {REASON_DATABASE}");
         let refused = "authority: the acting principal cannot be resolved".to_string();
         let (reason, ends) = match (code, attempts) {
-            ("40001", 3) => (of_the_job, false),
-            ("40001", _) => (of_the_job, true),
-            _ => (refused, true),
+            ("XX000", _) => (refused, true),
+            (_, 3) => (of_the_job, false),
+            _ => (of_the_job, true),
         };
         assert_eq!(last_error.as_deref(), Some(reason.as_str()), "{what}");
         if !ends {
@@ -3122,7 +3129,7 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
         assert_eq!(announced, ["synthesis.failed"], "{what}");
         let stored = stored.expect("a reason");
         assert!(!stored.contains("PLANTED"), "{what}: {stored}");
-        if code == "40001" {
+        if code != "XX000" {
             assert_eq!(stored, REASON_DATABASE, "{what}");
         }
         let events = failures(a, s).await;
@@ -3132,10 +3139,10 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
 }
 
 /// Either of the two checks before a job starts fails in the database: the
-/// principal's resolution, then the operator read. A transient failure puts the
-/// job back, with nothing said about the synthesis, and the next claim completes
-/// it; any other ends the job, and the synthesis and `synthesis.failed` with the
-/// queue's fixed reason. The job's reason names the check that failed and nothing
+/// principal's resolution, then the operator read. A transient failure, or one of
+/// a schema that is being changed (42703), puts the job back, with nothing said
+/// about the synthesis, and the next claim completes it; any other ends the job,
+/// and the synthesis and `synthesis.failed` with the queue's fixed reason. The job's reason names the check that failed and nothing
 /// else. Kills, for each check: the database's own words in its reason, and one
 /// class for the two failures.
 #[tokio::test]
@@ -3148,7 +3155,11 @@ async fn a_failed_authority_check_records_which_check_failed() {
         (READABLE_TEAMS, "the principal could not be resolved"),
         (OPERATOR, "the operator check could not run"),
     ] {
-        for (code, class) in [("40001", "transient"), ("XX000", "authority")] {
+        for (code, class) in [
+            ("40001", "transient"),
+            ("42703", "transient"),
+            ("XX000", "authority"),
+        ] {
             let db = TestDb::fresh().await;
             let a = &db.admin;
             let h1 = support::principal(a, "h1").await;
