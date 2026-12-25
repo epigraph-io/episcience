@@ -52,23 +52,42 @@ pub fn is_transient_sqlx(e: &sqlx::Error) -> bool {
     }
 }
 
-/// [`is_transient_sqlx`] for the kernel's repository error.
+/// Whether SQLSTATE `code` says the statement met a schema being changed: a
+/// relation, column or function it names is not there (`42P01`, `42703`,
+/// `42883`), or its cached plan no longer fits (`0A000`). A migration of the
+/// kernel or of EpiScience that runs beside this process causes these.
+fn is_schema_change(code: &str) -> bool {
+    matches!(code, "42P01" | "42703" | "42883" | "0A000")
+}
+
+/// Whether the same request or job may succeed later: a transient failure
+/// ([`is_transient_sqlx`]) or a schema that is being changed. A caller must
+/// bound its retries: a schema that stays wrong answers this too.
 #[must_use]
-pub fn is_transient_db(e: &epigraph_db::DbError) -> bool {
+pub fn is_retryable_sqlx(e: &sqlx::Error) -> bool {
+    is_transient_sqlx(e)
+        || matches!(e, sqlx::Error::Database(d)
+            if d.code().is_some_and(|c| is_schema_change(&c)))
+}
+
+/// [`is_retryable_sqlx`] for the kernel's repository error.
+#[must_use]
+pub fn is_retryable_db(e: &epigraph_db::DbError) -> bool {
     match e {
         epigraph_db::DbError::QueryFailed { source }
-        | epigraph_db::DbError::ConnectionFailed { source } => is_transient_sqlx(source),
+        | epigraph_db::DbError::ConnectionFailed { source } => is_retryable_sqlx(source),
         _ => false,
     }
 }
 
 /// The session error for a failed `Viewer::resolve`: `Viewer::resolve` never
 /// REFUSES (an unknown principal resolves with no groups), so its every error
-/// is a database error; a transient one is [`SessionError::Db`] (the job is
-/// retried), anything else fails closed as [`SessionError::Authority`].
+/// is a database error; one that may pass ([`is_retryable_db`]) is
+/// [`SessionError::Db`] (the job is retried), anything else fails closed as
+/// [`SessionError::Authority`].
 fn resolve_failure(e: &epigraph_db::DbError) -> SessionError {
     // The reason of an authority refusal is stored with the job.
-    if is_transient_db(e) {
+    if is_retryable_db(e) {
         SessionError::Db(format!(
             "the acting principal could not be resolved now: {e}"
         ))
@@ -165,7 +184,7 @@ impl StageSession {
     /// # Errors
     /// [`SessionError::Authority`] when the principal cannot be resolved (it
     /// fails the job closed, before any stage runs); [`SessionError::Db`] when
-    /// the resolution failed transiently (the job is retried).
+    /// the resolution may succeed later (the job is retried).
     pub async fn viewer(&self, acting: Uuid) -> Result<Viewer, SessionError> {
         let Self::Owner(o) = self;
         Viewer::resolve(&o.resolve_pool, acting)
@@ -257,9 +276,10 @@ mod tests {
     use super::*;
 
     /// The transient classes retry; an answer does not. Kills: widening the
-    /// transient set to every database error (a missing relation or a
-    /// permission refusal would then be retried until the attempts run out
-    /// instead of failing closed), and narrowing it to transport errors only.
+    /// transient set to every database error (a permission refusal would then
+    /// be retried until the attempts run out instead of failing closed; a
+    /// missing relation is [`is_schema_change`]'s), and narrowing it to
+    /// transport errors only.
     #[test]
     fn transient_sqlstates_and_errors_are_told_from_answers() {
         for code in [
@@ -272,6 +292,12 @@ mod tests {
         ] {
             assert!(!is_transient_sqlstate(code), "{code}");
         }
+        for code in ["42P01", "42703", "42883", "0A000"] {
+            assert!(is_schema_change(code), "{code}");
+        }
+        for code in ["42501", "40001", "XX000"] {
+            assert!(!is_schema_change(code), "{code}");
+        }
         assert!(is_transient_sqlx(&sqlx::Error::PoolClosed));
         assert!(is_transient_sqlx(&sqlx::Error::PoolTimedOut));
         assert!(is_transient_sqlx(&sqlx::Error::Io(std::io::Error::from(
@@ -279,10 +305,10 @@ mod tests {
         ))));
         assert!(!is_transient_sqlx(&sqlx::Error::RowNotFound));
         assert!(!is_transient_sqlx(&sqlx::Error::ColumnNotFound("x".into())));
-        assert!(is_transient_db(&epigraph_db::DbError::QueryFailed {
+        assert!(is_retryable_db(&epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::PoolClosed
         }));
-        assert!(!is_transient_db(&epigraph_db::DbError::QueryFailed {
+        assert!(!is_retryable_db(&epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::RowNotFound
         }));
     }

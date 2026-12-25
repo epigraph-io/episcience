@@ -64,7 +64,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::clients::call_model;
-use crate::jobs::session::{SessionError, StageSession, StageTx};
+use crate::jobs::session::{is_retryable_db, SessionError, StageSession, StageTx};
 
 // ─── Payload ────────────────────────────────────────────────────────────────
 
@@ -450,7 +450,8 @@ impl SynthesisJobHandler {
             retry_after_secs, ..
         } = &e
         {
-            let reason = e.to_string();
+            tracing::warn!(%synthesis_id, error = %e, "the model provider is unavailable");
+            let reason = e.recorded_reason();
             let written = async {
                 let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
                 SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
@@ -506,6 +507,14 @@ impl SynthesisJobHandler {
     /// Mark the synthesis failed and publish `synthesis.failed`, both only if
     /// it was not at an end already: a complete row (a stage after completion
     /// failed) or a failed one has nothing to announce.
+    ///
+    /// An event that could not be written for a reason that may pass
+    /// ([`is_retryable_db`]) is an error, so the caller's transaction takes the
+    /// failure back too: the queue then ends the synthesis with the job, with
+    /// its own reason, and the event follows from there ([`announce`]). An event
+    /// the database refuses is logged and the failure stands.
+    ///
+    /// [`announce`]: crate::jobs::announce
     async fn write_failure(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -518,7 +527,7 @@ impl SynthesisJobHandler {
             .await
             .map_err(|e| e.to_string())?;
         if failed && self.publish_events {
-            publish::publish_synthesis_event_conn(
+            let published = publish::try_publish_synthesis_event_conn(
                 conn,
                 synthesis_id,
                 "synthesis.failed",
@@ -530,6 +539,13 @@ impl SynthesisJobHandler {
                 }),
             )
             .await;
+            match published {
+                Err(e) if is_retryable_db(&e) => return Err(e.to_string()),
+                Err(e) => {
+                    tracing::warn!(%synthesis_id, error = %e, "synthesis.failed was refused and is not repeated");
+                }
+                Ok(_) => {}
+            }
         }
         Ok(())
     }
@@ -1887,11 +1903,11 @@ mod tests {
         assert!(n.is_empty());
     }
 
-    /// A refusal becomes a job error the worker does not retry, with the
-    /// provider's message in its text; a malformed answer and a transport
-    /// failure stay retryable. Kills: mapping a refusal to `ProcessingFailed`
-    /// (the job is re-run and pays again), and making every LLM error
-    /// permanent.
+    /// A refusal becomes a job error the worker does not retry, which says it
+    /// is a refusal and not the provider's message; a malformed answer and a
+    /// transport failure stay retryable. Kills: mapping a refusal to
+    /// `ProcessingFailed` (the job is re-run and pays again), and making every
+    /// LLM error permanent.
     #[test]
     fn a_refusal_is_a_permanent_job_failure_and_other_llm_errors_retry() {
         let refused = synth_err_to_job_err(SynthesisError::Refused(
@@ -1900,9 +1916,7 @@ mod tests {
         assert!(!refused.should_retry(), "{refused:?}");
         assert!(matches!(refused, JobError::PermanentFailure { .. }));
         assert!(
-            refused
-                .to_string()
-                .contains("LLM refused the request: claude -p stopped by safety classifier"),
+            refused.to_string().ends_with("LLM refused the request"),
             "{refused}"
         );
         for retryable in [
