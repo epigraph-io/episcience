@@ -169,8 +169,13 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
 
 - the first statement is `SELECT public.episcience_assert_kernel_contract(1);`
   (5033 itself opens with the same checks inline; a file after 5054 may open
-  with version 2, and one after 5056 with version 3). A migration that uses an
-  item of a later version also asserts that version;
+  with version 2, and one after 5056 with version 3; no earlier file asserts
+  them). A migration that uses an item of a later version asserts that version
+  first;
+- the assertion function is only ever extended: a replacement keeps the
+  previous header and checks, adds its own after them, has no exception
+  handler, and nothing alters or drops the function;
+- no `E'…'` or `U&'…'` literal;
 - no session `search_path` change; every function is created with
   `SET search_path = public, pg_temp`;
 - every object is `public.`-qualified (the migrator's `search_path` is
@@ -196,8 +201,9 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
   which SQL joins into one string), anywhere;
 - names are read with whitespace around the schema dot removed, and `UPDATE`
   with its whole grammar (`ONLY`, `*`, a bare or quoted alias);
-- every kernel `epigraph_*` name is a contract-v1 name, or a contract-v2 name in
-  a file that asserts version 2 or 3 as a statement of its own, except an
+- every kernel `epigraph_*` name is a contract-v1 name, or a contract-v2 name
+  after a statement of the same file that asserts version 2 or 3 (or in the
+  assertion function itself), except an
   `epigraph_`-prefixed column a migration here declared on an EpiScience table
   (such as `synthesis_provo_edges.epigraph_edge_id`), used as a column (not
   called, not as a role); no kernel `epigraph.*` setting; none of the listed

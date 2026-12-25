@@ -8,6 +8,13 @@
 //!   `SELECT public.episcience_assert_kernel_contract(1);`, or `(2)` after
 //!   5054, the migration that teaches the function contract v2, and version 3
 //!   after 5056.
+//! - `contract`: a file after 5033 may replace the assertion function only as
+//!   the previous definition with more checks after it (same header, the
+//!   version guard first, no exception handler), and never alters, drops or
+//!   renames it; a file before 5054 does not assert version 2, nor one before
+//!   5056 version 3.
+//! - `escape_string`: no `E'…'` or `U&'…'` literal: the reader takes a
+//!   backslash as text, so every literal must end where it looks like it does.
 //! - `lock_timeout`: from 5036 on, the second statement is
 //!   `SET LOCAL lock_timeout = '<n>s'` (or `ms`): these migrations take ACCESS
 //!   EXCLUSIVE locks on tables the running service uses, and without a
@@ -71,8 +78,9 @@
 //! - `not_in_contract`: every kernel `epigraph_*` name in code (bodies and
 //!   string literals included, comments excluded) is one of the contract-v1
 //!   names ([`CONTRACT_NAMES`]), or a contract-v2 name ([`CONTRACT_V2_NAMES`])
-//!   in a file that asserts contract v2 or v3 at top level, or, in column position only (not called, not
-//!   where a role is named), an `epigraph_`-prefixed COLUMN a migration of
+//!   after a top-level assertion of contract v2 or v3 (or in the assertion function
+//!   itself, which checks for them), or, in column position only (not
+//!   called, not where a role is named), an `epigraph_`-prefixed COLUMN a migration of
 //!   this repository declared on an EpiScience table (the outbox's
 //!   `epigraph_edge_id`); no kernel `epigraph.*` setting is named; and
 //!   none of the other excluded objects ([`NOT_IN_CONTRACT`]: the named 114+
@@ -349,8 +357,9 @@ const CONTRACT_NAMES: [&str; 9] = [
 ];
 
 /// The names contract v2 adds (C20). Admitted only in a migration that runs
-/// `SELECT public.episcience_assert_kernel_contract(2)`, or `(3)`, as a statement
-/// of its own, so none relies on them against a kernel nobody checked for them.
+/// `SELECT public.episcience_assert_kernel_contract(2)` as a statement of its
+/// own (or `(3)`, which holds v2) before the first use, so none relies on them against a kernel nobody
+/// checked for them.
 const CONTRACT_V2_NAMES: [&str; 1] = ["epigraph_live_memberships_unbound"];
 
 /// The migration that teaches the assertion function contract v2: later files
@@ -763,6 +772,36 @@ struct Known {
     /// `epigraph_`-prefixed COLUMNS of EpiScience tables (such as the outbox's
     /// `epigraph_edge_id`): EpiScience's own names, not kernel objects.
     columns: BTreeSet<String>,
+    /// Each file's definition of the contract assertion function.
+    contracts: Vec<(i64, ContractFn)>,
+}
+
+/// One definition of `public.episcience_assert_kernel_contract`, whitespace
+/// normalised and without comments.
+#[derive(Debug, Clone)]
+struct ContractFn {
+    /// Everything but the body, `OR REPLACE` left out.
+    header: String,
+    /// The checks: the body after its version guard, up to the final `END`.
+    /// `None` when the body does not open with the guard.
+    checks: Option<String>,
+}
+
+/// The assertion function `st` defines, if it is that statement.
+fn contract_fn(st: &Stmt) -> Option<ContractFn> {
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let header = norm(&st.top).replacen("CREATE OR REPLACE ", "CREATE ", 1);
+    if !header.starts_with("CREATE FUNCTION public.episcience_assert_kernel_contract(") {
+        return None;
+    }
+    let guarded = re(
+        r"^BEGIN IF p_version IS (?:DISTINCT FROM 1|NULL OR p_version NOT IN \([0-9, ]+\)) THEN RAISE EXCEPTION '[^']*', coalesce\(p_version::text, 'NULL'\); END IF; (.*) END;?$",
+    );
+    let body = norm(st.bodies.first()?);
+    Some(ContractFn {
+        header,
+        checks: guarded.captures(&body).map(|c| c[1].to_string()),
+    })
 }
 
 fn known_objects(files: &[(i64, String)]) -> Known {
@@ -828,6 +867,16 @@ fn known_objects(files: &[(i64, String)]) -> Known {
         tables,
         indexes,
         columns,
+        contracts: files
+            .iter()
+            .flat_map(|(n, text)| {
+                split(text)
+                    .iter()
+                    .filter_map(contract_fn)
+                    .map(|c| (*n, c))
+                    .collect::<Vec<_>>()
+            })
+            .collect(),
     }
 }
 
@@ -1103,6 +1152,24 @@ fn lint_file(version: i64, text: &str, known: &Known) -> Vec<Violation> {
         }
     }
 
+    // contract: a version is asserted from the file that teaches it on
+    let asserts =
+        |s: &Stmt, what: &str| s.top.split_whitespace().collect::<Vec<_>>().join(" ") == what;
+    for (n, assertion, taught) in [
+        (2, ASSERT_V2, CONTRACT_V2_VERSION),
+        (3, ASSERT_V3, CONTRACT_V3_VERSION),
+    ] {
+        if version < taught && stmts.iter().any(|s| asserts(s, assertion)) {
+            out.push(v(
+                "contract",
+                format!("version {n} is not known before {taught}"),
+            ));
+        }
+    }
+    let contract_ddl = re(r"\b(?:CREATE|ALTER|DROP)\b[^;]*\bepiscience_assert_kernel_contract\b");
+    let handler = re(r"\bEXCEPTION\s+WHEN\b");
+    let escape_string = re(r"\b(?:E|U&)'");
+
     let session_sp = re(
         r"\bSET\s+(LOCAL\s+|SESSION\s+)?search_path\b|\bset_config\s*\(\s*'search_path'|\bRESET\s+search_path\b",
     );
@@ -1182,6 +1249,41 @@ fn lint_file(version: i64, text: &str, known: &Known) -> Vec<Violation> {
             pieces.push((blank_strings(b), body_scope, false));
             for d in dynamic_sql(b) {
                 pieces.push((d, body_scope, true));
+            }
+        }
+        // contract: the function is only ever extended.
+        let replaces = contract_fn(st);
+        if let Some(new) = replaces.as_ref().filter(|_| version > 5033) {
+            let previous = known.contracts.iter().rfind(|(n, _)| *n < version);
+            let extends = previous.is_some_and(|(_, old)| {
+                old.header == new.header
+                    && match (&old.checks, &new.checks) {
+                        (Some(o), Some(n)) => {
+                            (n == o || n.starts_with(&format!("{o} ")))
+                                && !handler.is_match(&mask_strings(n))
+                        }
+                        _ => false,
+                    }
+            });
+            if !extends {
+                out.push(v(
+                    "contract",
+                    "the assertion function must keep its previous header and checks, in order",
+                ));
+            }
+        }
+        for (i, (piece, _, _)) in pieces.iter().enumerate() {
+            if !(i == 0 && replaces.is_some()) && contract_ddl.is_match(piece) {
+                out.push(v("contract", head(piece)));
+            }
+        }
+        // escape_string: the code itself and every dynamic text
+        for text in std::iter::once(&st.top)
+            .chain(st.bodies.iter())
+            .chain(pieces.iter().filter(|p| p.2).map(|p| &p.0))
+        {
+            if escape_string.is_match(&mask_strings(text)) {
+                out.push(v("escape_string", head(&st.top)));
             }
         }
         // The exact allowlisted detach statements skip the object rules (and
@@ -1287,21 +1389,27 @@ fn lint_file(version: i64, text: &str, known: &Known) -> Vec<Violation> {
     // An EpiScience column named `epigraph_…` is admitted in column position
     // only: never called (`name(`) and never where a role is named.
     let call_after = Regex::new(r"^\s*\(").unwrap();
-    let asserts_v2 = stmts.iter().any(|s| {
-        let norm = s.top.split_whitespace().collect::<Vec<_>>().join(" ");
-        norm == ASSERT_V2 || norm == ASSERT_V3
-    });
-    for m in kernel_name.find_iter(&lower) {
-        let own_column = known.columns.contains(m.as_str())
-            && !call_after.is_match(&lower[m.end()..])
-            && !role_position(&lower[..m.start()]);
-        let in_contract = CONTRACT_NAMES.contains(&m.as_str())
-            || (asserts_v2 && CONTRACT_V2_NAMES.contains(&m.as_str()));
-        if !in_contract && !own_column {
-            out.push(v(
-                "not_in_contract",
-                format!("{} is not a name of the asserted contract", m.as_str()),
-            ));
+    let mut asserted_v2 = false;
+    for st in &stmts {
+        asserted_v2 |= asserts(st, ASSERT_V2) || asserts(st, ASSERT_V3);
+        let admits_v2 = asserted_v2 || contract_fn(st).is_some();
+        let code = std::iter::once(&st.top)
+            .chain(st.bodies.iter())
+            .map(|s| s.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for m in kernel_name.find_iter(&code) {
+            let own_column = known.columns.contains(m.as_str())
+                && !call_after.is_match(&code[m.end()..])
+                && !role_position(&code[..m.start()]);
+            let in_contract = CONTRACT_NAMES.contains(&m.as_str())
+                || (admits_v2 && CONTRACT_V2_NAMES.contains(&m.as_str()));
+            if !in_contract && !own_column {
+                out.push(v(
+                    "not_in_contract",
+                    format!("{} is not a name of the asserted contract", m.as_str()),
+                ));
+            }
         }
     }
     let kernel_setting = Regex::new(r"\bepigraph\.[a-z_]+").unwrap();
@@ -1989,6 +2097,8 @@ fn the_5033_role_creation_is_admitted_at_5033_only() {
     assert!(!rules(5033, MIGRATION_5033_TEXT).contains(&"roles"));
 }
 
+/// The latest file that defines the assertion function.
+const MIGRATION_5056_TEXT: &str = include_str!("../../../migrations/5056_kernel_contract_v3.sql");
 const MIGRATION_5033_TEXT: &str = include_str!("../../../migrations/5033_kernel_contract_v1.sql");
 
 /// Every kernel `epigraph_*` name must be a contract-v1 name, wherever it
@@ -2016,10 +2126,9 @@ fn not_in_contract_is_an_allowlist_over_all_code() {
     }
 }
 
-/// A contract-v2 name needs the v2 assertion, or v3's, which holds v2, as a
-/// statement of the same file.
-/// Kills: admitting it everywhere, or on an assertion a comment, a string or a
-/// function body only mentions.
+/// A contract-v2 name needs the v2 assertion, or v3's, which holds v2, as an
+/// earlier statement of the same file. Kills: admitting it everywhere, after its first use, or on an
+/// assertion a comment, a string or a function body only mentions.
 #[test]
 fn a_contract_v2_name_needs_the_v2_assertion() {
     for name in CONTRACT_V2_NAMES {
@@ -2030,6 +2139,7 @@ fn a_contract_v2_name_needs_the_v2_assertion() {
             format!("{PRE}SELECT '{ASSERT_V2}';\n{uses}"),
             format!("{PRE}DO $d$ BEGIN {ASSERT_V2}; END $d$;\n{uses}"),
             format!("{PRE}-- {ASSERT_V3};\n{uses}"),
+            format!("{PRE}{uses}\n{ASSERT_V2};"),
         ] {
             fires(&without, "not_in_contract");
         }
@@ -2041,6 +2151,88 @@ fn a_contract_v2_name_needs_the_v2_assertion() {
             );
         }
     }
+}
+
+/// Version 2 is asserted from 5054 on, version 3 from 5056 on. Kills: admitting
+/// one in an earlier file, where a fresh database does not know it yet.
+#[test]
+fn contract_fires_on_a_version_before_the_file_that_teaches_it() {
+    for (assertion, taught) in [(ASSERT_V2, 5054), (ASSERT_V3, 5056)] {
+        let sql = format!("{PRE}{assertion};");
+        assert!(rules(taught - 1, &sql).contains(&"contract"));
+        assert!(!rules(taught, &sql).contains(&"contract"));
+        assert!(!rules(5099, &sql).contains(&"contract"));
+    }
+}
+
+/// A later file may replace the assertion function with the same checks and
+/// more after them, and nothing else. Kills: dropping the rule, comparing the
+/// raw text (checks inside a comment would count), or comparing without the
+/// guard in front (checks behind an early return would count).
+#[test]
+fn contract_fires_unless_the_assertion_function_is_extended() {
+    let start = MIGRATION_5056_TEXT
+        .find("CREATE OR REPLACE FUNCTION public.episcience_assert_kernel_contract")
+        .unwrap();
+    let len = MIGRATION_5056_TEXT[start..].find("$fn$;").unwrap() + "$fn$;".len();
+    let current = &MIGRATION_5056_TEXT[start..start + len];
+    let change = |from: &str, to: &str| {
+        assert!(current.contains(from), "{from}");
+        current.replacen(from, to, 1)
+    };
+    let tail = "END\n$fn$;";
+    for ok in [
+        current.to_string(),
+        change("NOT IN (1, 2, 3)", "NOT IN (1, 2, 3, 4)").replace(
+            tail,
+            "IF p_version >= 4 THEN\nRAISE EXCEPTION 'kernel contract v4: x';\nEND IF;\nEND\n$fn$;",
+        ),
+    ] {
+        let r = rules(5099, &format!("{PRE}{ok}"));
+        assert!(!r.contains(&"contract"), "{r:?}");
+    }
+    let checks = "-- >>> contract v1 checks";
+    for bad in [
+        "CREATE OR REPLACE FUNCTION public.episcience_assert_kernel_contract(p_version integer) \
+         RETURNS void LANGUAGE plpgsql STABLE SECURITY INVOKER \
+         SET search_path = public, pg_temp AS $fn$ BEGIN END $fn$;"
+            .to_string(),
+        change("C20 failed", "C20 passed"),
+        change(
+            "kernel contract v3: % failed",
+            "kernel contract v3: % passed",
+        ),
+        change("kernel contract v1: C9 failed", "kernel contract v1: C9"),
+        change(checks, "RETURN;\n    -- >>> contract v1 checks"),
+        change(checks, "/*\n    -- >>> contract v1 checks").replace(tail, "*/ END\n$fn$;"),
+        change("SECURITY INVOKER", "SECURITY DEFINER"),
+        current.replace(tail, "EXCEPTION WHEN OTHERS THEN NULL;\nEND\n$fn$;"),
+        "DROP FUNCTION public.episcience_assert_kernel_contract(integer);".to_string(),
+        "ALTER FUNCTION public.episcience_x() RENAME TO episcience_assert_kernel_contract;"
+            .to_string(),
+        "DO $d$ BEGIN EXECUTE 'DROP FUNCTION public.episcience_assert_kernel_contract(integer)'; \
+         END $d$;"
+            .to_string(),
+    ] {
+        fires(&format!("{PRE}{bad}"), "contract");
+    }
+}
+
+/// Kills: dropping the rule. A backslash would then end a literal somewhere
+/// other than where this reader ends it.
+#[test]
+fn escape_string_fires_on_backslash_literals() {
+    for sql in [
+        format!(r"{PRE}SELECT E'\'; {ASSERT_V2}; --';"),
+        format!("{PRE}SELECT e'x';"),
+        format!("{PRE}SELECT U&'x';"),
+        format!("{PRE}DO $d$ BEGIN PERFORM E'x'; END $d$;"),
+        format!("{PRE}DO $d$ BEGIN EXECUTE 'SELECT E''x'''; END $d$;"),
+    ] {
+        fires(&sql, "escape_string");
+    }
+    let plain = format!("{PRE}SELECT 'type E', 'x', name 'y';");
+    assert!(!rules(5099, &plain).contains(&"escape_string"));
 }
 
 /// `mask_strings` keeps byte offsets and blanks only literal contents; the
