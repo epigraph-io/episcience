@@ -4784,7 +4784,8 @@ async fn a_failure_is_announced_later_when_events_is_locked() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let ended = unannounced(&db, 3).await;
-    let w = deployed_worker(&db, Arc::new(DownLlm)).await;
+    let mut w = deployed_worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
 
     let mut lock = a.begin().await.unwrap();
     sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
@@ -4864,22 +4865,24 @@ async fn events_written_again(a: &PgPool) {
         .expect("unplant");
 }
 
-/// An event that meets a schema being changed is kept for a later pass, however
-/// many passes that takes, and does not hold back the ones behind it; once the
-/// schema is there, it is published exactly once. Kills: the mark cleared, and
-/// a pass that ends at the first such mark.
+/// An event that meets a schema being changed ends the pass and keeps every
+/// mark, however many passes that takes; once the schema is there, each event is
+/// published exactly once. Kills: the mark cleared, and a pass that goes on
+/// after such a mark.
 #[tokio::test]
-async fn a_failure_event_waits_for_a_schema_change_without_holding_back_the_next() {
+async fn a_failure_event_waits_for_a_schema_change() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
-    let w = worker(&db, Arc::new(DownLlm)).await;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
     for code in ["42P01", "42703", "42883", "0A000"] {
         let ended = unannounced(&db, 3).await;
+        // The last one could be written: a pass that got to it would show.
         events_fail(a, ended[2], code).await;
         for _ in 0..3 {
             assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
-            assert_eq!(marked(a).await, ended[..2], "{code}: kept");
-            assert_eq!(failures(a, ended[2]).await.len(), 1, "{code}: the next");
+            assert_eq!(marked(a).await, ended, "{code}: every mark is kept");
+            assert_eq!(failures(a, ended[2]).await.len(), 0, "{code}: pass ended");
         }
         events_written_again(a).await;
         for _ in 0..2 {
@@ -4892,19 +4895,66 @@ async fn a_failure_event_waits_for_a_schema_change_without_holding_back_the_next
     }
 }
 
-/// A schema that stays wrong cannot stop the marks: a pass keeps 50 and gives up
-/// the next, so one behind them all is still announced in the same pass. Kills:
-/// no limit on the marks kept, and a pass that stops at the limit.
+/// No event is lost when more failures wait than one pass announces: 50 go out
+/// in the first pass after the schema is there, the rest in the next, each once.
+/// Kills: a limit on the marks kept, and a pass with no limit.
 #[tokio::test]
-async fn the_failure_events_kept_for_later_are_bounded() {
+async fn every_waiting_failure_event_is_published_however_many() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let ended = unannounced(&db, 52).await;
-    events_fail(a, ended[51], "42703").await;
-    let w = worker(&db, Arc::new(DownLlm)).await;
+    events_fail(a, Uuid::nil(), "42703").await;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        assert_eq!(marked(a).await, ended, "every mark is kept");
+    }
+    events_written_again(a).await;
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
-    assert_eq!(failures(a, ended[51]).await.len(), 1, "behind them all");
-    assert_eq!(marked(a).await, ended[..50], "the oldest are kept");
+    assert_eq!(marked(a).await, ended[50..], "one pass, oldest first");
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    }
+    for s in &ended {
+        assert_eq!(failures(a, *s).await.len(), 1, "published once");
+    }
+}
+
+/// After a pass that failed, a worker and its clones announce nothing until the
+/// pause ends, so an error that lasts is logged once a pause, not at every
+/// claim; then they try again. Kills: no pause, a pause of one clone only, and a
+/// pause that does not end.
+#[tokio::test]
+async fn announcing_pauses_after_a_pass_that_failed() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 1).await;
+    events_fail(a, Uuid::nil(), "42703").await;
+    let log = LogCapture::default();
+    let _guard = log.install();
+    let warnings = || {
+        String::from_utf8_lossy(&log.0.lock().unwrap())
+            .matches("a failed synthesis was not announced")
+            .count()
+    };
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    let clone = w.clone();
+    for w in [&w, &clone, &w] {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        assert_eq!(warnings(), 1, "tried once");
+    }
+
+    let mut brief = worker(&db, Arc::new(DownLlm)).await;
+    brief.announce_delay = Duration::from_millis(200);
+    assert_eq!(brief.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(warnings(), 2);
+    events_written_again(a).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(marked(a).await, ended, "still paused");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(brief.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, ended[0]).await.len(), 1, "after the pause");
 }
 
 /// The retry call fails for a reason that is not "the attempts are used": the

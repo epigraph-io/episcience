@@ -90,6 +90,9 @@ const QUEUE_CALL_FIRST_PAUSE: Duration = Duration::from_millis(500);
 /// it doubles with each further one, up to [`MODEL_PAUSE_MAX`].
 pub const MODEL_PAUSE_FIRST: Duration = Duration::from_secs(60);
 
+/// The pause of [`announce`] after a pass that failed.
+pub const ANNOUNCE_DELAY: Duration = Duration::from_secs(60);
+
 /// The longest pause between two tries of an unavailable model (a longer
 /// retry time given by the provider wins).
 pub const MODEL_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
@@ -417,6 +420,12 @@ pub struct Worker {
     pub model_pause: ModelPause,
     /// The first such pause ([`MODEL_PAUSE_FIRST`]; tests shorten it).
     pub model_pause_first: Duration,
+    /// How long failures are not announced after a pass that failed
+    /// ([`ANNOUNCE_DELAY`]; tests shorten it).
+    pub announce_delay: Duration,
+    /// When that pause ends (shared by clones; a restarted worker tries at
+    /// once).
+    announce_after: Arc<Mutex<Option<std::time::Instant>>>,
     /// The claim lease ([`CLAIM_LEASE`]; tests shorten it).
     pub lease: Duration,
 }
@@ -440,6 +449,8 @@ impl Worker {
             backoff: WorklistBackoff::default(),
             model_pause: ModelPause::default(),
             model_pause_first: MODEL_PAUSE_FIRST,
+            announce_delay: ANNOUNCE_DELAY,
+            announce_after: Arc::default(),
             lease: CLAIM_LEASE,
         }
     }
@@ -632,14 +643,21 @@ impl Worker {
     }
 
     /// Publish `synthesis.failed` for the syntheses the queue itself ended
-    /// ([`announce::announce_failures`]). A failure is logged; the next claim
-    /// tries again.
+    /// ([`announce::announce_failures`]). A failure is logged, and the first
+    /// claim after [`Self::announce_delay`] tries again.
     async fn announce_failures(&self) {
-        if !self.handler.publish_events {
+        let after = || {
+            self.announce_after
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let paused = after().is_some_and(|t| std::time::Instant::now() < t);
+        if paused || !self.handler.publish_events {
             return;
         }
         if let Err(e) = announce::announce_failures(&self.scoped).await {
             tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
+            *after() = Some(std::time::Instant::now() + self.announce_delay);
         }
     }
 
