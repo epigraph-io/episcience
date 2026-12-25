@@ -855,6 +855,61 @@ async fn t_s1_5033_refuses_a_kernel_below_head_110_or_missing_a_function() {
     }
 }
 
+const HIDE_C20: &str =
+    "ALTER FUNCTION public.epigraph_live_memberships_unbound(uuid) RENAME TO moved_away";
+
+/// On a kernel without the C20 function, `run` refuses at 5054 naming it and
+/// applies nothing of it: the ledger, the worklist and the assertion function
+/// stay as they were. With the function back, `run` completes and `verify`
+/// passes. Kills: 5054 without its version 2 assertion, and a 5054 that keeps
+/// part of its work when it refuses.
+#[tokio::test]
+async fn run_refuses_5054_without_c20_and_applies_it_once_c20_is_back() {
+    async fn state(pool: &sqlx::PgPool) -> (Vec<i64>, Vec<String>) {
+        let functions = sqlx::query_scalar(
+            "SELECT pg_get_functiondef(oid) FROM pg_proc \
+              WHERE pronamespace = 'public'::regnamespace \
+                AND proname IN ('episcience_owner_worklist', 'episcience_assert_kernel_contract') \
+              ORDER BY proname",
+        )
+        .fetch_all(pool)
+        .await
+        .expect("functions");
+        (ledger_versions(pool).await, functions)
+    }
+    let db = TestDb::fresh_kernel_only().await;
+    let mut conn = ledger::connect_with(db.admin_options())
+        .await
+        .expect("connect");
+    let before_5054 = ledger::MIGRATOR
+        .iter()
+        .map(|m| m.version)
+        .filter(|n| *n < ledger::LIVE_WORKLIST_VERSION)
+        .max();
+    ledger::run_to(&mut conn, before_5054)
+        .await
+        .expect("everything before 5054");
+    let before = state(&db.admin).await;
+    assert_eq!((before.0.last().copied(), before.1.len()), (before_5054, 2));
+
+    sqlx::raw_sql(HIDE_C20).execute(&db.admin).await.unwrap();
+    let e = ledger::run(&mut conn)
+        .await
+        .expect_err("run must refuse")
+        .to_string();
+    assert!(e.contains("kernel contract v2: C20 failed"), "{e}");
+    assert_eq!(state(&db.admin).await, before, "nothing of 5054 is applied");
+
+    sqlx::raw_sql(
+        "ALTER FUNCTION public.moved_away(uuid) RENAME TO epigraph_live_memberships_unbound",
+    )
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    ledger::run(&mut conn).await.expect("run completes");
+    ledger::verify(&mut conn).await.expect("verify passes");
+}
+
 async fn contract_functions(pool: &sqlx::PgPool) -> i64 {
     sqlx::query_scalar(
         "SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace \
@@ -904,7 +959,8 @@ async fn run_refuses_a_foreign_kernel_ledger_row_before_applying_anything() {
 /// `episcience-migrate verify` passes on the template and refuses a database
 /// with a broken item, a pending, failed, re-checksummed or unknown ledger
 /// version, or a foreign kernel-ledger row.
-/// Kills: a verify that only prints (the deploy guard would always pass).
+/// Kills: a verify that only prints (the deploy guard would always pass), and
+/// one that asserts contract version 1 (C20 would go unnoticed).
 #[tokio::test]
 async fn verify_passes_on_the_template_and_refuses_each_failure_class() {
     let db = TestDb::fresh().await;
@@ -922,6 +978,17 @@ async fn verify_passes_on_the_template_and_refuses_each_failure_class() {
         .expect_err("C11 broken")
         .to_string();
     assert!(e.contains("kernel contract v1: C11 failed"), "{e}");
+
+    let db = TestDb::fresh().await;
+    let mut conn = ledger::connect_with(db.admin_options())
+        .await
+        .expect("connect");
+    sqlx::raw_sql(HIDE_C20).execute(&db.admin).await.unwrap();
+    let e = ledger::verify(&mut conn)
+        .await
+        .expect_err("C20 broken")
+        .to_string();
+    assert!(e.contains("kernel contract v2: C20 failed"), "{e}");
 
     let db = TestDb::fresh().await;
     let mut conn = ledger::connect_with(db.admin_options())
