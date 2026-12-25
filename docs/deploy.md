@@ -524,20 +524,11 @@ a real model's name before this version may be a mock one (both had the same nam
 
 ## Contract v3: workflows and runs (5056)
 
-Before `run`, as the migration owner, check what 5056 asserts of the kernel. Each column must be `t`:
+Before `run`, as the migration owner, run the read-only check. It lists what the database lacks for 5056 (keys,
+columns, row security, grants, owners; the kernel at migration 426 or later) and must return no row:
 
-```sql
-SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                WHERE i.indrelid = 'public.workflows'::regclass AND i.indisunique AND i.indnkeyatts = 1
-                  AND i.indpred IS NULL AND a.attname = 'id') AS workflows_id,
-       EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                WHERE i.indrelid = 'public.experiments'::regclass AND i.indisunique AND i.indnkeyatts = 1
-                  AND i.indpred IS NULL AND a.attname = 'id') AS experiments_id,
-       has_table_privilege('epigraph_app', 'public.workflows', 'SELECT')
-         AND has_table_privilege('epigraph_app', 'public.experiments', 'SELECT') AS app_reads,
-       has_table_privilege('epigraph_maintenance', 'public.workflows', 'SELECT')
-         AND has_table_privilege('epigraph_maintenance', 'public.workflows', 'UPDATE')
-         AND has_table_privilege('epigraph_maintenance', 'public.experiments', 'SELECT') AS maintenance;
+```sh
+psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5056-check.sql
 ```
 
 ```sh
