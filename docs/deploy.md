@@ -264,10 +264,10 @@ Both binaries check tenancy contract v2 (`docs/tenancy-contract.md`) right after
 database and before serving. The journal then shows either `tenancy contract v2 probe OK` or
 `tenancy contract v2 probe failed: <item>: expected …; …` followed by a non-zero exit. A refusal
 means the kernel no longer provides an object EpiScience relies on (a revoked grant, a missing
-function), the EpiScience schema was not migrated before the binaries were installed (item `S1`),
-or the database login the process uses does not inherit the kernel application role's privileges
-(item `S2`: a missing `GRANT epigraph_app TO <login>`, or a NOINHERIT grant); fix that, never the
-check.
+function), migration 5033 was never applied to the database (item `S1`), or the database login the
+process uses does not inherit the kernel application role's privileges (item `S2`: a missing
+`GRANT epigraph_app TO <login>`, or a NOINHERIT grant); fix that, never the check. The probe does not show whether the later migrations are applied (5054, for example):
+`episcience-migrate verify` does, so it must exit 0 before the binaries are installed.
 
 ## Tenancy columns (5034, 5035): an expand, a data step, a contract
 

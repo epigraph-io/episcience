@@ -47,7 +47,7 @@ the assertion function; "probe" = the boot probe.
 | C14 | `epigraph_app` USAGE on `public.events_graph_version_seq` | event publishing (a missing grant would make events vanish silently) | yes | yes |
 | C15 | `epigraph_app` SELECT on `public.revoked_access_tokens` (kernel migration 141's access-token denylist; probe only, added after 5033) | both bearer gates look up every request's token `jti` there and fail closed (503) when it cannot be read, so a kernel without it would boot and refuse every authenticated request | no | yes |
 | L1 | `public.syntheses.autonomy_level` (EpiScience's own legacy head) | 5033 applies on top of the 5032 baseline only | yes | yes |
-| S1 | `public.episcience_assert_kernel_contract(integer)` (EpiScience's own 5033) | a binary built for contract v1 refuses a database not migrated to it | no | yes |
+| S1 | `public.episcience_assert_kernel_contract(integer)` (EpiScience's own 5033) | a binary refuses a database 5033 never reached. S1 does not tell which later migrations are applied, nor which contract versions the function knows: `episcience-migrate verify` checks both | no | yes |
 | S2 | the connecting login itself: `pg_has_role(session_user, 'epigraph_app', 'USAGE')`, and its own INSERT on `claims`/`edges`/`events`, USAGE on the events sequence, EXECUTE on the C12 functions, SELECT on the C15 denylist (each passes on a MISSING object, which is the C-item's failure) | C1-C15 check what the kernel grants `epigraph_app`; a login that is not an inheriting member of it (a missing grant, or NOINHERIT) would pass them all and lose writes silently | no | yes |
 
 C11-C14 are probed at boot as well as asserted by the preamble because each
