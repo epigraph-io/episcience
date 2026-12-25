@@ -725,7 +725,7 @@ fn citation_error(reason: VerificationReason) -> SynthesisError {
             token,
             claim_id: Some(claim_id),
         } => SynthesisError::AbbreviatedCitation { token, claim_id },
-        reason => SynthesisError::Validation(format!("citation check: {reason:?}")),
+        reason => SynthesisError::Citation(format!("{reason:?}")),
     }
 }
 
@@ -895,6 +895,7 @@ where
     ///
     /// - [`SynthesisError::HallucinatedClaimId`] — citation not in cluster.
     /// - [`SynthesisError::AbbreviatedCitation`] — a member cited by a prefix.
+    /// - [`SynthesisError::Citation`] — a shortened id that is no member's.
     /// - [`SynthesisError::UncitedMember`] — a member not cited by full id.
     /// - [`SynthesisError::Validation`] — a missing or blank `title`/`summary`,
     ///   or a `title` over 200 characters.
@@ -1062,6 +1063,7 @@ where
             Err(
                 e @ (SynthesisError::HallucinatedClaimId(_)
                 | SynthesisError::AbbreviatedCitation { .. }
+                | SynthesisError::Citation(_)
                 | SynthesisError::Validation(_)
                 | SynthesisError::CostBudgetExceeded { .. }),
             ) => miscited

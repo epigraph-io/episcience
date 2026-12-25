@@ -13,6 +13,9 @@ pub enum SynthesisError {
     UncitedMember(Uuid),
     #[error("narration cited cluster member {claim_id} by the abbreviated id [{token}]")]
     AbbreviatedCitation { token: String, claim_id: Uuid },
+    /// A citation rule broken in a way that names no member of the cluster.
+    #[error("citation check: {0}")]
+    Citation(String),
     #[error("compose stage violated cluster anchor: {cluster_id}")]
     ComposeAnchorViolation { cluster_id: Uuid },
     #[error("LLM call budget exceeded: limit {limit}")]
@@ -87,13 +90,21 @@ pub const REASON_LIMITED: &str = "the model provider's usage limit is reached";
 pub const REASON_OUTAGE: &str = "the model provider is unavailable";
 /// [`SynthesisError::recorded_reason`] of a refused prompt.
 pub const REASON_REFUSED: &str = "LLM refused the request";
+/// [`SynthesisError::recorded_reason`] of a citation that is not a claim's full
+/// id.
+pub const REASON_CITATION: &str = "the text cites a claim by something other than its full id";
 
 impl SynthesisError {
     /// The reason stored on the synthesis and its job and sent in
     /// `synthesis.failed`. A database or provider failure gives a fixed text:
     /// the database's or provider's own words (the `Display` text) are for the
-    /// server log.
+    /// server log. So are the model's words in a citation.
+    ///
+    /// Every variant is named, so a new one does not compile until its stored
+    /// text is chosen. A reason can be the job's last word: none promises a
+    /// later attempt.
     #[must_use]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn recorded_reason(&self) -> String {
         match self {
             Self::Db(_) => REASON_DATABASE.to_string(),
@@ -106,7 +117,18 @@ impl SynthesisError {
             } => REASON_LIMITED.to_string(),
             Self::Unavailable { .. } => REASON_OUTAGE.to_string(),
             Self::Refused(_) => REASON_REFUSED.to_string(),
-            other => other.to_string(),
+            Self::AbbreviatedCitation { .. } | Self::Citation(_) => REASON_CITATION.to_string(),
+            // This code's own words, numbers and ids.
+            Self::EmptyResult
+            | Self::SubgraphTooLarge
+            | Self::HallucinatedClaimId(_)
+            | Self::UncitedMember(_)
+            | Self::ComposeAnchorViolation { .. }
+            | Self::CostBudgetExceeded { .. }
+            | Self::BudgetTooSmall { .. }
+            | Self::InvalidRequest(_)
+            | Self::Panicked
+            | Self::Validation(_) => self.to_string(),
         }
     }
 }
@@ -115,7 +137,8 @@ impl SynthesisError {
 mod tests {
     use super::*;
 
-    /// Kills: a database's or provider's own words in a stored reason, one
+    /// Kills: a database's, provider's or model's own words in a stored reason,
+    /// a reason that promises another attempt (it may be the last), one
     /// reason for a failure and a refusal or for a limit and an outage, and a
     /// fixed text over an error whose words are this code's.
     #[test]
@@ -136,6 +159,14 @@ mod tests {
             (unavailable(Some(5)), REASON_LIMITED),
             (unavailable(None), REASON_OUTAGE),
             (SynthesisError::Refused(planted()), REASON_REFUSED),
+            (SynthesisError::Citation(planted()), REASON_CITATION),
+            (
+                SynthesisError::AbbreviatedCitation {
+                    token: planted(),
+                    claim_id: Uuid::nil(),
+                },
+                REASON_CITATION,
+            ),
         ] {
             assert_eq!(e.recorded_reason(), reason);
             assert!(!reason.contains("later"), "no promise: {reason}");

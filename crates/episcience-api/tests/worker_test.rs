@@ -4841,3 +4841,50 @@ async fn a_refused_failure_event_does_not_hold_back_the_next() {
     assert_eq!(failures(a, ended[1]).await.len(), 1, "the next one");
     assert_eq!(marked(a).await, Vec::<Uuid>::new());
 }
+
+/// Always answers with the same summary.
+struct CitesLlm(&'static str);
+
+#[async_trait]
+impl LlmProvider for CitesLlm {
+    fn name(&self) -> &str {
+        "cites"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "cites"
+    }
+    async fn complete_json(&self, _: &str) -> Result<serde_json::Value, LlmError> {
+        Ok(serde_json::json!({"title": "t", "summary": self.0}))
+    }
+}
+
+/// A shortened id the model wrote, that is no member's, fails the synthesis with
+/// a fixed reason on its row, its job and its event. Kills: the model's token in
+/// any of them.
+#[tokio::test]
+async fn a_shortened_citation_is_recorded_with_a_fixed_reason() {
+    use episcience_core::synthesis::errors::REASON_CITATION;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(CitesLlm("Seen in [1a2b3c4d]."))).await;
+    let of_the_job = format!("job processing failed: {REASON_CITATION}");
+    let failed = JobOutcome::Failed {
+        job: s,
+        reason: of_the_job.clone(),
+    };
+    assert_eq!(w.run_once().await.unwrap(), failed);
+    assert_eq!(job(a, s).await.1, Some(of_the_job));
+    assert_eq!(told(a, s).await.1.as_deref(), Some(REASON_CITATION));
+    let events = failures(a, s).await;
+    assert_eq!(events[0].1["failure_reason"], REASON_CITATION);
+}
