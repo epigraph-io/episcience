@@ -82,9 +82,9 @@ pub const REASON_WRITE_REFUSED: &str =
 pub const REASON_PROVIDER: &str =
     "a call to a model provider failed or gave no usable answer; it can be tried again";
 /// [`SynthesisError::recorded_reason`] of a usage or rate limit.
-pub const REASON_LIMITED: &str = "the model provider's usage limit is reached; it is tried later";
+pub const REASON_LIMITED: &str = "the model provider's usage limit is reached";
 /// [`SynthesisError::recorded_reason`] of a provider outage.
-pub const REASON_OUTAGE: &str = "the model provider is unavailable; it is tried later";
+pub const REASON_OUTAGE: &str = "the model provider is unavailable";
 /// [`SynthesisError::recorded_reason`] of a refused prompt.
 pub const REASON_REFUSED: &str = "LLM refused the request";
 
@@ -138,6 +138,7 @@ mod tests {
             (SynthesisError::Refused(planted()), REASON_REFUSED),
         ] {
             assert_eq!(e.recorded_reason(), reason);
+            assert!(!reason.contains("later"), "no promise: {reason}");
             assert!(e.to_string().contains("PLANTED"), "the log keeps it: {e}");
         }
         let own = SynthesisError::Validation("no title".into());
