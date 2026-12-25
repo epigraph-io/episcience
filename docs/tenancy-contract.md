@@ -11,15 +11,15 @@ Nothing outside the list may be referenced; everything on it is asserted.
 | Place | What | Fails how |
 |---|---|---|
 | Migration 5033 | an inline check (the file's first statement) | the migration refuses, naming the first missing item; nothing of 5033 is created |
-| `public.episcience_assert_kernel_contract(version)` | the same checks, created by 5033; **every later EpiScience migration calls it first**. From 5054 it knows version 2 as well, which adds C20; version 1 keeps its checks | that migration refuses, naming the item |
+| `public.episcience_assert_kernel_contract(version)` | the same checks, created by 5033; **every later EpiScience migration calls it first**. From 5054 it knows version 2 as well, which adds C20, and from 5056 version 3, which adds C16 and C18; an earlier version keeps its checks | that migration refuses, naming the item |
 | Boot probe (`episcience_db::tenancy_contract::probe`) | the server and the MCP binary, right after connecting and before serving | the process exits non-zero, listing every failed item |
 | `episcience-migrate verify` | the function above plus ledger consistency | non-zero exit (the deploy guard) |
 | CI (`kernel_contract` tests) | all of the above against the schema the **pinned** kernel rev builds, plus a negative case per item except C1 (see the residuals register) | red build |
 | Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the whole test suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
 
-The preamble and `verify` fail with `kernel contract v1: <item> failed: …`
-(`v2` for C20; `verify` asserts version 2); the
-boot probe fails with `tenancy contract v2 probe failed: <item>: expected …`
+The preamble and `verify` fail with `kernel contract v<N>: <item> failed: …`
+(`N` is the version that added the item; `verify` asserts version 3); the boot probe fails with
+`tenancy contract v3 probe failed: <item>: expected …`
 (every failed item, separated by `;`).
 
 ## Version 1 (migration 5033)
@@ -62,7 +62,7 @@ connected as actually holds those privileges. The probe uses only catalog reads 
 application login; the three row-content items (C6-C8) are left to the
 preamble, which runs as the migration owner.
 
-## Version 2 (migration 5054, `CONTRACT_VERSION = 2`)
+## Version 2 (migration 5054)
 
 Every item of version 1, and:
 
@@ -70,10 +70,53 @@ Every item of version 1, and:
 |---|---|---|---|---|
 | C20 | `public.epigraph_live_memberships_unbound(uuid)` returning `TABLE(group_id uuid, role text)` (kernel migration 236), EXECUTE by `epigraph_maintenance` | the owner worklist, a maintenance-owned definer, asks which groups each job principal is a live member of. The C12 function answers only for the session's own principal, and the worklist runs before one is set | yes (version 2) | yes |
 
-Items C16 to C19 are reserved for the native research structure.
-
 The kernel grants the C20 function to no application login: only a
 maintenance-owned definer calls it.
+
+## Version 3 (migration 5056, `CONTRACT_VERSION = 3`)
+
+Every item of version 2, and the kernel objects two EpiScience rows point at.
+Numbers C17 and C19 are reserved for items that wait on kernel tables.
+
+| Item | Kernel object | Why EpiScience needs it | Assertion | Probe |
+|---|---|---|---|---|
+| C16 | `public.workflows(id, owner_group_id, visibility)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`, UPDATE by `epigraph_maintenance` (a row lock needs it); row security enabled | `protocols.workflow_id`: the workflow generation a protocol presents | yes | yes |
+| C18 | `public.experiments(id, hypothesis_id)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`. `public.claims`: row security enabled, SELECT by `epigraph_app`, UPDATE by `epigraph_maintenance` (a row lock needs it) | `run_samples`: the samples a run consumed, produced or measured. A run is a kernel experiment, and it is as visible as the claim it tests | yes | yes |
+
+What EpiScience holds on its side of each:
+
+- **A kernel delete is never blocked.** A foreign key from an EpiScience table
+  to a kernel table that 5056 or a later migration adds says `ON DELETE CASCADE`
+  or `ON DELETE SET NULL`, never RESTRICT or the default. Deleting a workflow
+  deletes the protocols that present it; deleting a run deletes its
+  `run_samples` rows and leaves the samples.
+- **`protocols.workflow_id`** is optional: a protocol that names no workflow is
+  as it was. A protocol is never visible beyond its workflow: a `group`
+  workflow takes only `group` protocols of its own group, and a workflow
+  narrowed later hides its protocols from whoever no longer reads it. It is set
+  when the protocol is written; only the migration owner may change it.
+- **`protocols.supersedes`** is not a foreign key any more, so that a protocol
+  can go with its workflow while a later version stays. The later version keeps
+  the id it names, which its content hash covers. Triggers hold the rest: a
+  version is written only over a protocol that exists, a superseded protocol is
+  deleted only with its workflow (or in one statement with its versions), a
+  protocol's id never changes, and an id that a version still names is not given
+  to another protocol, whoever writes it. These read what is committed now, so a
+  protocol is written, and deleted by itself, only in a READ COMMITTED
+  transaction.
+- **`run_samples`** takes its sample's pair and follows it. A run whose
+  hypothesis is a `group` claim takes only `group` samples of that claim's
+  group; the links of a run whose hypothesis the reader cannot read are hidden;
+  a run without a hypothesis takes no samples and shows none.
+
+`episcience-migrate verify` refuses while one of these guards is disabled or a
+key does not cascade. `docs/runbooks/5056-check.sql` asks before the migration
+for all it needs, kernel migration 426 included, which gives a run its own row
+security.
+
+No route or tool writes either link yet. The route that will write
+`workflow_id` locks the workflow before the predecessor, the order a workflow's
+delete takes them in.
 
 **Rust contract** (compile-time, versioned by the kernel pin, see
 `docs/kernel-pin.md`): `ScopedPool::{connect_with_options, begin_as, read_as,
@@ -92,9 +135,9 @@ assert_production_secret}`.
 
 What the migration lint enforces of this, in code (comments excluded; bodies
 and string literals included): every kernel `epigraph_*` name must be one of
-the contract-v1 names (`epigraph_app`, `epigraph_maintenance`, the five C2
+the contract's names (`epigraph_app`, `epigraph_maintenance`, the five C2
 functions, the two C12 functions), or C20's function in a migration that
-asserts version 2 as a statement of its own, which refuses the 114+ functions, the
+asserts version 2 or 3 as a statement of its own, which refuses the 114+ functions, the
 kernel's prefixed tenancy trigger functions and the operator-link siblings;
 no kernel `epigraph.*` setting may be named; and an explicit list refuses
 `tenancy_exempt` and the kernel's unprefixed trigger functions at the pinned
@@ -217,7 +260,8 @@ whoever owns the row.
 ## Row security and the definer set (migrations 5036, 5037)
 
 5036 enables AND forces row level security on the 14 tables of the baseline,
-and 5045 on the fifteenth, `blob_claims`. Every policy
+5045 on the fifteenth, `blob_claims`, and 5056 on the sixteenth,
+`run_samples`. Every policy
 opens with the kernel's two bypass arms (`epigraph_bypass()`,
 `epigraph_definer_bypass()`), so the migration owner and the
 maintenance-owned definers pass, and calls no function outside the
@@ -225,14 +269,15 @@ contract-v1 helpers.
 
 | Kind | Tables | Policies |
 |---|---|---|
-| T-PUB | the eleven ownership tables (`syntheses`, `samples`, `protocols`, `blobs`, the synthesis children except the job, `sample_claims`, `blob_claims`) | `<t>_tenancy` FOR ALL: read = public OR owned by a session group (the kernel viewer's order, so `/* {VISIBILITY:x} */` splices read the same rows); write = owned by a WRITABLE group. RESTRICTIVE `<t>_update_owner` and `<t>_delete_owner`: changing or removing a row needs write access to its current owner (a public row is readable by all, editable by its owners only) |
+| T-PUB | the twelve ownership tables (`syntheses`, `samples`, `protocols`, `blobs`, the synthesis children except the job, `sample_claims`, `blob_claims`, `run_samples`) | `<t>_tenancy` FOR ALL: read = public OR owned by a session group (the kernel viewer's order, so `/* {VISIBILITY:x} */` splices read the same rows); write = owned by a WRITABLE group. RESTRICTIVE `<t>_update_owner` and `<t>_delete_owner`: changing or removing a row needs write access to its current owner (a public row is readable by all, editable by its owners only) |
 | T-PRIV | `synthesis_jobs` | read = owned by a session group (no public arm); insert = writable group AND the job acts as the session principal; UPDATE / DELETE: bypass arms only (the queue definers) |
 | T-APPEND | `countersignatures` | read and insert as T-PUB; UPDATE / DELETE: bypass arms only |
 | T-CTRL | `synthesis_shares`, `episcience_worker_state` | one FOR ALL policy, bypass arms only |
 | R | `synthesis_claim_membership`, `sample_claims`, `blob_claims`, `countersignatures`, `synthesis_provo_edges` (claim targets) | RESTRICTIVE `<t>_claim_visible`: the cited claim must be readable under the SESSION's own row security on `claims`, so a claim narrowed out of a reader's reach hides every row citing it at once |
+| R | `protocols`, `run_samples` | RESTRICTIVE `protocols_workflow_visible` (the workflow, where one is named) and `run_samples_run_visible` (the run and its hypothesis claim): the same rule for the two links of contract v3 |
 
 Every write names a principal: a statement-level guard (`tenancy_05_principal`,
-SECURITY INVOKER) refuses (42501) any INSERT, UPDATE or DELETE on the 13
+SECURITY INVOKER) refuses (42501) any INSERT, UPDATE or DELETE on the 14
 tenancy tables by a non-privileged session that carries no principal, before
 any row is considered. Row security alone would let a session holding groups
 but no principal write by group, and would turn an unstamped UPDATE or DELETE
@@ -249,13 +294,13 @@ answers as for a row with no members, so it says nothing about rows the
 caller cannot read). The parent and prerequisite halves stay on the
 session's rows.
 
-Grant matrix (every other grantee holds nothing on the 15; the kernel's
+Grant matrix (every other grantee holds nothing on the 16; the kernel's
 default privileges are revoked first):
 
 | Tables | kernel app role | `episcience_rw` | kernel maintenance |
 |---|---|---|---|
 | the kept-SELECT set (the EpiScience tables the kernel's entity registry names; today `syntheses`) | SELECT | as below | as below |
-| the eleven ownership tables | none (except kept-SELECT) | S, I, U, D | S, I, U, D |
+| the twelve ownership tables | none (except kept-SELECT) | S, I, U, D | S, I, U, D |
 | `synthesis_jobs`, `countersignatures` | none | S, I | S, I, U, D |
 | the two frozen tables | none | none | S, I, U, D |
 
@@ -270,12 +315,15 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_maint_backfill_owners`, `episcience_maint_backfill_reverse` | 5034 | `episcience_maint_ops` | the one-shot legacy re-own and its manifest-bound reverse |
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
+| `episcience_propagate_run_sample_tenancy` | 5056 | (trigger) | a sample's run links follow the sample's pair; refuses to make a sample public while it is linked to a run whose hypothesis is not |
+| `episcience_protocol_id_unused` | 5056 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
+| `episcience_protocol_predecessor_kept` | 5056 | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
 | `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
 | `episcience_queue_take_failure` | 5047 | `episcience_queue` | hands out one synthesis that the claim or the finish marked failed (its id, the job's principal and workflow run, the reason), once, for its `synthesis.failed` event |
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
-| `episcience_lock_readable` | 5051 | `episcience_rw` | locks one synthesis, sample or claim `FOR SHARE` until the transaction ends, for the insert guards and for `figures.rs::link_all`; only a row the caller may read, and it says nothing about any other id |
+| `episcience_lock_readable` | 5051, 5056 | `episcience_rw` | locks one synthesis, sample, claim or workflow `FOR SHARE` until the transaction ends, for the insert guards and for `figures.rs::link_all`; only a row the caller may read, and it says nothing about any other id |
 | `episcience_owner_worklist` | 5037, 5054 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; from 5054 by the kernel's live memberships (C20), the rule the worker's own session is resolved by, so a member through a role counts while the role does; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
 | `episcience_maint_sweep_narrowed` | 5037, 5050, 5052 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it). From 5052 a public version of a `group` protocol becomes `group` as well, along the chain of versions |
@@ -462,7 +510,7 @@ it.
 | Blob hash oracle | the content-addressed blob store reveals whether content with a given hash exists | open |
 | External blob locations | an external blob's `location_uri` is part of its row, so every reader of the blob sees it (metadata, the `/download` answer): for a PUBLIC external blob, or one on a public sample, that is every token holder, and the URI can name an instrument host, a volume or a bucket | by design (the location is what the blob is); register a blob whose location names infrastructure with `visibility: group`, or on a sample that is `group` |
 | Self-attested external verification | any writer of an external blob's owner group may post an observation (`POST /api/v1/eln/blobs/{id}/verification`), including the agent that registered it, with no access to the store; the server only compares the posted hash with the row's. `GET .../verify` therefore never answers `integrity_ok` for an external blob (always null: the server re-hashed nothing) and shows the attestation instead: `verify_status`, `last_verified_by`, `uploader_id` and `self_attested` | accepted (operator 2026-11-17, backlog b7a15c4f): `integrity_ok` is never set for external blobs; a consumer that needs an independent attestation checks `self_attested` and `last_verified_by` |
-| Kernel foreign keys (RS6) | `countersignatures.claim_id` (RESTRICT) and `sample_claims` and `blob_claims` (CASCADE) reference kernel claims | open |
+| Kernel foreign keys (RS6) | `countersignatures.claim_id` (RESTRICT) and `sample_claims` and `blob_claims` (CASCADE) reference kernel claims; the references to kernel agents and groups written before 5056 are RESTRICT. The rule of contract v3 holds for keys added from 5056 on | open |
 | Public-only seeding | until the engine offers connection-scoped reads, the worker seeds and scores public claims only, so a principal's private claims do not join their new syntheses (fails safe). A wiki article's theme seed is public-only too, so `wiki_generate_article` counts only a theme's public members | kernel engine stamped reads, then the EpiScience follow-up (including widening the wiki gate in `KernelClaimRepository::theme_for_wiki_as`, whose doc gives the predicate) |
 | Recall audit rows | the kernel's pool-based recall entry point writes an instance-wide audit row carrying the query text and the returned claim ids | the same follow-up (stage 1 on the connection-scoped recall) |
 | Suspended-client jobs | jobs already queued by a since-suspended OAuth client run until the job age cap (24 hours) | the age cap |

@@ -21,6 +21,7 @@ BEGIN
     IF (SELECT count(*) FROM pg_catalog.pg_policy p
           JOIN pg_catalog.pg_class c ON c.oid = p.polrelid
          WHERE c.relnamespace = 'public'::pg_catalog.regnamespace
+           AND p.polname <> 'protocols_workflow_visible' -- 5056's
            AND c.relname IN ('syntheses', 'synthesis_clusters', 'synthesis_embeddings', 'synthesis_staleness_events', 'synthesis_provo_edges', 'synthesis_claim_membership', 'synthesis_jobs', 'synthesis_shares', 'samples', 'sample_claims', 'protocols', 'blobs', 'countersignatures', 'episcience_worker_state')) <> 44 THEN
         RAISE EXCEPTION 'the 5036 policies are not all present; this script restores grants and flags only';
     END IF;

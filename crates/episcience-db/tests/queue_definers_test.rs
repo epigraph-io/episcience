@@ -602,10 +602,14 @@ async fn the_5047_undo_puts_running_jobs_back() {
     admin_job(a, s, h1.agent, "queued", "-1 minute").await;
     let w = login_pool(&db, WORKER_LOGIN).await;
     assert_eq!(claim_next(&w).await.expect("claimed").0, s);
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5056 is undone first");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
         .execute(a)
         .await
-        .expect("5054 is undone first");
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(a)
         .await
