@@ -20,7 +20,7 @@ const REST_BIN: &str = env!("CARGO_BIN_EXE_episcience-server");
 const MCP_BIN: &str = env!("CARGO_BIN_EXE_episcience-mcp-server");
 /// A secret that passes the strength rule (>= 32 bytes, not the dev literal).
 const BOOT_SECRET: &str = "boot-test-secret-0123456789abcdef-e1c";
-const PROBE_OK: &str = "tenancy contract v1 probe OK";
+const PROBE_OK: &str = "tenancy contract v2 probe OK";
 /// Logged by the REST server only after the probe (and every other boot
 /// refusal): it is about to serve.
 const RECONCILE_LINE: &str = "EpiScience ELN server listening on";
@@ -158,7 +158,7 @@ async fn both_binaries_refuse_a_database_missing_c11() {
         rest.output
     );
     assert!(
-        rest.output.contains("contract v1 probe failed") && rest.output.contains("C11"),
+        rest.output.contains("contract v2 probe failed") && rest.output.contains("C11"),
         "REST must name C11:\n{}",
         rest.output
     );
@@ -176,7 +176,7 @@ async fn both_binaries_refuse_a_database_missing_c11() {
         mcp.output
     );
     assert!(
-        mcp.output.contains("contract v1 probe failed") && mcp.output.contains("C11"),
+        mcp.output.contains("contract v2 probe failed") && mcp.output.contains("C11"),
         "MCP must name C11:\n{}",
         mcp.output
     );

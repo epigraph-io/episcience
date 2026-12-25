@@ -1,4 +1,5 @@
-//! R10 (tenancy contract v1) and T-S1 (5033 refuses a drifted kernel).
+//! R10 (tenancy contract v1, and v2 of migration 5056) and T-S1 (5033 refuses a
+//! drifted kernel).
 //!
 //! Contract v1 is asserted in three copies: the inline DO block that opens
 //! migration 5033, `public.episcience_assert_kernel_contract(1)` (which every
@@ -21,6 +22,7 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection};
 
 const MIGRATION_5033: &str = include_str!("../../../migrations/5033_kernel_contract_v1.sql");
+const MIGRATION_5056: &str = include_str!("../../../migrations/5056_kernel_contract_v2.sql");
 
 /// The migration's first statement: the inline DO block.
 fn inline_do() -> &'static str {
@@ -52,8 +54,9 @@ fn regions(s: &str) -> Vec<&str> {
     out
 }
 
-/// The DO block and the function carry the SAME checks. Kills: editing one
-/// copy (a new item, a changed threshold, a dropped check) without the other.
+/// The DO block, the function and 5056's restatement of the function carry the
+/// SAME v1 checks. Kills: editing one copy (a new item, a changed threshold, a
+/// dropped check) without the others.
 #[test]
 fn the_inline_check_and_the_function_carry_identical_checks() {
     let r = regions(MIGRATION_5033);
@@ -63,6 +66,9 @@ fn the_inline_check_and_the_function_carry_identical_checks() {
         regions(inline_do()).len() == 1,
         "the first region must sit inside the opening DO block"
     );
+    let restated = regions(MIGRATION_5056);
+    assert_eq!(restated.len(), 1, "5056 holds the v1 region once");
+    assert_eq!(restated[0], r[1], "5056 changed the v1 checks");
 }
 
 fn db_error(r: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> String {
@@ -78,34 +84,40 @@ async fn run_inline(pool: &sqlx::PgPool) -> String {
 }
 
 async fn run_function(pool: &sqlx::PgPool) -> String {
+    run_version(pool, 1).await
+}
+
+async fn run_version(pool: &sqlx::PgPool, version: i32) -> String {
     db_error(
-        sqlx::query("SELECT public.episcience_assert_kernel_contract(1)")
+        sqlx::query("SELECT public.episcience_assert_kernel_contract($1)")
+            .bind(version)
             .execute(pool)
             .await,
     )
 }
 
-/// Positive: on the kernel the pin builds, all three copies pass, and the
+/// Positive: on the kernel the pin builds, all copies of v1 and v2 pass, and the
 /// probe reports every non-row item checked and exactly C6/C7/C8 skipped.
 /// Kills: an item whose check is wrong on the real kernel (a false refusal
 /// would stop every deploy).
 #[tokio::test]
-async fn contract_v1_holds_on_the_pinned_kernel() {
+async fn the_contract_holds_on_the_pinned_kernel() {
     let db = TestDb::fresh().await;
     assert_eq!(run_inline(&db.admin).await, "", "inline DO must pass");
     assert_eq!(run_function(&db.admin).await, "", "function must pass");
+    assert_eq!(run_version(&db.admin, 2).await, "", "v2 must pass");
     let report = tenancy_contract::probe(&db.admin)
         .await
         .expect("probe passes");
     assert_eq!(
         report.checked,
         vec![
-            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "L1",
-            "S1", "S2"
+            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16",
+            "C18", "L1", "S1", "S2"
         ]
     );
     assert_eq!(report.skipped, vec!["C6", "C7", "C8"]);
-    assert_eq!(CONTRACT_VERSION, 1);
+    assert_eq!(CONTRACT_VERSION, 2);
 }
 
 /// The probe passes on the APPLICATION login too: once the runtime moves off
@@ -269,13 +281,13 @@ async fn the_probe_refuses_a_login_that_does_not_inherit_the_application_role() 
     );
 }
 
-/// `episcience_assert_kernel_contract` knows v1 only. Kills: a version
-/// argument that is ignored (a v2 migration would then run against a v1
+/// `episcience_assert_kernel_contract` knows v1 and v2 only. Kills: a version
+/// argument that is ignored (a v3 migration would then run against a v2
 /// database unchecked).
 #[tokio::test]
 async fn an_unknown_contract_version_is_refused() {
     let db = TestDb::fresh().await;
-    for arg in ["2", "0", "NULL"] {
+    for arg in ["3", "0", "NULL"] {
         let msg = db_error(
             sqlx::query(&format!(
                 "SELECT public.episcience_assert_kernel_contract({arg})"
@@ -623,7 +635,146 @@ async fn each_broken_item_is_refused_by_every_copy_naming_it() {
     }
 }
 
-/// S1: a binary for contract v1 refuses a database 5033 never reached.
+/// Each clause of C16 and C18, broken alone: v2 and the boot probe refuse it
+/// naming the item and the object, and v1, which earlier migrations assert, still
+/// passes. Kills: a clause removed from either copy, a clause under the wrong
+/// item, v2 checks that also run for version 1.
+#[tokio::test]
+async fn each_broken_v2_clause_is_refused_naming_it() {
+    const PRIV: &str = "SELECT NOT has_table_privilege";
+    let gone = |t: &str, c: &str| {
+        format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'public.{t}'::regclass \
+              AND attname = '{c}' AND NOT attisdropped)"
+        )
+    };
+    let not_unique = |t: &str| {
+        format!(
+            "SELECT NOT EXISTS (SELECT 1 FROM pg_index WHERE indrelid = 'public.{t}'::regclass AND indisprimary)"
+        )
+    };
+    let cases: Vec<(&'static str, &str, String, String)> = vec![
+        (
+            "C16",
+            "public.workflows",
+            "ALTER TABLE public.workflows RENAME TO workflows_moved".into(),
+            "SELECT to_regclass('public.workflows') IS NULL".into(),
+        ),
+        (
+            "C16",
+            "public.workflows.id",
+            "ALTER TABLE public.workflows DROP CONSTRAINT workflows_pkey CASCADE".into(),
+            not_unique("workflows"),
+        ),
+        (
+            "C16",
+            "public.workflows.owner_group_id",
+            "ALTER TABLE public.workflows RENAME COLUMN owner_group_id TO moved".into(),
+            gone("workflows", "owner_group_id"),
+        ),
+        (
+            "C16",
+            "public.workflows.visibility",
+            "ALTER TABLE public.workflows RENAME COLUMN visibility TO moved".into(),
+            gone("workflows", "visibility"),
+        ),
+        (
+            "C16",
+            "public.workflows",
+            "REVOKE SELECT ON public.workflows FROM PUBLIC, epigraph_app".into(),
+            format!("{PRIV}('epigraph_app', 'public.workflows', 'SELECT')"),
+        ),
+        (
+            "C16",
+            "public.workflows",
+            "REVOKE SELECT ON public.workflows FROM PUBLIC, epigraph_maintenance".into(),
+            format!("{PRIV}('epigraph_maintenance', 'public.workflows', 'SELECT')"),
+        ),
+        (
+            "C16",
+            "public.workflows",
+            "REVOKE UPDATE ON public.workflows FROM PUBLIC, epigraph_maintenance".into(),
+            format!("{PRIV}('epigraph_maintenance', 'public.workflows', 'UPDATE')"),
+        ),
+        (
+            "C18",
+            "public.experiments",
+            "ALTER TABLE public.experiments RENAME TO experiments_moved".into(),
+            "SELECT to_regclass('public.experiments') IS NULL".into(),
+        ),
+        (
+            "C18",
+            "public.experiments.id",
+            "ALTER TABLE public.experiments DROP CONSTRAINT experiments_pkey CASCADE".into(),
+            not_unique("experiments"),
+        ),
+        (
+            "C18",
+            "public.experiments.hypothesis_id",
+            "ALTER TABLE public.experiments RENAME COLUMN hypothesis_id TO moved".into(),
+            gone("experiments", "hypothesis_id"),
+        ),
+        (
+            "C18",
+            "public.experiments",
+            "REVOKE SELECT ON public.experiments FROM PUBLIC, epigraph_app".into(),
+            format!("{PRIV}('epigraph_app', 'public.experiments', 'SELECT')"),
+        ),
+        (
+            "C18",
+            "public.experiments",
+            "REVOKE SELECT ON public.experiments FROM PUBLIC, epigraph_maintenance".into(),
+            format!("{PRIV}('epigraph_maintenance', 'public.experiments', 'SELECT')"),
+        ),
+    ];
+    for (item, names, breaks, took_effect) in &cases {
+        let db = TestDb::fresh().await;
+        sqlx::raw_sql(breaks)
+            .execute(&db.admin)
+            .await
+            .unwrap_or_else(|e| panic!("{breaks}: {e}"));
+        let took: bool = sqlx::query_scalar(took_effect)
+            .fetch_one(&db.admin)
+            .await
+            .unwrap_or_else(|e| panic!("{breaks}: confirm: {e}"));
+        assert!(took, "{breaks}: did not take effect");
+
+        assert_eq!(run_version(&db.admin, 1).await, "", "{breaks}: v1 passes");
+        let v2 = run_version(&db.admin, 2).await;
+        assert!(
+            v2.contains(&format!("kernel contract v2: {item} failed")) && v2.contains(names),
+            "{breaks}: {v2:?}"
+        );
+        let err = tenancy_contract::probe(&db.admin)
+            .await
+            .expect_err("probe must refuse");
+        assert_eq!(err.items().first(), Some(item), "{breaks}: {err}");
+        assert!(err.items().iter().all(|i| i == item), "{breaks}: {err}");
+        assert!(err.to_string().contains(names), "{breaks}: {err}");
+        if breaks.starts_with("REVOKE") || breaks.contains("RENAME COLUMN") {
+            assert_eq!(err.items().len(), 1, "{breaks}: one clause: {err}");
+        }
+    }
+}
+
+/// `verify` asserts v2, the version this build needs. Kills: `verify` left on
+/// version 1.
+#[tokio::test]
+async fn verify_refuses_a_kernel_that_only_satisfies_v1() {
+    let db = TestDb::fresh().await;
+    sqlx::query("REVOKE SELECT ON public.experiments FROM epigraph_maintenance")
+        .execute(&db.admin)
+        .await
+        .expect("revoke");
+    let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
+    let e = ledger::verify(&mut conn)
+        .await
+        .expect_err("C18")
+        .to_string();
+    assert!(e.contains("kernel contract v2: C18 failed"), "{e}");
+}
+
+/// S1: a binary for this contract refuses a database 5033 never reached.
 /// Kills: dropping the S1 check (a binary deployed before its migration would
 /// serve against a schema without the contract function).
 #[tokio::test]

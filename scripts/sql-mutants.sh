@@ -57,6 +57,10 @@
 #   without the protocol versions; the sweep changing a version's owner, or
 #   going past a version it could not narrow (this one, the detector and the
 #   retry are killed by the tick test in the api crate, as above).
+#   5056: the two kernel keys without their cascade, `supersedes` a foreign key
+#   again, each guard, pin and policy of `protocols.workflow_id` and
+#   `run_samples`, both halves of each pair rule, the locks, the predecessor
+#   rule's three clauses, and the propagation with its refusal.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -68,7 +72,7 @@ set -euo pipefail
 : "${E1_RUN_PREFIX:?run under scripts/e1-test-db.sh}"
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BASE=${E1_TEST_ADMIN_URL%/*}
-TESTS=${SQL_MUTANTS_CARGO_ARGS:-"-p episcience-db --test tenancy_guards_test --test rls_policies_test --test queue_definers_test --test countersign_chain_test --test publishability_test --test signature_hash_guard_test --test tenancy_coverage --test owner_scoped_writes --test policy_arms --test privilege_matrix --test definers --test derived_rows_test"}
+TESTS=${SQL_MUTANTS_CARGO_ARGS:-"-p episcience-db --test tenancy_guards_test --test rls_policies_test --test queue_definers_test --test countersign_chain_test --test publishability_test --test signature_hash_guard_test --test tenancy_coverage --test owner_scoped_writes --test policy_arms --test privilege_matrix --test definers --test derived_rows_test --test kernel_links_test"}
 # The two tests that run docs/runbooks/5035-undo.sql fail on ANY dropped
 # trigger (its DROP TRIGGER errors), which is a structural failure, not a
 # behavioural one: they are skipped so that a mutant counts as killed only
@@ -260,6 +264,40 @@ a blocked protocol version is retried within the call|DO $m$ DECLARE d text; m t
 a protocol version excludes other versions of its predecessor|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_root_require_tenancy()'::regprocedure) INTO d; m := replace(d, 'p.id = NEW.supersedes FOR SHARE', 'p.id = NEW.supersedes FOR UPDATE'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the sweep gives a version its predecessor's owner|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := regexp_replace(d, '(UPDATE protocols x\s+SET visibility = ''group'')', '\1, owner_group_id = (SELECT p.owner_group_id FROM protocols p WHERE p.id = x.supersedes)'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the sweep narrows a version whose predecessor stayed public|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_maint_sweep_narrowed()'::regprocedure) INTO d; m := replace(d, 'p.id = x.supersedes AND p.visibility <> ''public''', 'p.id = x.supersedes'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol blocks its workflow's delete|ALTER TABLE public.protocols DROP CONSTRAINT protocols_workflow_id_fkey, ADD CONSTRAINT protocols_workflow_id_fkey FOREIGN KEY (workflow_id) REFERENCES public.workflows(id);
+a protocol outlives its workflow|ALTER TABLE public.protocols DROP CONSTRAINT protocols_workflow_id_fkey, ADD CONSTRAINT protocols_workflow_id_fkey FOREIGN KEY (workflow_id) REFERENCES public.workflows(id) ON DELETE SET NULL;
+a link blocks its run's delete|ALTER TABLE public.run_samples DROP CONSTRAINT run_samples_run_id_fkey, ADD CONSTRAINT run_samples_run_id_fkey FOREIGN KEY (run_id) REFERENCES public.experiments(id) ON DELETE RESTRICT;
+supersedes is a foreign key again|ALTER TABLE public.protocols ADD CONSTRAINT protocols_supersedes_fkey FOREIGN KEY (supersedes) REFERENCES public.protocols(id);
+a deleted predecessor clears supersedes|ALTER TABLE public.protocols ADD CONSTRAINT protocols_supersedes_fkey FOREIGN KEY (supersedes) REFERENCES public.protocols(id) ON DELETE SET NULL;
+no guard on a protocol's workflow at insert|DROP TRIGGER tenancy_20_workflow_guard ON public.protocols;
+no guard on a protocol's workflow at update|DROP TRIGGER tenancy_20_workflow_guard_update ON public.protocols;
+a session changes a protocol's workflow|DROP TRIGGER tenancy_12_workflow_pinned ON public.protocols;
+a superseded protocol can be deleted|DROP TRIGGER tenancy_80_predecessor_kept ON public.protocols;
+supersedes can name nothing|DROP TRIGGER tenancy_20_predecessor_exists ON public.protocols;
+a protocol outlives its workflow's audience|DROP POLICY protocols_workflow_visible ON public.protocols;
+the workflow guard does not lock|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_workflow_guard()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''workflow'', NEW.workflow_id);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the workflow guard ignores the owner|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_workflow_guard()'::regprocedure) INTO d; m := replace(d, 'NEW.owner_group_id IS DISTINCT FROM v_owner OR ', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the workflow guard ignores the visibility|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_workflow_guard()'::regprocedure) INTO d; m := replace(d, ' OR NEW.visibility IS DISTINCT FROM ''group''', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the workflow guard admits an unreadable workflow|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_workflow_guard()'::regprocedure) INTO d; m := replace(d, 'RAISE EXCEPTION ''workflow %', 'RAISE WARNING ''workflow %'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the lock helper does not know workflows|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_readable(text,uuid)'::regprocedure) INTO d; m := replace(d, 'p_kind = ''workflow''', 'p_kind = ''none'''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the predecessor rule refuses a workflow's delete|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, 'g.workflow_id IS NULL', 'true'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the predecessor rule skips protocols of a workflow|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, 'OR EXISTS (SELECT 1 FROM workflows w WHERE w.id = g.workflow_id)', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the predecessor rule reads as the caller|ALTER FUNCTION public.episcience_protocol_predecessor_kept() SECURITY INVOKER; GRANT EXECUTE ON FUNCTION public.episcience_protocol_predecessor_kept() TO PUBLIC;
+no guard on a link's run|DROP TRIGGER tenancy_20_run_guard ON public.run_samples;
+a link keeps the pair it declares|DROP TRIGGER tenancy_10_inherit ON public.run_samples;
+a session moves a link|DROP TRIGGER tenancy_12_parent_pinned ON public.run_samples;
+a link's pair is not pinned|DROP TRIGGER tenancy_30_derived_pinned ON public.run_samples;
+a link needs no principal|DROP TRIGGER tenancy_05_principal ON public.run_samples;
+links do not follow their sample|DROP TRIGGER tenancy_91_propagate_runs ON public.samples;
+a link outlives its run's audience|DROP POLICY run_samples_run_visible ON public.run_samples;
+links have no row security|ALTER TABLE public.run_samples DISABLE ROW LEVEL SECURITY;
+the application role reads links directly|GRANT SELECT ON public.run_samples TO epigraph_app;
+the run guard ignores the owner|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_run_sample_guard()'::regprocedure) INTO d; m := replace(d, 'NEW.owner_group_id IS DISTINCT FROM v_owner OR ', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the run guard ignores the visibility|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_run_sample_guard()'::regprocedure) INTO d; m := replace(d, ' OR NEW.visibility IS DISTINCT FROM ''group''', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the run guard admits an unreadable run|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_run_sample_guard()'::regprocedure) INTO d; m := replace(d, 'RAISE EXCEPTION ''run %', 'RAISE WARNING ''run %'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the run guard does not lock the hypothesis|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_run_sample_guard()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''claim'', v_claim);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a sample on a group run is made public|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_propagate_run_sample_tenancy()'::regprocedure) INTO d; m := replace(d, 'RAISE EXCEPTION ''a sample linked', 'RAISE WARNING ''a sample linked'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a sample on a public run stays group|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_propagate_run_sample_tenancy()'::regprocedure) INTO d; m := replace(d, 'k.id = e.hypothesis_id' || chr(10) || '                                   WHERE e.id = x.run_id AND k.visibility = ''public''', 'false' || chr(10) || '                                   WHERE true'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EOF
 )
 

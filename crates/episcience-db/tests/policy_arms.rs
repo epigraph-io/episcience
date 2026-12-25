@@ -113,7 +113,7 @@ async fn r3_findings(pool: &PgPool) -> Vec<String> {
     out
 }
 
-/// R3 holds on the template, and the T-PUB shapes are present on the eleven
+/// R3 holds on the template, and the T-PUB shapes are present on the twelve
 /// ownership tables. Kills: the drifts below, shipped.
 #[tokio::test]
 async fn every_policy_arm_has_the_kernel_shape() {
@@ -123,7 +123,7 @@ async fn every_policy_arm_has_the_kernel_shape() {
         .iter()
         .filter(|p| p.name == format!("{}_tenancy", p.table))
         .count();
-    assert_eq!(tenancy, 11, "one T-PUB policy per ownership table");
+    assert_eq!(tenancy, 12, "one T-PUB policy per ownership table");
     assert_eq!(r3_findings(&db.admin).await, Vec::<String>::new());
 }
 

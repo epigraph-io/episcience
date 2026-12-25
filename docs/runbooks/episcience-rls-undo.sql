@@ -16,8 +16,8 @@
 -- restores 5036's state exactly. While this is in effect
 -- `episcience-migrate verify` REFUSES (it names every table without row
 -- security and every grant outside the matrix): that is the intended signal.
--- `blob_claims` (5045) is not one of the 14: it keeps its own row security and
--- grants while this is in effect.
+-- `blob_claims` (5045) and `run_samples` (5056) are not of the 14: they keep
+-- their own row security and grants while this is in effect.
 --
 -- Refuses unless 5036 is recorded, and while any login that is a member of an
 -- EpiScience grantee role is connected to this database. No row changes.

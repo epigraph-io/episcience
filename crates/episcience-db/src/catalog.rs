@@ -7,8 +7,8 @@
 //!   functions are exactly [`DEFINERS`], each owned by the kernel maintenance
 //!   role, with `search_path` pinned and EXECUTE held by exactly its one
 //!   EpiScience role; no trigger on an EpiScience table runs a definer other
-//!   than the statement-level propagation (R5b: row guards are INVOKER).
-//! - [`row_security_findings`]: row security is enabled AND forced on all 15
+//!   than the statement-level ones of [`STATEMENT_DEFINERS`] (R5b: row guards are INVOKER).
+//! - [`row_security_findings`]: row security is enabled AND forced on all 16
 //!   tables.
 //! - [`grant_findings`]: the table ACLs are exactly the grant matrix (only
 //!   the owner, the kernel application role on the kept-SELECT set,
@@ -16,7 +16,7 @@
 //!   ledger schema grants nothing beyond its owner.
 //! - [`sentinel_findings`]: no EpiScience row is owned by the kernel's world
 //!   or seed sentinel group.
-//! - [`policy_findings`]: the policies are exactly 5036's set plus 5045's (table, name,
+//! - [`policy_findings`]: the policies are exactly the set of 5036, 5045 and 5056 (table, name,
 //!   command, permissive or RESTRICTIVE, for PUBLIC), every expression opens
 //!   with the two bypass arms, carries no world arm and calls no function
 //!   outside the contract-v1 session helpers, and EVERY policy's USING and
@@ -29,7 +29,7 @@
 //!   to the writable groups. (The ratchets R1-R3
 //!   hold the same on the template; this holds them on a LIVE database,
 //!   where a hand fix or a later script could drop or loosen a policy.)
-//! - [`principal_guard_findings`]: each of the 12 tenancy tables carries the
+//! - [`principal_guard_findings`]: each of the 14 tenancy tables carries the
 //!   enabled statement-level principal guard of 5036.
 //! - [`signature_hash_guard_findings`]: countersignatures carries 5038's
 //!   enabled, row-level, INVOKER insert-time signature-hash guard.
@@ -58,7 +58,7 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 17] = [
+pub const DEFINERS: [Definer; 19] = [
     Definer {
         signature: "episcience_lock_readable(text,uuid)",
         execute: Some("episcience_rw"),
@@ -86,6 +86,16 @@ pub const DEFINERS: [Definer; 17] = [
     },
     Definer {
         signature: "episcience_propagate_blob_tenancy()",
+        execute: None,
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_propagate_run_sample_tenancy()",
+        execute: None,
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_protocol_predecessor_kept()",
         execute: None,
         lock_timeout: None,
     },
@@ -148,10 +158,14 @@ pub const DEFINERS: [Definer; 17] = [
 
 /// The trigger functions that are the only definers a trigger may run, and
 /// only from an AFTER ... FOR EACH STATEMENT trigger: a synthesis' or sample's
-/// pair to its children (5035), a blob's pair to its claim links (5045).
-pub const PROPAGATIONS: [&str; 2] = [
+/// pair to its children (5035), a blob's pair to its claim links (5045), a
+/// sample's pair to its run links, and the refusal to delete a superseded
+/// protocol without its workflow (5056).
+pub const STATEMENT_DEFINERS: [&str; 4] = [
     "episcience_propagate_parent_tenancy",
     "episcience_propagate_blob_tenancy",
+    "episcience_propagate_run_sample_tenancy",
+    "episcience_protocol_predecessor_kept",
 ];
 
 /// The role every definer is owned by.
@@ -161,7 +175,7 @@ pub const DEFINER_OWNER: &str = "epigraph_maintenance";
 pub const PINNED_SEARCH_PATH: &str = "search_path=public, pg_temp";
 
 /// The ownership tables whose rows the application reads and writes in full.
-pub const OWNERSHIP_TABLES: [&str; 11] = [
+pub const OWNERSHIP_TABLES: [&str; 12] = [
     "syntheses",
     "synthesis_clusters",
     "synthesis_embeddings",
@@ -173,6 +187,7 @@ pub const OWNERSHIP_TABLES: [&str; 11] = [
     "protocols",
     "blobs",
     "blob_claims",
+    "run_samples",
 ];
 
 /// Read and append only for the application (their updates are definers').
@@ -313,16 +328,16 @@ pub async fn definer_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
     for r in &trig {
         let (rel, tg, f): (String, String, String) = (r.get("rel"), r.get("tg"), r.get("fn"));
         let (per_row, before): (bool, bool) = (r.get("per_row"), r.get("before"));
-        if !PROPAGATIONS.contains(&f.as_str()) || per_row || before {
+        if !STATEMENT_DEFINERS.contains(&f.as_str()) || per_row || before {
             out.push(format!(
-                "R5b: trigger {tg} on {rel} runs the SECURITY DEFINER {f} (only the statement-level AFTER propagation may)"
+                "R5b: trigger {tg} on {rel} runs the SECURITY DEFINER {f} (only a statement-level AFTER definer of the closed set may)"
             ));
         }
     }
     Ok(out)
 }
 
-/// Row security enabled and forced on all 15 tables.
+/// Row security enabled and forced on all 16 tables.
 pub async fn row_security_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String, bool, bool)> = sqlx::query_as(
         "SELECT c.relname::text, c.relrowsecurity, c.relforcerowsecurity \
@@ -405,8 +420,8 @@ pub async fn grant_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx
     Ok(out)
 }
 
-/// The 12 tables that carry the ownership pair.
-pub const TENANCY_TABLES: [&str; 13] = [
+/// The 14 tables that carry the ownership pair.
+pub const TENANCY_TABLES: [&str; 14] = [
     "syntheses",
     "synthesis_clusters",
     "synthesis_embeddings",
@@ -419,6 +434,7 @@ pub const TENANCY_TABLES: [&str; 13] = [
     "protocols",
     "blobs",
     "blob_claims",
+    "run_samples",
     "countersignatures",
 ];
 
@@ -445,7 +461,8 @@ pub async fn sentinel_findings(conn: &mut PgConnection) -> Result<Vec<String>, s
 /// Every derived row carries its parent's ownership pair (5050's
 /// `episcience_derived_pair_mismatches`): one finding per child table and
 /// parent that has rows in another pair, and one per group protocol with a
-/// public version (5052). The helper counts what the session can
+/// public version (5052). `run_samples` (5056) is read here and not in the
+/// helper, whose rows the maintenance sweep acts on table by table. The helper counts what the session can
 /// see, so a session that does not see every row is itself a finding.
 pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let sees_every_row: bool =
@@ -460,7 +477,13 @@ pub async fn derived_pair_findings(conn: &mut PgConnection) -> Result<Vec<String
     }
     let rows: Vec<(String, String, uuid::Uuid, String, i64, i64)> = sqlx::query_as(
         "SELECT child_table, parent_table, parent_id, parent_visibility, n_rows, n_public
-           FROM public.episcience_derived_pair_mismatches()",
+           FROM public.episcience_derived_pair_mismatches()
+         UNION ALL
+         SELECT 'run_samples', 'samples', p.id, p.visibility::text,
+                count(*), count(*) FILTER (WHERE x.visibility = 'public')
+           FROM public.run_samples x JOIN public.samples p ON p.id = x.sample_id
+          WHERE (x.owner_group_id, x.visibility) IS DISTINCT FROM (p.owner_group_id, p.visibility)
+          GROUP BY p.id, p.visibility",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -502,7 +525,7 @@ pub const CLAIM_VISIBLE_TABLES: [&str; 5] = [
 /// permissive.
 pub type ExpectedPolicy = (String, String, char, bool);
 
-/// The policy set of 5036 and 5045, derived from the table classes.
+/// The policy set of 5036, 5045 and 5056, derived from the table classes.
 pub fn expected_policies() -> BTreeSet<ExpectedPolicy> {
     let mut out = BTreeSet::new();
     let mut add = |t: &str, suffix: &str, cmd: char, permissive: bool| {
@@ -525,6 +548,8 @@ pub fn expected_policies() -> BTreeSet<ExpectedPolicy> {
     for t in CLAIM_VISIBLE_TABLES {
         add(t, "claim_visible", '*', false);
     }
+    add("protocols", "workflow_visible", '*', false);
+    add("run_samples", "run_visible", '*', false);
     out
 }
 
@@ -579,6 +604,23 @@ pub fn claim_visible_shape(table: &str) -> String {
     )
 }
 
+/// The workflow read-through (`protocols_workflow_visible`, both sides): a
+/// protocol that names a workflow is readable only while that workflow is, on
+/// the session's own row security.
+pub fn workflow_visible_shape() -> String {
+    format!(
+        "{BYPASS_ARMS} OR (workflow_id IS NULL) OR (EXISTS ( SELECT 1\n   FROM workflows w\n  WHERE (w.id = protocols.workflow_id))))"
+    )
+}
+
+/// The run read-through (`run_samples_run_visible`, both sides): the run's
+/// hypothesis claim readable on the session's own row security.
+pub fn run_visible_shape() -> String {
+    format!(
+        "{BYPASS_ARMS} OR (EXISTS ( SELECT 1\n   FROM (experiments e\n     JOIN claims c ON ((c.id = e.hypothesis_id)))\n  WHERE (e.id = run_samples.run_id))))"
+    )
+}
+
 /// One policy's expected (USING, WITH CHECK), as `pg_get_expr` renders them
 /// on Postgres 16 with `public.` stripped (`None`: the side the command has
 /// no expression for).
@@ -623,6 +665,12 @@ pub fn expected_policy_expressions() -> BTreeMap<(String, String), PolicyExprs> 
     for t in CLAIM_VISIBLE_TABLES {
         let e = claim_visible_shape(t);
         add(t, "claim_visible", Some(e.clone()), Some(e));
+    }
+    for (t, suffix, e) in [
+        ("protocols", "workflow_visible", workflow_visible_shape()),
+        ("run_samples", "run_visible", run_visible_shape()),
+    ] {
+        add(t, suffix, Some(e.clone()), Some(e));
     }
     out
 }
@@ -847,10 +895,10 @@ pub async fn findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
 mod tests {
     use super::*;
 
-    /// The three privilege classes partition the 15 tables. Kills: a table
+    /// The three privilege classes partition the 16 tables. Kills: a table
     /// dropped from (or listed twice in) the matrix.
     #[test]
-    fn the_privilege_classes_partition_the_fifteen_tables() {
+    fn the_privilege_classes_partition_the_sixteen_tables() {
         let mut all: Vec<&str> = OWNERSHIP_TABLES
             .iter()
             .chain(APPEND_TABLES.iter())
@@ -867,13 +915,15 @@ mod tests {
         assert_eq!(tenancy.len() + frozen.len(), EPISCIENCE_TABLES.len());
     }
 
-    /// 48 policies (brief 7.2, plus `blob_claims`): three per ownership table, four per append
-    /// table, one per frozen table, one claim-visibility per citing table.
+    /// 53 policies (brief 7.2, plus `blob_claims`, `run_samples` and the workflow
+    /// arm of `protocols`): three per ownership table, four per append
+    /// table, one per frozen table, one claim-visibility per citing table,
+    /// one per link to a kernel workflow or run.
     /// Kills: a class dropped from or duplicated in the expected set.
     #[test]
-    fn the_expected_policy_set_is_the_forty_eight() {
+    fn the_expected_policy_set_is_the_fifty_three() {
         let p = expected_policies();
-        assert_eq!(p.len(), 48);
+        assert_eq!(p.len(), 53);
         assert!(p.contains(&(
             "synthesis_jobs".into(),
             "synthesis_jobs_bypass_update".into(),

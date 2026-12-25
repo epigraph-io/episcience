@@ -1,11 +1,12 @@
-//! Tenancy contract v1: the EpiGraph kernel objects EpiScience depends on.
+//! Tenancy contract v2: the EpiGraph kernel objects EpiScience depends on.
 //!
 //! EpiScience sits on the kernel's schema and references a fixed, versioned
 //! set of kernel objects (roles, session functions, columns, grants). The set
 //! is documented in `docs/tenancy-contract.md` and asserted in three places:
 //!
 //! 1. migration 5033's inline check and `public.episcience_assert_kernel_contract(1)`,
-//!    which every later EpiScience migration calls first;
+//!    which every later EpiScience migration calls first; migration 5056 adds
+//!    version 2 (v1 plus C16 and C18), which `episcience-migrate verify` asserts;
 //! 2. [`probe`], which the server and the MCP binary run at boot and refuse to
 //!    start on;
 //! 3. the nightly canary, which runs both against kernel `main` HEAD.
@@ -27,7 +28,7 @@
 use sqlx::PgPool;
 
 /// The contract version this build of EpiScience requires.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 
 /// Items asserted only by the migration preamble (they read table rows).
 pub const PREAMBLE_ONLY: [(&str, &str); 3] = [
@@ -107,6 +108,14 @@ const FN_EXEC_OK: &str = "SELECT coalesce(\
 const COLUMN_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
      WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2 \
        AND a.attnum > 0 AND NOT a.attisdropped)";
+
+/// The column is a `uuid` with a unique index of its own (what a foreign key
+/// to it needs).
+const UNIQUE_UUID: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
+     WHERE i.indrelid = pg_catalog.to_regclass($1) AND i.indisunique AND i.indisvalid \
+       AND i.indimmediate AND i.indnkeyatts = 1 AND i.indpred IS NULL \
+       AND a.attname = $2 AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)";
 
 const TABLE_PRIV: &str = "SELECT coalesce(\
      pg_catalog.has_table_privilege($1::name, pg_catalog.to_regclass($2)::oid, $3), false)";
@@ -271,6 +280,43 @@ fn checks() -> Vec<Check> {
         TABLE_PRIV,
         &["epigraph_app", "public.revoked_access_tokens", "SELECT"],
     ));
+    // C16 and C18 (contract v2, migration 5056): the workflow a protocol
+    // presents, and the run (a kernel experiment) a sample was used in. Every
+    // read of `protocols` and `run_samples` goes through them.
+    for (item, table, columns) in [
+        ("C16", "workflows", &["owner_group_id", "visibility"][..]),
+        ("C18", "experiments", &["hypothesis_id"][..]),
+    ] {
+        let qualified = format!("public.{table}");
+        v.push(check(
+            item,
+            format!("{qualified}.id as a unique uuid"),
+            UNIQUE_UUID,
+            &[&qualified, "id"],
+        ));
+        for col in columns {
+            v.push(check(
+                item,
+                format!("column {qualified}.{col}"),
+                COLUMN_EXISTS,
+                &[&qualified, col],
+            ));
+        }
+        for role in ["epigraph_app", "epigraph_maintenance"] {
+            v.push(check(
+                item,
+                format!("{role} SELECT on {qualified}"),
+                TABLE_PRIV,
+                &[role, &qualified, "SELECT"],
+            ));
+        }
+    }
+    v.push(check(
+        "C16",
+        "epigraph_maintenance UPDATE on public.workflows (the row lock)".into(),
+        TABLE_PRIV,
+        &["epigraph_maintenance", "public.workflows", "UPDATE"],
+    ));
     v.push(check(
         "L1",
         "column public.syntheses.autonomy_level (the EpiScience legacy head)".into(),
@@ -332,7 +378,7 @@ fn push_once(v: &mut Vec<&'static str>, item: &'static str) {
     }
 }
 
-/// Run the contract v1 catalog checks on `pool`.
+/// Run the contract v2 catalog checks on `pool`.
 ///
 /// # Errors
 /// [`ContractError::Failed`] listing every failed item (C1 alone when a kernel
@@ -545,11 +591,11 @@ pub async fn probe_schema(pool: &PgPool) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Every contract item of v1 is either probed at boot or explicitly left
+    /// Every contract item of v2 is either probed at boot or explicitly left
     /// to the preamble, and no item is both. Kills: a check silently dropped
     /// from [`checks`] (its item would be neither probed nor listed skipped).
     #[test]
-    fn every_v1_item_is_probed_or_explicitly_skipped() {
+    fn every_v2_item_is_probed_or_explicitly_skipped() {
         let mut probed: Vec<&str> = vec!["C1"];
         for c in checks() {
             if !probed.contains(&c.item) {
@@ -571,7 +617,7 @@ mod tests {
             all,
             vec![
                 "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13",
-                "C14", "C15", "L1", "S1", "S2"
+                "C14", "C15", "C16", "C18", "L1", "S1", "S2"
             ]
         );
     }
@@ -589,7 +635,7 @@ mod tests {
             },
         ]);
         let s = e.to_string();
-        assert!(s.contains("contract v1 probe failed"), "{s}");
+        assert!(s.contains("contract v2 probe failed"), "{s}");
         assert!(s.contains("C11: x") && s.contains("C14: y"), "{s}");
         assert_eq!(e.items(), vec!["C11", "C14"]);
     }

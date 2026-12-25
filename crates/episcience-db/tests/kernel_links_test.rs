@@ -1,0 +1,859 @@
+//! Migration 5056: `protocols.workflow_id` (contract item C16) and `run_samples`
+//! (C18). A kernel delete of a referenced workflow or run succeeds for every
+//! login the kernel lets do it, and EpiScience's rows go with it; a protocol is
+//! never visible beyond its workflow, nor a run's sample beyond the run.
+
+mod support;
+
+use epigraph_core::TenancyDecl;
+use episcience_db::{ledger, tenancy::EpiscienceDb};
+use sqlx::{Connection, PgConnection, PgPool};
+use support::{claim, principal, team_group, viewer_of, Principal, TestDb, APP_LOGIN, MAINT_LOGIN};
+use uuid::Uuid;
+
+const PREDECESSOR_KEPT: &str = "23503|a superseded protocol is deleted only with its workflow";
+const GROUP_PROTOCOL: &str =
+    "42501|a group workflow takes only a group protocol of the workflow's own group";
+const GROUP_SAMPLE: &str =
+    "42501|a run of a group hypothesis takes only a group sample of the hypothesis's own group";
+const SAMPLE_NOT_PUBLIC: &str =
+    "42501|a sample linked to a run whose hypothesis is not public cannot be made public";
+
+struct World {
+    db: TestDb,
+    app: EpiscienceDb,
+    /// Admin of `team`; also has a personal group.
+    owner: Principal,
+    /// Reader of `team`.
+    reader: Principal,
+    /// Member of nothing but its own personal group.
+    stranger: Principal,
+    team: Uuid,
+}
+
+async fn world() -> World {
+    let db = TestDb::fresh().await;
+    let owner = principal(&db.admin, "kl-owner").await;
+    let reader = principal(&db.admin, "kl-reader").await;
+    let stranger = principal(&db.admin, "kl-stranger").await;
+    let team = team_group(&db.admin, &owner, &[(reader.agent, "reader")]).await;
+    let app = support::app_db_for(&db.admin).await;
+    World {
+        db,
+        app,
+        owner,
+        reader,
+        stranger,
+        team,
+    }
+}
+
+/// `""`, or the refusal's `SQLSTATE|message`.
+fn outcome<T>(r: Result<T, sqlx::Error>) -> String {
+    match r {
+        Ok(_) => String::new(),
+        Err(sqlx::Error::Database(d)) => {
+            format!("{}|{}", d.code().unwrap_or_default(), d.message())
+        }
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+}
+
+/// One statement as `who` on the application login, committed when it succeeds:
+/// the rows it changed, or the refusal.
+async fn run_as(w: &World, who: &Principal, sql: &str) -> Result<u64, String> {
+    let v = viewer_of(&w.db.admin, who.agent).await;
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    // The interlock a sample needs before it is made public.
+    sqlx::query("SELECT set_config('episcience.allow_widen', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("interlock");
+    match sqlx::query(sql).execute(&mut *tx).await {
+        Ok(d) => {
+            tx.commit().await.expect("commit");
+            Ok(d.rows_affected())
+        }
+        Err(e) => Err(outcome::<()>(Err(e))),
+    }
+}
+
+async fn admin(w: &World, sql: &str) -> String {
+    outcome(sqlx::query(sql).execute(&w.db.admin).await)
+}
+
+/// How many rows `who` sees through row security alone.
+async fn seen(w: &World, who: &Principal, from: &str) -> i64 {
+    let v = viewer_of(&w.db.admin, who.agent).await;
+    let mut c = w.app.read_as(&v).await.expect("read_as");
+    count(&mut c, from).await
+}
+
+async fn count(c: &mut PgConnection, from: &str) -> i64 {
+    sqlx::query_scalar(&format!("SELECT count(*) FROM {from}"))
+        .fetch_one(c)
+        .await
+        .unwrap_or_else(|e| panic!("count {from}: {e}"))
+}
+
+async fn all(w: &World, from: &str) -> i64 {
+    let mut c = w.db.admin.acquire().await.expect("acquire");
+    count(&mut c, from).await
+}
+
+/// The kernel has no permissive DELETE policy on `workflows`, so row security
+/// lets no login delete one. With this one its own owner rule decides, and the
+/// cascade is tested below the superuser too.
+async fn let_owners_delete_workflows(a: &PgPool) {
+    sqlx::query("CREATE POLICY kl_delete ON workflows FOR DELETE TO PUBLIC USING (true)")
+        .execute(a)
+        .await
+        .expect("policy");
+}
+
+async fn workflow(a: &PgPool, vis: &str, owner: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO workflows (id, canonical_name, goal, owner_group_id, visibility) \
+         VALUES ($1, 'wf-' || $1::text, 'goal', $2, $3)",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(vis)
+    .execute(a)
+    .await
+    .expect("workflow");
+    let pair: (String, Uuid) =
+        sqlx::query_as("SELECT visibility::text, owner_group_id FROM workflows WHERE id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("workflow pair");
+    assert_eq!(pair, (vis.to_string(), owner));
+    id
+}
+
+fn protocol_sql(
+    id: Uuid,
+    author: &Principal,
+    pair: (&str, Uuid),
+    workflow: Option<Uuid>,
+    supersedes: Option<Uuid>,
+) -> String {
+    let lit = |u: Option<Uuid>| u.map_or("NULL".to_string(), |u| format!("'{u}'"));
+    format!(
+        "INSERT INTO protocols (id, title, version, authored_by, content_hash, workflow_id, \
+                                supersedes, visibility, owner_group_id) \
+         VALUES ('{id}', 'p', {}, '{}', decode(repeat('02', 32), 'hex'), {}, {}, '{}', '{}')",
+        if supersedes.is_some() { 2 } else { 1 },
+        author.agent,
+        lit(workflow),
+        lit(supersedes),
+        pair.0,
+        pair.1,
+    )
+}
+
+async fn protocol(
+    w: &World,
+    author: &Principal,
+    pair: (&str, Uuid),
+    workflow: Option<Uuid>,
+    supersedes: Option<Uuid>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let sql = protocol_sql(id, author, pair, workflow, supersedes);
+    assert_eq!(admin(w, &sql).await, "", "{sql}");
+    id
+}
+
+async fn sample(a: &PgPool, author: &Principal, vis: &str, owner: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO samples (id, name, sample_type, prepared_by, content_hash, owner_group_id, visibility) \
+         VALUES ($1, 's', 'chemical', $2, decode(repeat('01', 32), 'hex'), $3, $4)",
+    )
+    .bind(id)
+    .bind(author.agent)
+    .bind(owner)
+    .bind(vis)
+    .execute(a)
+    .await
+    .expect("sample");
+    id
+}
+
+/// A run and the hypothesis claim it tests.
+async fn run(a: &PgPool, author: &Principal, pair: TenancyDecl) -> (Uuid, Uuid) {
+    let text = format!("hypothesis {}", Uuid::new_v4());
+    let hypothesis = claim(a, author.agent, &text, 0.5, pair).await;
+    let id = sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author.agent)
+    .fetch_one(a)
+    .await
+    .expect("run");
+    (id, hypothesis)
+}
+
+fn link_sql(run: Uuid, sample: Uuid, role: &str) -> String {
+    format!(
+        "INSERT INTO run_samples (run_id, sample_id, role) VALUES ('{run}', '{sample}', '{role}')"
+    )
+}
+
+async fn link(w: &World, run: Uuid, sample: Uuid, role: &str) {
+    assert_eq!(admin(w, &link_sql(run, sample, role)).await, "");
+}
+
+/// A bare connection as one of the runtime logins, with no session principal.
+async fn bare(w: &World, login: (&str, &str)) -> PgConnection {
+    PgConnection::connect_with(&w.db.login_options(login))
+        .await
+        .expect("login")
+}
+
+// ─── Kernel deletes ─────────────────────────────────────────────────────────
+
+/// Every foreign key from an EpiScience table to a kernel table that 5056 adds
+/// cascades. Kills: either key left on the default, or on RESTRICT.
+#[tokio::test]
+async fn the_new_kernel_keys_cascade() {
+    let w = world().await;
+    let keys: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT conrelid::regclass::text, confrelid::regclass::text, confdeltype::text \
+           FROM pg_constraint \
+          WHERE contype = 'f' AND (conrelid = 'run_samples'::regclass \
+                OR (conrelid = 'protocols'::regclass AND confrelid = 'workflows'::regclass)) \
+          ORDER BY 1, 2",
+    )
+    .fetch_all(&w.db.admin)
+    .await
+    .unwrap();
+    let c = |t: &str, r: &str| (t.to_string(), r.to_string(), "c".to_string());
+    assert_eq!(
+        keys,
+        vec![
+            c("protocols", "workflows"),
+            c("run_samples", "experiments"),
+            c("run_samples", "groups"),
+            c("run_samples", "samples"),
+        ]
+    );
+}
+
+/// The workflow's owner deletes it on the application login. Its protocols go,
+/// including one of a group the caller does not read; a later version in
+/// another workflow, and one in none, stay as they were. Kills: the foreign key
+/// not cascading, `supersedes` still a foreign key, the predecessor rule
+/// refusing a delete that came from the workflow, `supersedes` set to NULL
+/// (which the content hash covers).
+#[tokio::test]
+async fn deleting_a_workflow_takes_its_protocols_and_leaves_later_versions() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let theirs = w.stranger.personal_group;
+    let wf = workflow(a, "public", mine).await;
+    let other_wf = workflow(a, "public", mine).await;
+    let p1 = protocol(&w, &w.owner, ("public", mine), Some(wf), None).await;
+    let hidden = protocol(&w, &w.stranger, ("group", theirs), Some(wf), None).await;
+    let hidden_v2 = protocol(&w, &w.stranger, ("group", theirs), None, Some(hidden)).await;
+    let v2 = protocol(&w, &w.owner, ("public", mine), Some(other_wf), Some(p1)).await;
+    let row = format!("(SELECT md5(p::text) FROM protocols p WHERE id = '{v2}')");
+    let before: String = sqlx::query_scalar(&format!("SELECT {row}"))
+        .fetch_one(a)
+        .await
+        .unwrap();
+    assert_eq!(
+        seen(&w, &w.owner, &format!("protocols WHERE id = '{hidden}'")).await,
+        0
+    );
+
+    let_owners_delete_workflows(a).await;
+    let delete = format!("DELETE FROM workflows WHERE id = '{wf}'");
+    assert_eq!(run_as(&w, &w.owner, &delete).await, Ok(1));
+
+    assert_eq!(all(&w, &format!("workflows WHERE id = '{wf}'")).await, 0);
+    assert_eq!(
+        all(&w, &format!("protocols WHERE id IN ('{p1}', '{hidden}')")).await,
+        0
+    );
+    assert_eq!(
+        all(
+            &w,
+            &format!("protocols WHERE id = '{hidden_v2}' AND supersedes = '{hidden}'")
+        )
+        .await,
+        1
+    );
+    let after: String = sqlx::query_scalar(&format!("SELECT {row}"))
+        .fetch_one(a)
+        .await
+        .unwrap();
+    assert_eq!(after, before);
+}
+
+/// The run's delete takes its links, a hidden one too, and leaves the samples.
+/// Kills: the run key not cascading, a trigger on `run_samples` refusing the
+/// cascade.
+#[tokio::test]
+async fn deleting_a_run_takes_its_links_and_leaves_the_samples() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let (r, _) = run(a, &w.owner, TenancyDecl::public(w.owner.personal_group)).await;
+    let (kept, _) = run(a, &w.owner, TenancyDecl::public(w.owner.personal_group)).await;
+    let s1 = sample(a, &w.owner, "public", w.owner.personal_group).await;
+    let s2 = sample(a, &w.stranger, "group", w.stranger.personal_group).await;
+    link(&w, r, s1, "consumed").await;
+    link(&w, r, s1, "measured").await;
+    link(&w, r, s2, "produced").await;
+    link(&w, kept, s1, "consumed").await;
+
+    let delete = format!("DELETE FROM experiments WHERE id = '{r}'");
+    let done = run_as(&w, &w.owner, &delete).await;
+    if done == Err("42501|permission denied for table experiments".into()) {
+        // A kernel may keep run deletes to its maintenance role.
+        assert_eq!(admin(&w, &delete).await, "");
+    } else {
+        assert_eq!(done, Ok(1));
+    }
+    assert_eq!(
+        all(&w, &format!("run_samples WHERE run_id = '{r}'")).await,
+        0
+    );
+    assert_eq!(all(&w, "run_samples").await, 1);
+    assert_eq!(
+        all(&w, &format!("samples WHERE id IN ('{s1}', '{s2}')")).await,
+        2
+    );
+}
+
+/// EpiScience adds no refusal of its own, whichever login deletes: for each one
+/// a referenced row and an unreferenced row get the same answer from the kernel.
+/// Kills: a statement trigger that refuses the cascade of a session without a
+/// principal, a cascade the maintenance login may not run.
+#[tokio::test]
+async fn a_reference_never_changes_what_the_kernel_answers() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let_owners_delete_workflows(a).await;
+    let mut deleted = 0;
+    for login in [Some(APP_LOGIN), Some(MAINT_LOGIN), None] {
+        for table in ["workflows", "experiments"] {
+            let mut answers = Vec::new();
+            for referenced in [false, true] {
+                let id = if table == "workflows" {
+                    let wf = workflow(a, "public", mine).await;
+                    if referenced {
+                        protocol(&w, &w.owner, ("public", mine), Some(wf), None).await;
+                    }
+                    wf
+                } else {
+                    let (r, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
+                    if referenced {
+                        let s = sample(a, &w.owner, "public", mine).await;
+                        link(&w, r, s, "consumed").await;
+                    }
+                    r
+                };
+                let sql = format!("DELETE FROM {table} WHERE id = '{id}'");
+                let done = match login {
+                    Some(l) => sqlx::query(&sql).execute(&mut bare(&w, l).await).await,
+                    None => sqlx::query(&sql).execute(a).await,
+                };
+                let rows = done.as_ref().map(|d| d.rows_affected()).unwrap_or(0);
+                deleted += rows;
+                answers.push((rows, outcome(done).replace(&id.to_string(), "ID")));
+            }
+            assert_eq!(
+                answers[0],
+                answers[1],
+                "{table} as {:?}",
+                login.map(|l| l.0)
+            );
+        }
+    }
+    assert!(
+        deleted >= 4,
+        "the superuser's four deletes at least: {deleted}"
+    );
+    let orphans =
+        "run_samples x WHERE NOT EXISTS (SELECT 1 FROM experiments e WHERE e.id = x.run_id)";
+    assert_eq!(all(&w, orphans).await, 0);
+}
+
+// ─── Version chains without the foreign key ─────────────────────────────────
+
+/// A superseded protocol is not deleted by itself, also when the caller cannot
+/// see the later version; a whole chain goes in one statement, and so does an
+/// unsuperseded protocol. Kills: the predecessor rule dropped, or reading as the
+/// caller, or refusing a statement that takes both versions.
+#[tokio::test]
+async fn a_superseded_protocol_is_deleted_only_with_its_workflow() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = ("public", w.owner.personal_group);
+    let wf = workflow(a, "public", mine.1).await;
+    for workflow_id in [None, Some(wf)] {
+        let p1 = protocol(&w, &w.owner, mine, workflow_id, None).await;
+        let v2 = protocol(&w, &w.owner, mine, workflow_id, Some(p1)).await;
+        let delete = format!("DELETE FROM protocols WHERE id = '{p1}'");
+        assert_eq!(
+            run_as(&w, &w.owner, &delete).await,
+            Err(PREDECESSOR_KEPT.into())
+        );
+        assert_eq!(admin(&w, &delete).await, PREDECESSOR_KEPT);
+
+        // Hidden from the caller: the same answer.
+        let hide = format!(
+            "UPDATE protocols SET visibility = 'group', owner_group_id = '{}' WHERE id = '{v2}'",
+            w.stranger.personal_group
+        );
+        assert_eq!(admin(&w, &hide).await, "");
+        assert_eq!(
+            seen(&w, &w.owner, &format!("protocols WHERE id = '{v2}'")).await,
+            0
+        );
+        assert_eq!(
+            run_as(&w, &w.owner, &delete).await,
+            Err(PREDECESSOR_KEPT.into())
+        );
+
+        let chain = format!("DELETE FROM protocols WHERE id IN ('{p1}', '{v2}')");
+        assert_eq!(admin(&w, &chain).await, "");
+        assert_eq!(
+            all(&w, &format!("protocols WHERE id IN ('{p1}', '{v2}')")).await,
+            0
+        );
+    }
+}
+
+/// `supersedes` still names a real protocol whenever it is written. Kills: the
+/// existence trigger dropped (the foreign key held this before).
+#[tokio::test]
+async fn supersedes_names_a_protocol_that_exists() {
+    let w = world().await;
+    let mine = ("public", w.owner.personal_group);
+    let p = protocol(&w, &w.owner, mine, None, None).await;
+    let ghost = Uuid::new_v4();
+    let set = format!("UPDATE protocols SET supersedes = '{ghost}' WHERE id = '{p}'");
+    assert_eq!(
+        admin(&w, &set).await,
+        "23503|the superseded protocol does not exist"
+    );
+    let insert = protocol_sql(Uuid::new_v4(), &w.owner, mine, None, Some(ghost));
+    let refused = run_as(&w, &w.owner, &insert)
+        .await
+        .expect_err("no predecessor");
+    assert!(refused.starts_with("23503|"), "{refused}");
+    assert!(admin(&w, &insert).await.starts_with("23503|"));
+}
+
+// ─── C16: a protocol is never wider than its workflow ───────────────────────
+
+/// Kills: the workflow guard dropped or judging one half of the pair, the lock
+/// helper without the workflow kind, the update guard dropped.
+#[tokio::test]
+async fn a_group_workflow_takes_only_its_own_groups_protocols() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let group_wf = workflow(a, "group", w.team).await;
+    let public_wf = workflow(a, "public", mine).await;
+    let not_visible = format!("23503|workflow {group_wf} is not visible");
+    let cases = [
+        (&w.owner, group_wf, ("group", w.team), Ok(1)),
+        (
+            &w.owner,
+            group_wf,
+            ("public", w.team),
+            Err(GROUP_PROTOCOL.to_string()),
+        ),
+        (
+            &w.owner,
+            group_wf,
+            ("group", mine),
+            Err(GROUP_PROTOCOL.to_string()),
+        ),
+        (
+            &w.stranger,
+            group_wf,
+            ("group", w.stranger.personal_group),
+            Err(not_visible),
+        ),
+        (
+            &w.stranger,
+            public_wf,
+            ("group", w.stranger.personal_group),
+            Ok(1),
+        ),
+        (
+            &w.stranger,
+            public_wf,
+            ("public", w.stranger.personal_group),
+            Ok(1),
+        ),
+    ];
+    for (who, wf, pair, want) in cases {
+        let sql = protocol_sql(Uuid::new_v4(), who, pair, Some(wf), None);
+        assert_eq!(run_as(&w, who, &sql).await, want, "{sql}");
+    }
+
+    // Publishing a group protocol of the group workflow, and re-owning it.
+    let p = protocol(&w, &w.owner, ("group", w.team), Some(group_wf), None).await;
+    let publish = format!("UPDATE protocols SET visibility = 'public' WHERE id = '{p}'");
+    assert_eq!(
+        run_as(&w, &w.owner, &publish).await,
+        Err(GROUP_PROTOCOL.into())
+    );
+    assert_eq!(admin(&w, &publish).await, GROUP_PROTOCOL);
+    let reown = format!("UPDATE protocols SET owner_group_id = '{mine}' WHERE id = '{p}'");
+    assert_eq!(admin(&w, &reown).await, GROUP_PROTOCOL);
+}
+
+/// A session cannot move a protocol to another workflow, nor add or remove one;
+/// a privileged session can, under the same guard. Kills: the pin dropped, the
+/// guard not running on a change of `workflow_id`.
+#[tokio::test]
+async fn the_workflow_of_a_protocol_is_fixed_for_a_session() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = ("public", w.owner.personal_group);
+    let wf = workflow(a, "public", mine.1).await;
+    let group_wf = workflow(a, "group", w.team).await;
+    let linked = protocol(&w, &w.owner, mine, Some(wf), None).await;
+    let bare = protocol(&w, &w.owner, mine, None, None).await;
+    let set =
+        |to: String, p: Uuid| format!("UPDATE protocols SET workflow_id = {to} WHERE id = '{p}'");
+    for sql in [set("NULL".into(), linked), set(format!("'{wf}'"), bare)] {
+        let refused = run_as(&w, &w.owner, &sql).await.expect_err("pinned");
+        assert!(refused.starts_with("42501|"), "{sql}: {refused}");
+    }
+    assert_eq!(
+        admin(&w, &set(format!("'{group_wf}'"), bare)).await,
+        GROUP_PROTOCOL
+    );
+    assert_eq!(admin(&w, &set(format!("'{wf}'"), bare)).await, "");
+}
+
+/// A workflow narrowed after the fact hides its protocols from everyone who no
+/// longer reads it, and the protocols can still be narrowed after it. Kills: the
+/// visibility policy dropped, a guard that also refuses narrowing.
+#[tokio::test]
+async fn a_narrowed_workflow_hides_its_protocols() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let wf = workflow(a, "public", w.team).await;
+    let p = protocol(&w, &w.owner, ("public", w.team), Some(wf), None).await;
+    let row = format!("protocols WHERE id = '{p}'");
+    assert_eq!(seen(&w, &w.stranger, &row).await, 1);
+    let narrow_wf = format!("UPDATE workflows SET visibility = 'group' WHERE id = '{wf}'");
+    assert_eq!(admin(&w, &narrow_wf).await, "");
+    assert_eq!(seen(&w, &w.stranger, &row).await, 0);
+    assert_eq!(seen(&w, &w.reader, &row).await, 1);
+    assert_eq!(seen(&w, &w.owner, &row).await, 1);
+    let narrow = format!("UPDATE protocols SET visibility = 'group' WHERE id = '{p}'");
+    assert_eq!(run_as(&w, &w.owner, &narrow).await, Ok(1));
+}
+
+/// `write` as the owner while `narrow` is under way in another transaction,
+/// which commits once the write waits: whether it waited, and its outcome.
+async fn write_during(w: &World, narrow: &str, write: &str) -> (bool, Result<u64, String>) {
+    let a = &w.db.admin;
+    let mut narrowing = a.begin().await.expect("begin");
+    sqlx::query(narrow)
+        .execute(&mut *narrowing)
+        .await
+        .expect("narrow");
+    let release = async {
+        let blocked =
+            "SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity s USING (pid) \
+                        WHERE NOT l.granted AND s.datname = current_database())";
+        let mut waited = false;
+        for _ in 0..100 {
+            waited = sqlx::query_scalar(blocked).fetch_one(a).await.unwrap();
+            if waited {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        narrowing.commit().await.expect("commit");
+        waited
+    };
+    let (done, waited) = tokio::join!(run_as(w, &w.owner, write), release);
+    (waited, done)
+}
+
+/// A protocol or a link written while its workflow, or the run's hypothesis, is
+/// being narrowed waits, and is then judged by what the narrowing left. Kills:
+/// either guard reading without the lock.
+#[tokio::test]
+async fn a_write_waits_for_a_change_of_what_it_names() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let wf = workflow(a, "public", w.team).await;
+    let narrow = format!("UPDATE workflows SET visibility = 'group' WHERE id = '{wf}'");
+    let write = protocol_sql(Uuid::new_v4(), &w.owner, ("public", w.team), Some(wf), None);
+    assert_eq!(
+        write_during(&w, &narrow, &write).await,
+        (true, Err(GROUP_PROTOCOL.into()))
+    );
+
+    let (r, hypothesis) = run(a, &w.owner, TenancyDecl::public(w.team)).await;
+    let s = sample(a, &w.owner, "public", w.team).await;
+    let narrow = format!("UPDATE claims SET visibility = 'group' WHERE id = '{hypothesis}'");
+    assert_eq!(
+        write_during(&w, &narrow, &link_sql(r, s, "consumed")).await,
+        (true, Err(GROUP_SAMPLE.into()))
+    );
+}
+
+// ─── C18: a run's samples ───────────────────────────────────────────────────
+
+/// Kills: the run guard dropped or judging one half of the pair, the inherit
+/// trigger dropped, the role check dropped, a second role refused.
+#[tokio::test]
+async fn a_link_takes_its_samples_pair_and_a_readable_run() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let (public_run, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
+    let (group_run, _) = run(a, &w.owner, TenancyDecl::group(w.team)).await;
+    let team_s = sample(a, &w.owner, "group", w.team).await;
+    let own_s = sample(a, &w.owner, "group", mine).await;
+    let public_s = sample(a, &w.owner, "public", w.team).await;
+    let strangers = sample(a, &w.stranger, "group", w.stranger.personal_group).await;
+    let not_visible = |r: Uuid| Err(format!("23503|run {r} is not visible"));
+    let ghost = Uuid::new_v4();
+    let cases = [
+        (&w.owner, public_run, team_s, "consumed", Ok(1)),
+        (&w.owner, public_run, team_s, "produced", Ok(1)),
+        (&w.owner, group_run, team_s, "measured", Ok(1)),
+        (
+            &w.owner,
+            group_run,
+            public_s,
+            "measured",
+            Err(GROUP_SAMPLE.to_string()),
+        ),
+        (
+            &w.owner,
+            group_run,
+            own_s,
+            "measured",
+            Err(GROUP_SAMPLE.to_string()),
+        ),
+        (
+            &w.stranger,
+            group_run,
+            strangers,
+            "consumed",
+            not_visible(group_run),
+        ),
+        (
+            &w.stranger,
+            ghost,
+            strangers,
+            "consumed",
+            not_visible(ghost),
+        ),
+    ];
+    for (who, r, s, role, want) in cases {
+        let sql = link_sql(r, s, role);
+        assert_eq!(run_as(&w, who, &sql).await, want, "{sql}");
+    }
+    let unknown_role = run_as(&w, &w.owner, &link_sql(public_run, team_s, "seen")).await;
+    assert!(unknown_role.expect_err("role").starts_with("23514|"));
+    let twice = run_as(&w, &w.owner, &link_sql(public_run, team_s, "consumed")).await;
+    assert!(twice.expect_err("duplicate").starts_with("23505|"));
+
+    // A declared pair is replaced by the sample's.
+    let declared = format!(
+        "INSERT INTO run_samples (run_id, sample_id, role, visibility, owner_group_id) \
+         VALUES ('{public_run}', '{team_s}', 'measured', 'public', '{mine}')"
+    );
+    assert_eq!(run_as(&w, &w.owner, &declared).await, Ok(1));
+    let inherited = format!(
+        "run_samples WHERE visibility = 'group' AND owner_group_id = '{}'",
+        w.team
+    );
+    assert_eq!(all(&w, &inherited).await, 4);
+    assert_eq!(all(&w, "run_samples").await, 4);
+}
+
+/// Kills: the parent pin or the pair pin dropped.
+#[tokio::test]
+async fn a_link_is_fixed_for_a_session() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let (r, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
+    let (r2, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
+    let s = sample(a, &w.owner, "group", mine).await;
+    let s2 = sample(a, &w.owner, "group", mine).await;
+    link(&w, r, s, "consumed").await;
+    for set in [
+        format!("run_id = '{r2}'"),
+        format!("sample_id = '{s2}'"),
+        "visibility = 'public'".to_string(),
+        format!("owner_group_id = '{}'", w.team),
+    ] {
+        let sql = format!("UPDATE run_samples SET {set}");
+        let refused = run_as(&w, &w.owner, &sql).await.expect_err("pinned");
+        assert!(refused.starts_with("42501|"), "{sql}: {refused}");
+    }
+    assert_eq!(run_as(&w, &w.owner, "DELETE FROM run_samples").await, Ok(1));
+}
+
+/// The links follow their sample, and a sample on a run of a group hypothesis
+/// is not made public. Kills: the propagation dropped, or its refusal, or the
+/// refusal extended to runs of a public hypothesis.
+#[tokio::test]
+async fn links_follow_their_sample() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let (public_run, _) = run(a, &w.owner, TenancyDecl::public(w.team)).await;
+    let (group_run, _) = run(a, &w.owner, TenancyDecl::group(w.team)).await;
+    let s = sample(a, &w.owner, "group", w.team).await;
+    link(&w, public_run, s, "consumed").await;
+    let publish = format!("UPDATE samples SET visibility = 'public' WHERE id = '{s}'");
+    let public_links = "run_samples WHERE visibility = 'public'";
+    assert_eq!(run_as(&w, &w.owner, &publish).await, Ok(1));
+    assert_eq!(all(&w, public_links).await, 1);
+    assert_eq!(seen(&w, &w.stranger, "run_samples").await, 1);
+
+    let narrow = publish.replace("'public'", "'group'");
+    assert_eq!(run_as(&w, &w.owner, &narrow).await, Ok(1));
+    assert_eq!(all(&w, public_links).await, 0);
+    assert_eq!(seen(&w, &w.stranger, "run_samples").await, 0);
+
+    link(&w, group_run, s, "consumed").await;
+    assert_eq!(
+        run_as(&w, &w.owner, &publish).await,
+        Err(SAMPLE_NOT_PUBLIC.into())
+    );
+    let forced = format!("SELECT set_config('episcience.allow_widen', 'yes', true); {publish}");
+    let refused = outcome(sqlx::raw_sql(&forced).execute(a).await);
+    assert_eq!(refused, SAMPLE_NOT_PUBLIC);
+}
+
+/// `verify` names a link whose pair is not its sample's. Kills: the run links
+/// left out of the pair check.
+#[tokio::test]
+async fn verify_names_a_link_that_differs_from_its_sample() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let (r, _) = run(a, &w.owner, TenancyDecl::public(w.team)).await;
+    let s = sample(a, &w.owner, "group", w.team).await;
+    link(&w, r, s, "consumed").await;
+    let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+    ledger::verify(&mut conn).await.expect("the pairs agree");
+    let mut tx = a.begin().await.unwrap();
+    for sql in [
+        "SET LOCAL session_replication_role = replica",
+        "UPDATE run_samples SET visibility = 'public'",
+    ] {
+        sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+    let e = ledger::verify(&mut conn).await.expect_err("one differs");
+    let want = format!(
+        "1 run_samples rows (1 public) differ from the pair of their group parent samples {s}"
+    );
+    assert!(e.to_string().contains(&want), "{e}");
+}
+
+/// A hypothesis narrowed after the fact hides the run's links from everyone who
+/// no longer reads it. Kills: the run visibility policy dropped.
+#[tokio::test]
+async fn a_narrowed_hypothesis_hides_the_runs_samples() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let (r, hypothesis) = run(a, &w.owner, TenancyDecl::public(w.team)).await;
+    let s = sample(a, &w.owner, "public", w.team).await;
+    link(&w, r, s, "measured").await;
+    assert_eq!(seen(&w, &w.stranger, "run_samples").await, 1);
+    let narrow = format!("UPDATE claims SET visibility = 'group' WHERE id = '{hypothesis}'");
+    assert_eq!(admin(&w, &narrow).await, "");
+    assert_eq!(seen(&w, &w.stranger, "run_samples").await, 0);
+    assert_eq!(seen(&w, &w.reader, "run_samples").await, 1);
+}
+
+// ─── The undo ───────────────────────────────────────────────────────────────
+
+/// `5056-undo.sql` refuses, changing nothing, while a run names a sample, a
+/// protocol names a workflow or a predecessor is gone; then it puts back the two
+/// earlier function bodies and the key on `supersedes`, and `run` re-applies
+/// 5056. Kills: each refusal removed, a body or the key not restored, an object
+/// left behind (the re-apply fails on "already exists").
+#[tokio::test]
+async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
+    const UNDO: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
+    const BEFORE: [(&str, &str); 2] = [
+        (
+            "episcience_lock_readable",
+            include_str!("../../../migrations/5051_attach_waits_for_its_parent.sql"),
+        ),
+        (
+            "episcience_assert_kernel_contract",
+            include_str!("../../../migrations/5033_kernel_contract_v1.sql"),
+        ),
+    ];
+    async fn undo(w: &World) -> String {
+        let mut tx = w.db.admin.begin().await.expect("begin");
+        let done = outcome(sqlx::raw_sql(UNDO).execute(&mut *tx).await);
+        if done.is_empty() {
+            tx.commit().await.expect("commit");
+        }
+        done
+    }
+    async fn body(w: &World, name: &str) -> String {
+        sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE proname = $1")
+            .bind(name)
+            .fetch_one(&w.db.admin)
+            .await
+            .expect("one function")
+    }
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let (r, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
+    let s = sample(a, &w.owner, "public", mine).await;
+    link(&w, r, s, "consumed").await;
+    assert!(undo(&w).await.contains("runs name samples"));
+    assert_eq!(admin(&w, "DELETE FROM run_samples").await, "");
+
+    let wf = workflow(a, "public", mine).await;
+    let p = protocol(&w, &w.owner, ("public", mine), Some(wf), None).await;
+    let v2 = protocol(&w, &w.owner, ("public", mine), None, Some(p)).await;
+    assert!(undo(&w).await.contains("protocols name workflows"));
+    assert_eq!(admin(&w, "DELETE FROM workflows").await, "");
+    assert!(undo(&w)
+        .await
+        .contains("predecessor went with its workflow"));
+    let clear = format!("DELETE FROM protocols WHERE id = '{v2}'");
+    assert_eq!(admin(&w, &clear).await, "");
+
+    for (name, source) in BEFORE {
+        assert!(!source.contains(&body(&w, name).await), "{name}: 5056's");
+    }
+    assert_eq!(undo(&w).await, "");
+    for (name, source) in BEFORE {
+        assert!(source.contains(&body(&w, name).await), "{name}: restored");
+    }
+    let key: String = sqlx::query_scalar(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'protocols_supersedes_fkey'",
+    )
+    .fetch_one(a)
+    .await
+    .expect("the key is back");
+    assert_eq!(key, "FOREIGN KEY (supersedes) REFERENCES protocols(id)");
+
+    let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+    ledger::run(&mut conn).await.expect("5056 re-applies");
+    ledger::verify(&mut conn).await.expect("verify passes");
+}

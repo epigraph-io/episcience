@@ -138,6 +138,14 @@ reason every object an EpiScience migration creates or references is
   `verify` refuses while one is public. No row changes in the migration: run
   `episcience-maint tick` between `run` and `verify`. Undo (operator request
   only; the step before `5051-undo.sql`): `docs/runbooks/5052-undo.sql`.
+- `5056_kernel_contract_v2.sql` — tenancy contract v2: the assertion function
+  also accepts version 2, which adds the kernel's `workflows` (C16) and
+  `experiments` (C18). On them: `protocols.workflow_id` (optional; the protocol
+  goes with its workflow and is never visible beyond it; `supersedes` is held by
+  triggers instead of a foreign key), and `run_samples`, the samples a run
+  consumed, produced or measured, with row security, the guards and the
+  propagation of the other links. No row changes. Undo (operator request only;
+  the step before `5052-undo.sql`): `docs/runbooks/5056-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -153,7 +161,8 @@ reason every object an EpiScience migration creates or references is
 Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
 
 - the first statement is `SELECT public.episcience_assert_kernel_contract(1);`
-  (5033 itself opens with the same checks inline);
+  (5033 itself opens with the same checks inline). A migration that uses an item
+  of contract v2 also asserts version 2 (5056 is the first);
 - no session `search_path` change; every function is created with
   `SET search_path = public, pg_temp`;
 - every object is `public.`-qualified (the migrator's `search_path` is
@@ -213,7 +222,7 @@ EPISCIENCE_MIGRATION_DATABASE_URL=... episcience-migrate adopt-baseline
 episcience-migrate status
 
 # After run: ledger complete and consistent, kernel ledger isolated, tenancy
-# contract v1 holds, and (from 5036) the tenancy catalog matches the model:
+# contract v2 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
 # tenancy table, no sentinel-owned row, every derived row in its parent's

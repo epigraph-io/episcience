@@ -104,13 +104,17 @@ The handler enforces that `auth.agent_id == prepared_by` (no third-party prepara
 - Parent restriction: [`migrations/legacy/5009_samples_parent_restrict.sql`](../../migrations/legacy/5009_samples_parent_restrict.sql)
 - Routes: [`crates/episcience-api/src/routes/samples.rs`](../../crates/episcience-api/src/routes/samples.rs)
 
+### Samples of a run
+
+`run_samples` records which samples a run took part with: `run_id` (a kernel experiment), `sample_id`, and a `role` of `consumed`, `produced` or `measured`. One sample can have more than one role in a run. The rows belong to the sample's owner group, are hidden from anyone who cannot read the run's hypothesis claim, and go when the run or the sample is deleted. No route writes them yet.
+
 ---
 
 ## 3.  Protocols
 
 This builds on the kernel concept of *agent* (every protocol has an `authored_by` agent) — see the [EpiGraph concepts](https://github.com/epigraph-io/epigraph/blob/main/docs/intro/02-concepts.md) for the kernel pattern.
 
-A *protocol* is a versioned, traceable lab SOP — the recipe an experiment instantiates. The `protocols` table stores `title`, an integer `version`, an ordered `steps` JSONB array (each step has an `order`, an `instruction`, and optional `duration_minutes`, `temperature_c`, and `notes`), an `equipment` text array, optional `safety_notes`, a `supersedes` self-reference for the version chain, free-form `labels` + `properties`, and a 32-byte BLAKE3 `content_hash` computed over the steps so clients can detect drift cheaply.
+A *protocol* is a versioned, traceable lab SOP — the recipe an experiment instantiates. The `protocols` table stores `title`, an integer `version`, an ordered `steps` JSONB array (each step has an `order`, an `instruction`, and optional `duration_minutes`, `temperature_c`, and `notes`), an `equipment` text array, optional `safety_notes`, a `supersedes` id for the version chain, an optional `workflow_id` naming the kernel workflow the protocol presents (deleting the workflow deletes the protocol), free-form `labels` + `properties`, and a 32-byte BLAKE3 `content_hash` computed over the steps so clients can detect drift cheaply.
 
 Versioning is enforced by `5008_protocol_version_unique.sql`:
 
