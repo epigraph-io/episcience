@@ -171,6 +171,20 @@ async fn public_claim(a: &PgPool, author: &Principal) -> Uuid {
     .await
 }
 
+/// A kernel run (an `experiments` row) testing a public claim, so every session
+/// may name it.
+async fn public_run(a: &PgPool, author: &Principal) -> Uuid {
+    let hypothesis = public_claim(a, author).await;
+    sqlx::query_scalar(
+        "INSERT INTO experiments (hypothesis_id, created_by) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(hypothesis)
+    .bind(author.agent)
+    .fetch_one(a)
+    .await
+    .expect("run")
+}
+
 /// The rows a session inserts in the write matrix. `owner` is the declared
 /// owner of the roots and the attestation; the derived rows name `synthesis`,
 /// `sample` or `blob` as their parent and take its pair.
@@ -180,12 +194,13 @@ struct Targets {
     sample: Uuid,
     blob: Uuid,
     claim: Uuid,
+    run: Uuid,
 }
 
 /// Every EpiScience write a session can attempt, by table: roots (declared),
 /// the attestation (declared), and the derived rows (their pair comes from
 /// the parent). The job row acts as the session principal (forced).
-const WRITE_CASES: [&str; 14] = [
+const WRITE_CASES: [&str; 15] = [
     "syntheses",
     "samples",
     "protocols",
@@ -200,6 +215,7 @@ const WRITE_CASES: [&str; 14] = [
     "sample_claims",
     "blobs on a sample",
     "blob_claims",
+    "run_samples",
 ];
 
 async fn try_insert(
@@ -290,6 +306,11 @@ async fn try_insert(
         .bind(t.blob)
         .bind(t.claim)
         .bind(who),
+        "run_samples" => sqlx::query(
+            "INSERT INTO run_samples (run_id, sample_id, role) VALUES ($1, $2, 'consumed')",
+        )
+        .bind(t.run)
+        .bind(t.sample),
         other => panic!("unknown case {other}"),
     };
     q.execute(&mut *conn).await
@@ -315,6 +336,7 @@ async fn a_reader_cannot_write_into_a_group_it_can_read() {
         sample: admin_sample(a, c.h1.agent, "group", c.t).await,
         blob: admin_blob(a, c.h1.agent, "group", c.t).await,
         claim: public_claim(a, &c.h1).await,
+        run: public_run(a, &c.h1).await,
     };
     let vr = viewer_of(a, c.r.agent).await;
     let v2 = viewer_of(a, c.h2.agent).await;
@@ -863,6 +885,7 @@ async fn a_widening_moves_every_child_including_the_job_the_app_cannot_update() 
         sample: Uuid::nil(),
         blob: Uuid::nil(),
         claim,
+        run: Uuid::nil(),
     };
     let mut tx = c.app.begin_as(&v1).await.unwrap();
     for case in [

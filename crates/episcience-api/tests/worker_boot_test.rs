@@ -296,7 +296,7 @@ async fn the_worker_boots_on_its_login_and_is_attributable() {
         &[(episcience_api::config::WORKER_DATABASE_URL_VAR, url.clone())],
     );
     assert!(p.wait_for(STARTED), "{}", p.text(&[&url]));
-    assert!(p.text(&[&url]).contains("tenancy contract v1 probe OK"));
+    assert!(p.text(&[&url]).contains("tenancy contract v3 probe OK"));
     let sessions: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_stat_activity
           WHERE datname = current_database()

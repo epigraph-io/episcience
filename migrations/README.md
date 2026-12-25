@@ -138,6 +138,21 @@ reason every object an EpiScience migration creates or references is
   `verify` refuses while one is public. No row changes in the migration: run
   `episcience-maint tick` between `run` and `verify`. Undo (operator request
   only; the step before `5051-undo.sql`): `docs/runbooks/5052-undo.sql`.
+- `5054_worklist_live_memberships.sql` — tenancy contract v2 (C20, the kernel's
+  `epigraph_live_memberships_unbound`, kernel migration 236), and the owner
+  worklist names a synthesis when its job principal is a live writer of the
+  owner group by that function, members through a role included. No row changes.
+  (5053 is reserved for another change.) Undo (operator request only; the step
+  before `5052-undo.sql`): `docs/runbooks/5054-undo.sql`.
+- `5056_kernel_contract_v3.sql` — tenancy contract v3: the assertion function
+  also accepts version 3, which holds every v2 item and adds the kernel's
+  `workflows` (C16) and `experiments` (C18). On them: `protocols.workflow_id`
+  (optional; the protocol goes with its workflow and is never visible beyond
+  it; `supersedes` is held by triggers instead of a foreign key), and
+  `run_samples`, the samples a run
+  consumed, produced or measured, with row security, the guards and the
+  propagation of the other links. No row changes. Undo (operator request only;
+  the step before `5054-undo.sql`): `docs/runbooks/5056-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -153,7 +168,14 @@ reason every object an EpiScience migration creates or references is
 Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
 
 - the first statement is `SELECT public.episcience_assert_kernel_contract(1);`
-  (5033 itself opens with the same checks inline);
+  (5033 itself opens with the same checks inline; a file after 5054 may open
+  with version 2, and one after 5056 with version 3; no earlier file asserts
+  them). A migration that uses an item of a later version asserts that version
+  first;
+- the assertion function is only ever extended: a replacement keeps the
+  previous header and checks, adds its own after them, has no exception
+  handler, and nothing alters or drops the function;
+- no `E'…'` or `U&'…'` literal;
 - no session `search_path` change; every function is created with
   `SET search_path = public, pg_temp`;
 - every object is `public.`-qualified (the migrator's `search_path` is
@@ -179,7 +201,9 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
   which SQL joins into one string), anywhere;
 - names are read with whitespace around the schema dot removed, and `UPDATE`
   with its whole grammar (`ONLY`, `*`, a bare or quoted alias);
-- every kernel `epigraph_*` name is a contract-v1 name, except an
+- every kernel `epigraph_*` name is a contract-v1 name, or a contract-v2 name
+  after a statement of the same file that asserts version 2 or 3 (or in the
+  assertion function itself), except an
   `epigraph_`-prefixed column a migration here declared on an EpiScience table
   (such as `synthesis_provo_edges.epigraph_edge_id`), used as a column (not
   called, not as a role); no kernel `epigraph.*` setting; none of the listed
@@ -213,7 +237,7 @@ EPISCIENCE_MIGRATION_DATABASE_URL=... episcience-migrate adopt-baseline
 episcience-migrate status
 
 # After run: ledger complete and consistent, kernel ledger isolated, tenancy
-# contract v1 holds, and (from 5036) the tenancy catalog matches the model:
+# contract v3 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
 # tenancy table, no sentinel-owned row, every derived row in its parent's

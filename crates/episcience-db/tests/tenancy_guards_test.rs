@@ -1133,10 +1133,18 @@ async fn the_5035_undo_script_reverts_and_5035_reapplies() {
         .await
         .unwrap();
     assert_eq!(n, 1, "the sweep ran and wrote its event");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
+        .execute(&db.admin)
+        .await
+        .expect("5056 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
+        .execute(&db.admin)
+        .await
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(&db.admin)
         .await
-        .expect("5052 is undone first");
+        .expect("5052 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5051-undo.sql"))
         .execute(&db.admin)
         .await
@@ -1995,7 +2003,7 @@ async fn a_rows_parent_prerequisites_and_claim_are_fixed_at_insert() {
     .await
     .unwrap();
     assert_eq!(
-        pinned, 13,
+        pinned, 14,
         "every table with a parent, prerequisite or claim column"
     );
 
@@ -2314,10 +2322,18 @@ async fn the_rollback_leaves_values_the_previous_binary_decodes() {
         sqlx::raw_sql(vocab).execute(a).await.is_err(),
         "the vocabulary script refuses while 5035 is applied"
     );
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5056 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(a)
         .await
-        .expect("5052 is undone first");
+        .expect("5052 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5051-undo.sql"))
         .execute(a)
         .await

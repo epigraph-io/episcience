@@ -1606,7 +1606,7 @@ async fn an_operated_principal_is_failed_unrun() {
 
 /// Parity on the WORKLIST: a principal that gained an operator link after its
 /// synthesis completed still holds its live admin membership, so the
-/// worklist definer (which filters on membership only) OFFERS both of its
+/// worklist definer (which filters on live membership only) OFFERS both of its
 /// items: a public synthesis with pending outbox rows (`stage6_pending`) that
 /// is also due a recheck (`staleness_check`). The worker refuses to act as
 /// that principal for either: no kernel edge is written, the recheck does not
@@ -1684,6 +1684,59 @@ async fn an_operated_principal_gets_nothing_done_from_the_worklist() {
             .await
             .unwrap();
     assert!(!checked, "the recheck did not run as an operated principal");
+}
+
+/// A principal that writes the owner group through a role assignment, with no
+/// membership row, gets its worklist items done: its completed group synthesis
+/// is rechecked. Once the assignment ends the item is no longer offered (it is
+/// not counted as skipped either). Kills: a worklist that reads the stored
+/// membership rows.
+#[tokio::test]
+async fn a_member_through_a_role_gets_its_synthesis_rechecked() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let owner = support::principal(a, "owner").await;
+    let holder = support::principal(a, "holder").await;
+    assert!(support::human_operator(a, &holder).await);
+    let team = support::team_group(a, &owner, &[]).await;
+    sqlx::query(
+        "SELECT public.epigraph_define_group_role('role:worklist-writer', 'fixture', $1, \
+                                                  'writer', 'holder_only', 'fixture')",
+    )
+    .bind(team)
+    .execute(a)
+    .await
+    .expect("define the role");
+    let assignment: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_grant_role('role:worklist-writer', $1, NULL, \
+                                           NULL, NULL, 'fixture', NULL)",
+    )
+    .bind(holder.agent)
+    .fetch_one(a)
+    .await
+    .expect("assign the role");
+    let s = enqueue(a, holder.agent, holder.agent, team, Visibility::Group).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.expect("run"), JobOutcome::Completed(s));
+    let due = || async {
+        sqlx::query("UPDATE syntheses SET staleness_checked_at = NULL WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .expect("make the recheck due");
+    };
+    due().await;
+    let r = w.run_worklist(50).await.expect("worklist");
+    assert_eq!((r.rechecked, r.skipped), (1, 0), "{r:?}");
+
+    sqlx::query("SELECT public.epigraph_end_role_assignment($1, 'fixture', NULL)")
+        .bind(assignment)
+        .execute(a)
+        .await
+        .expect("end the assignment");
+    due().await;
+    let r = w.run_worklist(50).await.expect("worklist");
+    assert_eq!((r.rechecked, r.skipped), (0, 0), "{r:?}");
 }
 
 /// Stage 6 REPLACES the planned outbox on a retry, on the worker's stamped
