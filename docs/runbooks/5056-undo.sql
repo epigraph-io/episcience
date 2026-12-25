@@ -1,7 +1,7 @@
 -- docs/runbooks/5056-undo.sql -- compensating SQL for migration 5056: drops
 -- `run_samples` and `protocols.workflow_id` with their guards, puts back the
 -- foreign key on `protocols.supersedes`, the row lock helper of 5051 and the
--- contract assertion of 5033 (v1 only).
+-- contract assertion of 5054 (v1 and v2).
 --
 -- NOT a migration (the ledger is forward-only), and run ONLY on the
 -- operator's request. Run by the operator, as the migration owner, in ONE
@@ -18,7 +18,7 @@
 -- Afterwards only a pre-5056 `episcience-migrate verify` passes.
 --
 -- It deletes the 5056 ledger row, so a later `episcience-migrate run`
--- re-applies 5056. It is the step before docs/runbooks/5052-undo.sql, which
+-- re-applies 5056. It is the step before docs/runbooks/5054-undo.sql, which
 -- refuses while 5056 is recorded.
 --
 -- FIRST it refuses a session that cannot see every row (FORCE ROW LEVEL
@@ -106,8 +106,8 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $fn$
 BEGIN
-    IF p_version IS DISTINCT FROM 1 THEN
-        RAISE EXCEPTION 'kernel contract: unknown contract version % (this database knows v1)',
+    IF p_version IS NULL OR p_version NOT IN (1, 2) THEN
+        RAISE EXCEPTION 'kernel contract: unknown contract version % (this database knows v1 and v2)',
             coalesce(p_version::text, 'NULL');
     END IF;
     -- >>> contract v1 checks
@@ -303,6 +303,25 @@ BEGIN
         END IF;
     END;
     -- <<< contract v1 checks
+    IF p_version >= 2 THEN
+        -- C20: the live-membership read for an agent that is not the session's
+        -- principal, EXECUTE-able by the owner of EpiScience's definers.
+        DECLARE
+            v_proc regprocedure := pg_catalog.to_regprocedure('public.epigraph_live_memberships_unbound(uuid)');
+        BEGIN
+            IF v_proc IS NULL THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: function public.epigraph_live_memberships_unbound(uuid) is missing'
+                    USING HINT = 'EpiScience needs kernel migration 236 or later.';
+            END IF;
+            IF pg_catalog.pg_get_function_result(v_proc) IS DISTINCT FROM 'TABLE(group_id uuid, role text)' THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: public.epigraph_live_memberships_unbound(uuid) returns %, expected TABLE(group_id uuid, role text)',
+                    pg_catalog.pg_get_function_result(v_proc);
+            END IF;
+            IF NOT pg_catalog.has_function_privilege('epigraph_maintenance', v_proc, 'EXECUTE') THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: epigraph_maintenance cannot EXECUTE public.epigraph_live_memberships_unbound(uuid)';
+            END IF;
+        END;
+    END IF;
 END
 $fn$;
 

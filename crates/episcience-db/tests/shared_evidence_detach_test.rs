@@ -35,6 +35,7 @@ const UNDO_5046: &str = include_str!("../../../docs/runbooks/5046-undo.sql");
 const UNDO_5047: &str = include_str!("../../../docs/runbooks/5047-undo.sql");
 const UNDO_5048: &str = include_str!("../../../docs/runbooks/5048-undo.sql");
 const UNDO_5050: &str = include_str!("../../../docs/runbooks/5050-undo.sql");
+const UNDO_5054: &str = include_str!("../../../docs/runbooks/5054-undo.sql");
 const UNDO_5052: &str = include_str!("../../../docs/runbooks/5052-undo.sql");
 const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
 const UNDO_5051: &str = include_str!("../../../docs/runbooks/5051-undo.sql");
@@ -109,6 +110,11 @@ async fn undo_later_versions(db: &TestDb) {
         db_err(sqlx::raw_sql(UNDO_5056).execute(&db.admin).await),
         "",
         "5056-undo"
+    );
+    assert_eq!(
+        db_err(sqlx::raw_sql(UNDO_5054).execute(&db.admin).await),
+        "",
+        "5054-undo"
     );
     assert_eq!(
         db_err(sqlx::raw_sql(UNDO_5052).execute(&db.admin).await),

@@ -5,7 +5,9 @@
 //!
 //! - `first`: the first statement is the contract assertion: 5033 opens with
 //!   its inline `DO $contract$` check; every later file opens with
-//!   `SELECT public.episcience_assert_kernel_contract(1);`.
+//!   `SELECT public.episcience_assert_kernel_contract(1);`, or `(2)` after
+//!   5054, the migration that teaches the function contract v2, and version 3
+//!   after 5056.
 //! - `lock_timeout`: from 5036 on, the second statement is
 //!   `SET LOCAL lock_timeout = '<n>s'` (or `ms`): these migrations take ACCESS
 //!   EXCLUSIVE locks on tables the running service uses, and without a
@@ -68,7 +70,8 @@
 //!   seed sentinels.
 //! - `not_in_contract`: every kernel `epigraph_*` name in code (bodies and
 //!   string literals included, comments excluded) is one of the contract-v1
-//!   names ([`CONTRACT_NAMES`]) or, in column position only (not called, not
+//!   names ([`CONTRACT_NAMES`]), or a contract-v2 name ([`CONTRACT_V2_NAMES`])
+//!   in a file that asserts contract v2 or v3 at top level, or, in column position only (not called, not
 //!   where a role is named), an `epigraph_`-prefixed COLUMN a migration of
 //!   this repository declared on an EpiScience table (the outbox's
 //!   `epigraph_edge_id`); no kernel `epigraph.*` setting is named; and
@@ -344,6 +347,23 @@ const CONTRACT_NAMES: [&str; 9] = [
     "epigraph_live_memberships",
     "epigraph_operator_of_author",
 ];
+
+/// The names contract v2 adds (C20). Admitted only in a migration that runs
+/// `SELECT public.episcience_assert_kernel_contract(2)`, or `(3)`, as a statement
+/// of its own, so none relies on them against a kernel nobody checked for them.
+const CONTRACT_V2_NAMES: [&str; 1] = ["epigraph_live_memberships_unbound"];
+
+/// The migration that teaches the assertion function contract v2: later files
+/// may open with version 2.
+const CONTRACT_V2_VERSION: i64 = 5054;
+
+const ASSERT_V1: &str = "SELECT public.episcience_assert_kernel_contract(1)";
+const ASSERT_V2: &str = "SELECT public.episcience_assert_kernel_contract(2)";
+
+/// The migration that teaches it contract v3: later files may open with 3,
+/// which holds every v2 item.
+const CONTRACT_V3_VERSION: i64 = 5056;
+const ASSERT_V3: &str = "SELECT public.episcience_assert_kernel_contract(3)";
 
 /// Named exclusions (brief 6.5), kept as an explicit list: the
 /// `epigraph_*` ones are refused by the allowlist too; the others are not
@@ -1057,7 +1077,10 @@ fn lint_file(version: i64, text: &str, known: &Known) -> Vec<Violation> {
                         "5033 must open with its inline DO $contract$ check",
                     ));
                 }
-            } else if norm != "SELECT public.episcience_assert_kernel_contract(1)" {
+            } else if norm != ASSERT_V1
+                && !(version > CONTRACT_V2_VERSION && norm == ASSERT_V2)
+                && !(version > CONTRACT_V3_VERSION && norm == ASSERT_V3)
+            {
                 out.push(v(
                     "first",
                     format!("first statement must be the contract assertion, got {norm:?}"),
@@ -1264,14 +1287,20 @@ fn lint_file(version: i64, text: &str, known: &Known) -> Vec<Violation> {
     // An EpiScience column named `epigraph_…` is admitted in column position
     // only: never called (`name(`) and never where a role is named.
     let call_after = Regex::new(r"^\s*\(").unwrap();
+    let asserts_v2 = stmts.iter().any(|s| {
+        let norm = s.top.split_whitespace().collect::<Vec<_>>().join(" ");
+        norm == ASSERT_V2 || norm == ASSERT_V3
+    });
     for m in kernel_name.find_iter(&lower) {
         let own_column = known.columns.contains(m.as_str())
             && !call_after.is_match(&lower[m.end()..])
             && !role_position(&lower[..m.start()]);
-        if !CONTRACT_NAMES.contains(&m.as_str()) && !own_column {
+        let in_contract = CONTRACT_NAMES.contains(&m.as_str())
+            || (asserts_v2 && CONTRACT_V2_NAMES.contains(&m.as_str()));
+        if !in_contract && !own_column {
             out.push(v(
                 "not_in_contract",
-                format!("{} is not a contract-v1 name", m.as_str()),
+                format!("{} is not a name of the asserted contract", m.as_str()),
             ));
         }
     }
@@ -1398,6 +1427,15 @@ fn first_fires_without_the_assertion_first() {
     fires("ALTER TABLE public.syntheses ADD COLUMN x int;\nSELECT public.episcience_assert_kernel_contract(1);", "first");
     fires("-- only a comment\n", "first");
     assert!(rules(5033, "SELECT 1;").contains(&"first"));
+    // Version 2 opens a file only after the migration that teaches it.
+    let v2 = PRE.replace("contract(1)", "contract(2)");
+    assert!(!rules(5055, &v2).contains(&"first"));
+    assert!(rules(5054, &v2).contains(&"first"));
+    // Version 3 likewise, from 5056.
+    let v3 = PRE.replace("contract(1)", "contract(3)");
+    assert!(!rules(5057, &v3).contains(&"first"));
+    assert!(rules(5056, &v3).contains(&"first"));
+    fires(&PRE.replace("contract(1)", "contract(4)"), "first");
 }
 
 /// Kills: dropping the lock-timeout rule (a migration from 5036 on could wait
@@ -1975,6 +2013,33 @@ fn not_in_contract_is_an_allowlist_over_all_code() {
     for name in CONTRACT_NAMES {
         let ok = format!("{PRE}SELECT to_regprocedure('public.{name}()');");
         assert!(!rules(5099, &ok).contains(&"not_in_contract"), "{name}");
+    }
+}
+
+/// A contract-v2 name needs the v2 assertion, or v3's, which holds v2, as a
+/// statement of the same file.
+/// Kills: admitting it everywhere, or on an assertion a comment, a string or a
+/// function body only mentions.
+#[test]
+fn a_contract_v2_name_needs_the_v2_assertion() {
+    for name in CONTRACT_V2_NAMES {
+        let uses = format!("SELECT to_regprocedure('public.{name}(uuid)');");
+        for without in [
+            format!("{PRE}{uses}"),
+            format!("{PRE}-- {ASSERT_V2};\n{uses}"),
+            format!("{PRE}SELECT '{ASSERT_V2}';\n{uses}"),
+            format!("{PRE}DO $d$ BEGIN {ASSERT_V2}; END $d$;\n{uses}"),
+            format!("{PRE}-- {ASSERT_V3};\n{uses}"),
+        ] {
+            fires(&without, "not_in_contract");
+        }
+        for asserts in [ASSERT_V2, ASSERT_V3] {
+            let with = format!("{PRE}{asserts};\n{uses}");
+            assert!(
+                !rules(5099, &with).contains(&"not_in_contract"),
+                "{name}: {asserts}"
+            );
+        }
     }
 }
 

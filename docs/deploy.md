@@ -231,7 +231,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
 # `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
-# versions (5052)"). 5051 needs neither. One `run` applies every pending version.
+# versions (5052)"). 5051 and 5054 need neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -260,9 +260,9 @@ for an unauthenticated check.
 
 ## Tenancy contract
 
-Both binaries check tenancy contract v2 (`docs/tenancy-contract.md`) right after connecting to the
-database and before serving. The journal then shows either `tenancy contract v2 probe OK` or
-`tenancy contract v2 probe failed: <item>: expected …; …` followed by a non-zero exit. A refusal
+Both binaries check tenancy contract v3 (`docs/tenancy-contract.md`) right after connecting to the
+database and before serving. The journal then shows either `tenancy contract v3 probe OK` or
+`tenancy contract v3 probe failed: <item>: expected …; …` followed by a non-zero exit. A refusal
 means the kernel no longer provides an object EpiScience relies on (a revoked grant, a missing
 function), the EpiScience schema was not migrated before the binaries were installed (item `S1`),
 or the database login the process uses does not inherit the kernel application role's privileges
@@ -522,7 +522,7 @@ episcience-migrate recompute-embeddings --apply   # one embedder call per comple
 It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
 a real model's name before this version may be a mock one (both had the same name), so recompute them all.
 
-## Contract v2: workflows and runs (5056)
+## Contract v3: workflows and runs (5056)
 
 Before `run`, as the migration owner, check what 5056 asserts of the kernel. Each column must be `t`:
 
@@ -549,8 +549,23 @@ No row changes. It takes short locks on `protocols`, `samples` and the two kerne
 fails, nothing was applied; run it again). The previous binaries run on it; their own `episcience-migrate verify`
 refuses the version. The new server, MCP server and worker check C16 and C18 at boot and refuse a kernel without them,
 so run the check above before installing them too. Rollback, on an explicit decision only:
-`docs/runbooks/5056-undo.sql`, the step before `5052-undo.sql`; it refuses while a protocol names a workflow, a run
+`docs/runbooks/5056-undo.sql`, the step before `5054-undo.sql`; it refuses while a protocol names a workflow, a run
 names a sample, or a protocol's predecessor is gone. Then use a pre-5056 `episcience-migrate`.
+
+## The live worklist (5054)
+
+```sh
+episcience-migrate run      # 5054: the owner worklist follows the kernel's live memberships
+episcience-migrate verify   # must exit 0
+```
+
+Before `run`: the database must hold kernel migration 236 or later. `run` refuses otherwise, naming `C20`, and
+applies nothing; the new binaries refuse to start on such a kernel for the same reason. No row changes, and the
+previous binaries run on it; their own `episcience-migrate verify` refuses the version. Afterwards the worker also
+rechecks, and writes pending PROV edges for, syntheses whose job principal writes the owner group through a role.
+
+Rollback, on an explicit decision only: `docs/runbooks/5054-undo.sql`, the step before `5052-undo.sql`; then use a
+pre-5054 `episcience-migrate`.
 
 ## The protocol versions (5052)
 

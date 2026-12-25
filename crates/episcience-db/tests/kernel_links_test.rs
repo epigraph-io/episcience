@@ -800,7 +800,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
         ),
         (
             "episcience_assert_kernel_contract",
-            include_str!("../../../migrations/5033_kernel_contract_v1.sql"),
+            include_str!("../../../migrations/5054_worklist_live_memberships.sql"),
         ),
     ];
     async fn undo(w: &World) -> String {
@@ -856,4 +856,76 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
     ledger::run(&mut conn).await.expect("5056 re-applies");
     ledger::verify(&mut conn).await.expect("verify passes");
+}
+
+/// A database at contract v2 (every migration before 5056) refuses this build's
+/// `verify`, upgrades to v3 with its rows untouched, and the 5056 undo takes it
+/// back to exactly v2, C20 included. Then 5054 can be undone too, and not
+/// before. Kills: a 5056 that opens on a version v2 does not know, a v3 that
+/// loses C20, an undo that restores v1 only or leaves v3 behind, and the undos
+/// run in the wrong order.
+#[tokio::test]
+async fn a_v2_database_upgrades_to_v3_and_goes_back() {
+    const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
+    const UNDO_5054: &str = include_str!("../../../docs/runbooks/5054-undo.sql");
+    async fn knows(w: &World) -> Vec<bool> {
+        let mut known = Vec::new();
+        for version in 1..=3 {
+            let call = format!("SELECT public.episcience_assert_kernel_contract({version})");
+            let e = admin(w, &call).await;
+            assert!(
+                e.is_empty() || e.contains("unknown contract version"),
+                "v{version}: {e}"
+            );
+            known.push(e.is_empty());
+        }
+        known
+    }
+    async fn head(w: &World) -> i64 {
+        sqlx::query_scalar("SELECT max(version) FROM episcience_meta._sqlx_migrations")
+            .fetch_one(&w.db.admin)
+            .await
+            .expect("the ledger")
+    }
+    async fn rows(w: &World) -> (String, String) {
+        sqlx::query_as(
+            "SELECT (SELECT string_agg((to_jsonb(p) - 'workflow_id')::text, ',' ORDER BY p.id) FROM protocols p), \
+                    (SELECT string_agg(s::text, ',' ORDER BY s.id) FROM samples s)",
+        )
+        .fetch_one(&w.db.admin)
+        .await
+        .expect("both tables hold a row")
+    }
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let first = protocol(&w, &w.owner, ("public", mine), None, None).await;
+    protocol(&w, &w.owner, ("public", mine), None, Some(first)).await;
+    sample(a, &w.owner, "group", mine).await;
+    let before = rows(&w).await;
+    assert_eq!(knows(&w).await, [true, true, true]);
+    let early = outcome(sqlx::raw_sql(UNDO_5054).execute(a).await);
+    assert!(early.contains("a later EpiScience migration"), "{early}");
+
+    for round in ["first", "again"] {
+        assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
+        assert_eq!(knows(&w).await, [true, true, false], "{round}: at v2");
+        assert_eq!(head(&w).await, 5054, "{round}");
+        assert_eq!(rows(&w).await, before, "{round}: undone");
+        let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+        assert!(
+            ledger::verify(&mut conn).await.is_err(),
+            "{round}: this build needs v3"
+        );
+        ledger::run(&mut conn).await.expect("v2 to v3");
+        ledger::verify(&mut conn).await.expect("verify passes");
+        assert_eq!(knows(&w).await, [true, true, true], "{round}: at v3");
+        assert_eq!(head(&w).await, 5056, "{round}");
+        assert_eq!(rows(&w).await, before, "{round}: upgraded");
+    }
+
+    // v2 still means C20 after the undo, and 5054's own undo comes next.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5054).execute(a).await), "");
+    assert_eq!(knows(&w).await, [true, false, false], "at v1");
 }

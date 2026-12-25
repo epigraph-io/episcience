@@ -1,4 +1,4 @@
-SELECT public.episcience_assert_kernel_contract(1);
+SELECT public.episcience_assert_kernel_contract(2);
 SET LOCAL lock_timeout = '5s';
 
 -- The lock timeout: the new column and trigger on `protocols`, the new trigger
@@ -6,12 +6,12 @@ SET LOCAL lock_timeout = '5s';
 -- that wait for running writers. On a busy database the migration gives up after
 -- 5 s with nothing applied (re-run it) instead of queueing every write behind it.
 
--- 5056_kernel_contract_v2.sql -- kernel contract v2, first slice: a protocol
+-- 5056_kernel_contract_v3.sql -- kernel contract v3, first slice: a protocol
 -- names the workflow it presents, and a run names the samples it used.
 --
 -- WHAT:
---   1. the contract assertion knows v2 as well: v1, plus C16 (the kernel's
---      workflows) and C18 (its experiments, which are the runs);
+--   1. the contract assertion knows v3 as well: v2 (C20 included), plus C16 (the
+--      kernel's workflows) and C18 (its experiments, which are the runs);
 --   2. C16: protocols.workflow_id -> workflows, ON DELETE CASCADE. A protocol is
 --      never shown more widely than its workflow: a group workflow takes only a
 --      group protocol of its own group, and a protocol is readable only while
@@ -36,8 +36,9 @@ SET LOCAL lock_timeout = '5s';
 
 -- ─── 1. The contract ────────────────────────────────────────────────────────
 
--- As 5033, whose v1 region is repeated verbatim (a test compares the copies).
--- Version 1 stays callable: every earlier migration opens with it.
+-- As 5054, whose v1 and v2 checks are repeated verbatim (a test compares the
+-- copies). Versions 1 and 2 stay callable: earlier migrations and binaries
+-- assert them.
 CREATE OR REPLACE FUNCTION public.episcience_assert_kernel_contract(p_version integer)
 RETURNS void
 LANGUAGE plpgsql
@@ -46,8 +47,8 @@ SECURITY INVOKER
 SET search_path = public, pg_temp
 AS $fn$
 BEGIN
-    IF p_version IS NULL OR p_version NOT IN (1, 2) THEN
-        RAISE EXCEPTION 'kernel contract: unknown contract version % (this database knows v1 and v2)',
+    IF p_version IS NULL OR p_version NOT IN (1, 2, 3) THEN
+        RAISE EXCEPTION 'kernel contract: unknown contract version % (this database knows v1, v2 and v3)',
             coalesce(p_version::text, 'NULL');
     END IF;
     -- >>> contract v1 checks
@@ -243,69 +244,87 @@ BEGIN
         END IF;
     END;
     -- <<< contract v1 checks
-    IF p_version = 1 THEN
-        RETURN;
+    IF p_version >= 2 THEN
+        -- C20: the live-membership read for an agent that is not the session's
+        -- principal, EXECUTE-able by the owner of EpiScience's definers.
+        DECLARE
+            v_proc regprocedure := pg_catalog.to_regprocedure('public.epigraph_live_memberships_unbound(uuid)');
+        BEGIN
+            IF v_proc IS NULL THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: function public.epigraph_live_memberships_unbound(uuid) is missing'
+                    USING HINT = 'EpiScience needs kernel migration 236 or later.';
+            END IF;
+            IF pg_catalog.pg_get_function_result(v_proc) IS DISTINCT FROM 'TABLE(group_id uuid, role text)' THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: public.epigraph_live_memberships_unbound(uuid) returns %, expected TABLE(group_id uuid, role text)',
+                    pg_catalog.pg_get_function_result(v_proc);
+            END IF;
+            IF NOT pg_catalog.has_function_privilege('epigraph_maintenance', v_proc, 'EXECUTE') THEN
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: epigraph_maintenance cannot EXECUTE public.epigraph_live_memberships_unbound(uuid)';
+            END IF;
+        END;
     END IF;
-    -- >>> contract v2 checks
-    -- What v2 adds to v1. A missing table is reported before any of its
-    -- columns or privileges, which the inquiry functions need to exist.
-    DECLARE
-        v_rel  regclass;
-        v_spec text[];
-    BEGIN
-        FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
-            ARRAY['C16', 'workflows'],
-            ARRAY['C18', 'experiments']
-        ] LOOP
-            v_rel := pg_catalog.to_regclass('public.' || v_spec[2]);
-            IF v_rel IS NULL THEN
-                RAISE EXCEPTION 'kernel contract v2: % failed: table public.% is missing', v_spec[1], v_spec[2];
-            END IF;
-            -- The foreign keys need a uuid id with a unique index of its own.
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_catalog.pg_index i
-                  JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                 WHERE i.indrelid = v_rel AND i.indisunique AND i.indisvalid AND i.indimmediate
-                   AND i.indnkeyatts = 1 AND i.indpred IS NULL
-                   AND a.attname = 'id' AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype) THEN
-                RAISE EXCEPTION 'kernel contract v2: % failed: public.%.id is not a unique uuid', v_spec[1], v_spec[2];
-            END IF;
-        END LOOP;
+    IF p_version >= 3 THEN
+        -- >>> contract v3 checks
+        -- What v3 adds to v2. A missing table is reported before any of its
+        -- columns or privileges, which the inquiry functions need to exist.
+        DECLARE
+            v_rel  regclass;
+            v_spec text[];
+        BEGIN
+            FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
+                ARRAY['C16', 'workflows'],
+                ARRAY['C18', 'experiments']
+            ] LOOP
+                v_rel := pg_catalog.to_regclass('public.' || v_spec[2]);
+                IF v_rel IS NULL THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: table public.% is missing', v_spec[1], v_spec[2];
+                END IF;
+                -- The foreign keys need a uuid id with a unique index of its own.
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_index i
+                      JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                     WHERE i.indrelid = v_rel AND i.indisunique AND i.indisvalid AND i.indimmediate
+                       AND i.indnkeyatts = 1 AND i.indpred IS NULL
+                       AND a.attname = 'id' AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype) THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: public.%.id is not a unique uuid', v_spec[1], v_spec[2];
+                END IF;
+            END LOOP;
 
-        FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
-            ARRAY['C16', 'workflows',   'owner_group_id'],
-            ARRAY['C16', 'workflows',   'visibility'],
-            ARRAY['C18', 'experiments', 'hypothesis_id']
-        ] LOOP
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_catalog.pg_attribute a
-                 WHERE a.attrelid = pg_catalog.to_regclass('public.' || v_spec[2]) AND a.attname = v_spec[3]
-                   AND a.attnum > 0 AND NOT a.attisdropped) THEN
-                RAISE EXCEPTION 'kernel contract v2: % failed: column public.%.% is missing',
-                    v_spec[1], v_spec[2], v_spec[3];
-            END IF;
-        END LOOP;
+            FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
+                ARRAY['C16', 'workflows',   'owner_group_id'],
+                ARRAY['C16', 'workflows',   'visibility'],
+                ARRAY['C18', 'experiments', 'hypothesis_id']
+            ] LOOP
+                IF NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_attribute a
+                     WHERE a.attrelid = pg_catalog.to_regclass('public.' || v_spec[2]) AND a.attname = v_spec[3]
+                       AND a.attnum > 0 AND NOT a.attisdropped) THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: column public.%.% is missing',
+                        v_spec[1], v_spec[2], v_spec[3];
+                END IF;
+            END LOOP;
 
-        -- SELECT for the policies and guards; UPDATE for the row lock
-        -- episcience_lock_readable takes on a workflow.
-        FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
-            ARRAY['C16', 'epigraph_app',         'SELECT', 'workflows'],
-            ARRAY['C16', 'epigraph_maintenance', 'SELECT', 'workflows'],
-            ARRAY['C16', 'epigraph_maintenance', 'UPDATE', 'workflows'],
-            ARRAY['C18', 'epigraph_app',         'SELECT', 'experiments'],
-            ARRAY['C18', 'epigraph_maintenance', 'SELECT', 'experiments']
-        ] LOOP
-            IF NOT pg_catalog.has_table_privilege(v_spec[2]::name, 'public.' || v_spec[4], v_spec[3]) THEN
-                RAISE EXCEPTION 'kernel contract v2: % failed: % cannot % public.%',
-                    v_spec[1], v_spec[2], v_spec[3], v_spec[4];
-            END IF;
-        END LOOP;
-    END;
-    -- <<< contract v2 checks
+            -- SELECT for the policies and guards; UPDATE for the row lock
+            -- episcience_lock_readable takes on a workflow.
+            FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
+                ARRAY['C16', 'epigraph_app',         'SELECT', 'workflows'],
+                ARRAY['C16', 'epigraph_maintenance', 'SELECT', 'workflows'],
+                ARRAY['C16', 'epigraph_maintenance', 'UPDATE', 'workflows'],
+                ARRAY['C18', 'epigraph_app',         'SELECT', 'experiments'],
+                ARRAY['C18', 'epigraph_maintenance', 'SELECT', 'experiments']
+            ] LOOP
+                IF NOT pg_catalog.has_table_privilege(v_spec[2]::name, 'public.' || v_spec[4], v_spec[3]) THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: % cannot % public.%',
+                        v_spec[1], v_spec[2], v_spec[3], v_spec[4];
+                END IF;
+            END LOOP;
+        END;
+        -- <<< contract v3 checks
+    END IF;
 END
 $fn$;
 
-SELECT public.episcience_assert_kernel_contract(2);
+SELECT public.episcience_assert_kernel_contract(3);
 
 -- ─── 2. C16: the workflow a protocol presents ───────────────────────────────
 

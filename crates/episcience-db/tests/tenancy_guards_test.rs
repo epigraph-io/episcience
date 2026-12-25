@@ -1137,6 +1137,10 @@ async fn the_5035_undo_script_reverts_and_5035_reapplies() {
         .execute(&db.admin)
         .await
         .expect("5056 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
+        .execute(&db.admin)
+        .await
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(&db.admin)
         .await
@@ -2322,6 +2326,10 @@ async fn the_rollback_leaves_values_the_previous_binary_decodes() {
         .execute(a)
         .await
         .expect("5056 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(a)
         .await
