@@ -100,6 +100,10 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
   `software_agent` `episcience-signer` when it is new. The boot log names the agent and the public key.
 - Rotating: replace the value in both files and restart both units. The new key gets its own agent;
   records signed with the old one keep verifying against the old agent's row, so never delete that row.
+- Observations recorded before the key existed stay unsigned: signing them now would not show who recorded
+  them. `docs/runbooks/label-unsigned-observations.sql` counts them and, on a second explicit run, labels
+  their claims `legacy-unsigned`. It is a dry run by default and runs as the migration owner; its header has
+  the two commands, and `label-unsigned-observations-undo.sql` takes the labels back.
 
 ### `episcience-worker` (names only)
 
