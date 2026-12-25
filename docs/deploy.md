@@ -529,7 +529,7 @@ episcience-migrate run      # 5054: the owner worklist follows the kernel's live
 episcience-migrate verify   # must exit 0
 ```
 
-Before `run`: the database must hold kernel migration 236 or later. `run` refuses otherwise, naming `C16`, and
+Before `run`: the database must hold kernel migration 236 or later. `run` refuses otherwise, naming `C20`, and
 applies nothing; the new binaries refuse to start on such a kernel for the same reason. No row changes, and the
 previous binaries run on it; their own `episcience-migrate verify` refuses the version. Afterwards the worker also
 rechecks, and writes pending PROV edges for, syntheses whose job principal writes the owner group through a role.

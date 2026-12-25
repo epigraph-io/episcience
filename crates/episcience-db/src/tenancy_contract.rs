@@ -277,11 +277,11 @@ fn checks() -> Vec<Check> {
         TABLE_PRIV,
         &["epigraph_app", "public.revoked_access_tokens", "SELECT"],
     ));
-    // C16 (contract v2): the owner worklist, a maintenance-owned definer, asks
+    // C20 (contract v2): the owner worklist, a maintenance-owned definer, asks
     // the kernel which groups each job principal is a live member of. The
     // principal-bound form (C12) answers only for the session's principal.
     v.push(check(
-        "C16",
+        "C20",
         "public.epigraph_live_memberships_unbound(uuid) returning TABLE(group_id uuid, role text), \
          EXECUTE-able by epigraph_maintenance (kernel migration 236)"
             .into(),
@@ -592,7 +592,7 @@ mod tests {
             all,
             vec![
                 "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13",
-                "C14", "C15", "C16", "L1", "S1", "S2"
+                "C14", "C15", "C20", "L1", "S1", "S2"
             ]
         );
     }

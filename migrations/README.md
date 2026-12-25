@@ -138,7 +138,7 @@ reason every object an EpiScience migration creates or references is
   `verify` refuses while one is public. No row changes in the migration: run
   `episcience-maint tick` between `run` and `verify`. Undo (operator request
   only; the step before `5051-undo.sql`): `docs/runbooks/5052-undo.sql`.
-- `5054_worklist_live_memberships.sql` — tenancy contract v2 (C16, the kernel's
+- `5054_worklist_live_memberships.sql` — tenancy contract v2 (C20, the kernel's
   `epigraph_live_memberships_unbound`, kernel migration 236), and the owner
   worklist names a synthesis when its job principal is a live writer of the
   owner group by that function, members through a role included. No row changes.

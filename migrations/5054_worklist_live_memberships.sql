@@ -5,7 +5,7 @@ SET LOCAL lock_timeout = '5s';
 -- access by the kernel's live memberships.
 --
 -- WHAT:
---   1. kernel contract v2: v1 plus C16, the kernel function
+--   1. kernel contract v2: v1 plus C20, the kernel function
 --      `epigraph_live_memberships_unbound(uuid)` (kernel migration 236),
 --      EXECUTE-able by the maintenance role. The assertion function knows both
 --      versions; an earlier migration, or an earlier binary's `verify`, still
@@ -237,21 +237,21 @@ BEGIN
     END;
     -- <<< contract v1 checks
     IF p_version >= 2 THEN
-        -- C16: the live-membership read for an agent that is not the session's
+        -- C20: the live-membership read for an agent that is not the session's
         -- principal, EXECUTE-able by the owner of EpiScience's definers.
         DECLARE
             v_proc regprocedure := pg_catalog.to_regprocedure('public.epigraph_live_memberships_unbound(uuid)');
         BEGIN
             IF v_proc IS NULL THEN
-                RAISE EXCEPTION 'kernel contract v2: C16 failed: function public.epigraph_live_memberships_unbound(uuid) is missing'
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: function public.epigraph_live_memberships_unbound(uuid) is missing'
                     USING HINT = 'EpiScience needs kernel migration 236 or later.';
             END IF;
             IF pg_catalog.pg_get_function_result(v_proc) IS DISTINCT FROM 'TABLE(group_id uuid, role text)' THEN
-                RAISE EXCEPTION 'kernel contract v2: C16 failed: public.epigraph_live_memberships_unbound(uuid) returns %, expected TABLE(group_id uuid, role text)',
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: public.epigraph_live_memberships_unbound(uuid) returns %, expected TABLE(group_id uuid, role text)',
                     pg_catalog.pg_get_function_result(v_proc);
             END IF;
             IF NOT pg_catalog.has_function_privilege('epigraph_maintenance', v_proc, 'EXECUTE') THEN
-                RAISE EXCEPTION 'kernel contract v2: C16 failed: epigraph_maintenance cannot EXECUTE public.epigraph_live_memberships_unbound(uuid)';
+                RAISE EXCEPTION 'kernel contract v2: C20 failed: epigraph_maintenance cannot EXECUTE public.epigraph_live_memberships_unbound(uuid)';
             END IF;
         END;
     END IF;

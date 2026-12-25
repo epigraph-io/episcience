@@ -4,7 +4,7 @@
 //! migration 5033, `public.episcience_assert_kernel_contract(1)` (which every
 //! later migration calls first), and the boot probe
 //! `episcience_db::tenancy_contract::probe`. Contract v2 (migration 5054) adds
-//! C16 to the function and the probe. Every negative case below breaks
+//! C20 to the function and the probe. Every negative case below breaks
 //! ONE item on a throwaway clone, proves the break took effect, and then
 //! requires every copy that covers the item to refuse naming exactly that
 //! item. A copy that drifts from the others (a check dropped, renumbered or
@@ -121,7 +121,7 @@ async fn the_contract_holds_on_the_pinned_kernel() {
     assert_eq!(
         report.checked,
         vec![
-            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16",
+            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C20",
             "L1", "S1", "S2"
         ]
     );
@@ -644,11 +644,11 @@ async fn each_broken_item_is_refused_by_every_copy_naming_it() {
     }
 }
 
-/// C16 (contract v2): the live-membership read the owner worklist makes for
+/// C20 (contract v2): the live-membership read the owner worklist makes for
 /// each job principal. Absent, returning another shape, or not EXECUTE-able by
-/// the maintenance role: v2 and the probe refuse on C16 alone, and v1, which
-/// earlier migrations and binaries assert, still passes. Kills: the C16 check
-/// dropped or weakened in either copy, and C16 added to v1.
+/// the maintenance role: v2 and the probe refuse on C20 alone, and v1, which
+/// earlier migrations and binaries assert, still passes. Kills: the C20 check
+/// dropped or weakened in either copy, and C20 added to v1.
 #[tokio::test]
 async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
     for (how, breaks, took_effect) in [
@@ -677,7 +677,7 @@ async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
         sqlx::raw_sql(breaks)
             .execute(&db.admin)
             .await
-            .unwrap_or_else(|e| panic!("{how}: break C16: {e}"));
+            .unwrap_or_else(|e| panic!("{how}: break C20: {e}"));
         let took: bool = sqlx::query_scalar(took_effect)
             .fetch_one(&db.admin)
             .await
@@ -685,7 +685,7 @@ async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
         assert!(took, "{how}: the break took effect");
         let v2 = run_function_v2(&db.admin).await;
         assert!(
-            v2.contains("kernel contract v2: C16 failed") && v2.contains(how),
+            v2.contains("kernel contract v2: C20 failed") && v2.contains(how),
             "{how}: {v2:?}"
         );
         assert_eq!(run_function(&db.admin).await, "", "{how}: v1 still passes");
@@ -693,7 +693,7 @@ async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
             .await
             .expect_err("probe must refuse")
             .items();
-        assert_eq!(items, vec!["C16"], "{how}");
+        assert_eq!(items, vec!["C20"], "{how}");
     }
 }
 

@@ -347,7 +347,7 @@ const CONTRACT_NAMES: [&str; 9] = [
     "epigraph_operator_of_author",
 ];
 
-/// The names contract v2 adds (C16). Admitted only in a migration that runs
+/// The names contract v2 adds (C20). Admitted only in a migration that runs
 /// `SELECT public.episcience_assert_kernel_contract(2)` as a statement of its
 /// own, so none relies on them against a kernel nobody checked for them.
 const CONTRACT_V2_NAMES: [&str; 1] = ["epigraph_live_memberships_unbound"];
