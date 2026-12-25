@@ -105,9 +105,6 @@ enum QueueArgs<'a> {
     Retry { delay_secs: f64, error: &'a str },
 }
 
-/// The most failures the queue recorded that are announced at a time.
-const ANNOUNCE_LIMIT: usize = 50;
-
 /// How long a claim holds a job without being renewed.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(10 * 60);
 
@@ -635,20 +632,14 @@ impl Worker {
     }
 
     /// Publish `synthesis.failed` for the syntheses the queue itself ended
-    /// ([`announce`]). A failure is logged; the next claim tries again.
+    /// ([`announce::announce_failures`]). A failure is logged; the next claim
+    /// tries again.
     async fn announce_failures(&self) {
         if !self.handler.publish_events {
             return;
         }
-        for _ in 0..ANNOUNCE_LIMIT {
-            match announce::announce_one_failure(&self.scoped).await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(e) => {
-                    tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
-                    return;
-                }
-            }
+        if let Err(e) = announce::announce_failures(&self.scoped).await {
+            tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
         }
     }
 

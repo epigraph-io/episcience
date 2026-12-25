@@ -4842,6 +4842,71 @@ async fn a_refused_failure_event_does_not_hold_back_the_next() {
     assert_eq!(marked(a).await, Vec::<Uuid>::new());
 }
 
+/// Every `synthesis.failed` insert whose synthesis is not `spared` fails with
+/// SQLSTATE `code` on this clone, until [`events_written_again`].
+async fn events_fail(a: &PgPool, spared: Uuid, code: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.fixture_event() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'fixture' USING ERRCODE = '{code}'; END $$;
+         CREATE TRIGGER fixture_event BEFORE INSERT ON events FOR EACH ROW
+             WHEN (NEW.payload ->> 'synthesis_id' <> '{spared}')
+             EXECUTE FUNCTION public.fixture_event();"
+    ))
+    .execute(a)
+    .await
+    .expect("plant");
+}
+
+async fn events_written_again(a: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION public.fixture_event() CASCADE")
+        .execute(a)
+        .await
+        .expect("unplant");
+}
+
+/// An event that meets a schema being changed is kept for a later pass, however
+/// many passes that takes, and does not hold back the ones behind it; once the
+/// schema is there, it is published exactly once. Kills: the mark cleared, and
+/// a pass that ends at the first such mark.
+#[tokio::test]
+async fn a_failure_event_waits_for_a_schema_change_without_holding_back_the_next() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    for code in ["42P01", "42703", "42883", "0A000"] {
+        let ended = unannounced(&db, 3).await;
+        events_fail(a, ended[2], code).await;
+        for _ in 0..3 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            assert_eq!(marked(a).await, ended[..2], "{code}: kept");
+            assert_eq!(failures(a, ended[2]).await.len(), 1, "{code}: the next");
+        }
+        events_written_again(a).await;
+        for _ in 0..2 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            for s in &ended {
+                assert_eq!(failures(a, *s).await.len(), 1, "{code}: published once");
+            }
+        }
+        assert_eq!(marked(a).await, Vec::<Uuid>::new(), "{code}");
+    }
+}
+
+/// A schema that stays wrong cannot stop the marks: a pass keeps 50 and gives up
+/// the next, so one behind them all is still announced in the same pass. Kills:
+/// no limit on the marks kept, and a pass that stops at the limit.
+#[tokio::test]
+async fn the_failure_events_kept_for_later_are_bounded() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 52).await;
+    events_fail(a, ended[51], "42703").await;
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, ended[51]).await.len(), 1, "behind them all");
+    assert_eq!(marked(a).await, ended[..50], "the oldest are kept");
+}
+
 /// The retry call fails for a reason that is not "the attempts are used": the
 /// job is not ended for it. It stays under its claim, nothing is said about the
 /// synthesis, and once the lease is out it runs again and completes, or, if
