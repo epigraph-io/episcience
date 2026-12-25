@@ -4921,6 +4921,50 @@ async fn every_waiting_failure_event_is_published_however_many() {
     }
 }
 
+/// A run whose failure event cannot be written yet leaves the failure to the
+/// queue, which ends the synthesis with the job; the event is published once,
+/// after the database is ready again. The job keeps the run's reason. An event
+/// the database refuses does not change how the run ends. Kills: the event
+/// dropped for a passing reason, and the failure taken back for a lasting one.
+#[tokio::test]
+async fn a_failed_runs_event_that_cannot_be_written_yet_is_published_later() {
+    use episcience_core::synthesis::errors::REASON_PROVIDER;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
+    let ended = "the job ended before the synthesis was finished";
+    for (code, kept) in [("40001", true), ("42703", true), ("23514", false)] {
+        let p = support::principal(a, "p").await;
+        let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        events_fail(a, Uuid::nil(), code).await;
+        let ran = w.run_once().await.unwrap();
+        assert!(matches!(ran, JobOutcome::Failed { job, .. } if job == s));
+        let (status, reason, _) = told(a, s).await;
+        assert_eq!(status, "failed", "{code}");
+        assert_eq!(reason.as_deref() == Some(ended), kept, "{code}: {reason:?}");
+        let last_error = job(a, s).await.1.expect("the run's reason");
+        assert!(last_error.contains(REASON_PROVIDER), "{code}: {last_error}");
+        assert_eq!(
+            marked(a).await,
+            if kept { vec![s] } else { vec![] },
+            "{code}"
+        );
+
+        events_written_again(a).await;
+        for _ in 0..2 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            assert_eq!(failures(a, s).await.len(), usize::from(kept), "{code}");
+        }
+        assert_eq!(marked(a).await, Vec::<Uuid>::new(), "{code}");
+    }
+}
+
 /// After a pass that failed, a worker and its clones announce nothing until the
 /// pause ends, so an error that lasts is logged once a pause, not at every
 /// claim; then they try again. Kills: no pause, a pause of one clone only, and a
