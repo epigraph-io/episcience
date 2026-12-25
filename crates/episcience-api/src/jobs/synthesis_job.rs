@@ -64,7 +64,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::clients::call_model;
-use crate::jobs::session::{SessionError, StageSession, StageTx};
+use crate::jobs::session::{is_retryable_db, SessionError, StageSession, StageTx};
 
 // ─── Payload ────────────────────────────────────────────────────────────────
 
@@ -507,6 +507,14 @@ impl SynthesisJobHandler {
     /// Mark the synthesis failed and publish `synthesis.failed`, both only if
     /// it was not at an end already: a complete row (a stage after completion
     /// failed) or a failed one has nothing to announce.
+    ///
+    /// An event that could not be written for a reason that may pass
+    /// ([`is_retryable_db`]) is an error, so the caller's transaction takes the
+    /// failure back too: the queue then ends the synthesis with the job, with
+    /// its own reason, and the event follows from there ([`announce`]). An event
+    /// the database refuses is logged and the failure stands.
+    ///
+    /// [`announce`]: crate::jobs::announce
     async fn write_failure(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -519,7 +527,7 @@ impl SynthesisJobHandler {
             .await
             .map_err(|e| e.to_string())?;
         if failed && self.publish_events {
-            publish::publish_synthesis_event_conn(
+            let published = publish::try_publish_synthesis_event_conn(
                 conn,
                 synthesis_id,
                 "synthesis.failed",
@@ -531,6 +539,13 @@ impl SynthesisJobHandler {
                 }),
             )
             .await;
+            match published {
+                Err(e) if is_retryable_db(&e) => return Err(e.to_string()),
+                Err(e) => {
+                    tracing::warn!(%synthesis_id, error = %e, "synthesis.failed was refused and is not repeated");
+                }
+                Ok(_) => {}
+            }
         }
         Ok(())
     }

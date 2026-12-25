@@ -80,16 +80,6 @@ pub fn is_retryable_db(e: &epigraph_db::DbError) -> bool {
     }
 }
 
-/// [`is_transient_sqlx`] for the kernel's repository error.
-#[must_use]
-pub fn is_transient_db(e: &epigraph_db::DbError) -> bool {
-    match e {
-        epigraph_db::DbError::QueryFailed { source }
-        | epigraph_db::DbError::ConnectionFailed { source } => is_transient_sqlx(source),
-        _ => false,
-    }
-}
-
 /// The session error for a failed `Viewer::resolve`: `Viewer::resolve` never
 /// REFUSES (an unknown principal resolves with no groups), so its every error
 /// is a database error; one that may pass ([`is_retryable_db`]) is
@@ -286,9 +276,10 @@ mod tests {
     use super::*;
 
     /// The transient classes retry; an answer does not. Kills: widening the
-    /// transient set to every database error (a missing relation or a
-    /// permission refusal would then be retried until the attempts run out
-    /// instead of failing closed), and narrowing it to transport errors only.
+    /// transient set to every database error (a permission refusal would then
+    /// be retried until the attempts run out instead of failing closed; a
+    /// missing relation is [`is_schema_change`]'s), and narrowing it to
+    /// transport errors only.
     #[test]
     fn transient_sqlstates_and_errors_are_told_from_answers() {
         for code in [
@@ -314,10 +305,10 @@ mod tests {
         ))));
         assert!(!is_transient_sqlx(&sqlx::Error::RowNotFound));
         assert!(!is_transient_sqlx(&sqlx::Error::ColumnNotFound("x".into())));
-        assert!(is_transient_db(&epigraph_db::DbError::QueryFailed {
+        assert!(is_retryable_db(&epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::PoolClosed
         }));
-        assert!(!is_transient_db(&epigraph_db::DbError::QueryFailed {
+        assert!(!is_retryable_db(&epigraph_db::DbError::QueryFailed {
             source: sqlx::Error::RowNotFound
         }));
     }
