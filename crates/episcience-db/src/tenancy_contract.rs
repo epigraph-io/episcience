@@ -123,6 +123,14 @@ const UNIQUE_UUID: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
        AND i.indimmediate AND i.indnkeyatts = 1 AND i.indpred IS NULL \
        AND a.attname = $2 AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)";
 
+const COLUMN_IS_UUID: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
+     WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2 \
+       AND a.attnum > 0 AND NOT a.attisdropped \
+       AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)";
+
+const ROW_SECURITY: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c \
+     WHERE c.oid = pg_catalog.to_regclass($1) AND c.relrowsecurity)";
+
 const TABLE_PRIV: &str = "SELECT coalesce(\
      pg_catalog.has_table_privilege($1::name, pg_catalog.to_regclass($2)::oid, $3), false)";
 
@@ -304,7 +312,11 @@ fn checks() -> Vec<Check> {
             v.push(check(
                 item,
                 format!("column {qualified}.{col}"),
-                COLUMN_EXISTS,
+                if *col == "visibility" {
+                    COLUMN_EXISTS
+                } else {
+                    COLUMN_IS_UUID
+                },
                 &[&qualified, col],
             ));
         }
@@ -323,6 +335,25 @@ fn checks() -> Vec<Check> {
         TABLE_PRIV,
         &["epigraph_maintenance", "public.workflows", "UPDATE"],
     ));
+    for (item, table) in [("C16", "public.workflows"), ("C18", "public.claims")] {
+        v.push(check(
+            item,
+            format!("row security enabled on {table}"),
+            ROW_SECURITY,
+            &[table],
+        ));
+    }
+    for (role, privilege) in [
+        ("epigraph_app", "SELECT"),
+        ("epigraph_maintenance", "UPDATE"),
+    ] {
+        v.push(check(
+            "C18",
+            format!("{role} {privilege} on public.claims"),
+            TABLE_PRIV,
+            &[role, "public.claims", privilege],
+        ));
+    }
     // C20 (contract v2): the owner worklist, a maintenance-owned definer, asks
     // the kernel which groups each job principal is a live member of. The
     // principal-bound form (C12) answers only for the session's principal.

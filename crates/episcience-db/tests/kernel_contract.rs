@@ -808,7 +808,97 @@ async fn each_broken_v3_clause_is_refused_naming_it() {
             "REVOKE SELECT ON public.experiments FROM PUBLIC, epigraph_maintenance".into(),
             format!("{PRIV}('epigraph_maintenance', 'public.experiments', 'SELECT')"),
         ),
+        (
+            "C18",
+            "public.claims",
+            "REVOKE UPDATE ON public.claims FROM PUBLIC, epigraph_maintenance".into(),
+            format!("{PRIV}('epigraph_maintenance', 'public.claims', 'UPDATE')"),
+        ),
+        (
+            "C18",
+            "public.claims",
+            "REVOKE SELECT ON public.claims FROM PUBLIC, epigraph_app".into(),
+            format!("{PRIV}('epigraph_app', 'public.claims', 'SELECT')"),
+        ),
+        (
+            "C16",
+            "row security",
+            "ALTER TABLE public.workflows DISABLE ROW LEVEL SECURITY".into(),
+            "SELECT NOT relrowsecurity FROM pg_class WHERE oid = 'public.workflows'::regclass"
+                .into(),
+        ),
+        (
+            "C18",
+            "row security",
+            "ALTER TABLE public.claims DISABLE ROW LEVEL SECURITY".into(),
+            "SELECT NOT relrowsecurity FROM pg_class WHERE oid = 'public.claims'::regclass".into(),
+        ),
     ];
+    // An `id` a foreign key cannot reference, or not in every state.
+    let mut cases = cases;
+    for (item, table) in [("C16", "workflows"), ("C18", "experiments")] {
+        let id: &'static str = match table {
+            "workflows" => "public.workflows.id",
+            _ => "public.experiments.id",
+        };
+        let drop = format!("ALTER TABLE public.{table} DROP CONSTRAINT {table}_pkey CASCADE;");
+        for index in [
+            format!("CREATE INDEX kc_id ON public.{table} (id);"),
+            format!("CREATE UNIQUE INDEX kc_id ON public.{table} (id, created_at);"),
+            format!("CREATE UNIQUE INDEX kc_id ON public.{table} (id) WHERE id IS NOT NULL;"),
+            format!("ALTER TABLE public.{table} ADD CONSTRAINT kc_id UNIQUE (id) DEFERRABLE;"),
+            format!(
+                "CREATE UNIQUE INDEX kc_id ON public.{table} (id); \
+                 UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.kc_id'::regclass;"
+            ),
+        ] {
+            let took = format!(
+                "SELECT count(*) = 1 FROM pg_index WHERE indrelid = 'public.{table}'::regclass \
+                   AND indexrelid = 'public.kc_id'::regclass AND NOT EXISTS (SELECT 1 FROM pg_index p \
+                        WHERE p.indrelid = 'public.{table}'::regclass AND p.indisprimary)"
+            );
+            cases.push((item, id, format!("{drop} {index}"), took));
+        }
+        cases.push((
+            item,
+            id,
+            format!(
+                "{drop} ALTER TABLE public.{table} RENAME COLUMN id TO moved; \
+                 ALTER TABLE public.{table} ADD COLUMN id text UNIQUE;"
+            ),
+            format!(
+                "SELECT atttypid = 'text'::regtype FROM pg_attribute \
+                  WHERE attrelid = 'public.{table}'::regclass AND attname = 'id'"
+            ),
+        ));
+    }
+    for (item, names, table, column) in [
+        (
+            "C16",
+            "public.workflows.owner_group_id",
+            "workflows",
+            "owner_group_id",
+        ),
+        (
+            "C18",
+            "public.experiments.hypothesis_id",
+            "experiments",
+            "hypothesis_id",
+        ),
+    ] {
+        cases.push((
+            item,
+            names,
+            format!(
+                "ALTER TABLE public.{table} RENAME COLUMN {column} TO moved; \
+                 ALTER TABLE public.{table} ADD COLUMN {column} text;"
+            ),
+            format!(
+                "SELECT atttypid = 'text'::regtype FROM pg_attribute \
+                  WHERE attrelid = 'public.{table}'::regclass AND attname = '{column}'"
+            ),
+        ));
+    }
     for (item, names, breaks, took_effect) in &cases {
         let db = TestDb::fresh().await;
         sqlx::raw_sql(breaks)

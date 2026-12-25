@@ -80,8 +80,8 @@ Numbers C17 and C19 are reserved for items that wait on kernel tables.
 
 | Item | Kernel object | Why EpiScience needs it | Assertion | Probe |
 |---|---|---|---|---|
-| C16 | `public.workflows(id, owner_group_id, visibility)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`, UPDATE by `epigraph_maintenance` (a row lock needs it) | `protocols.workflow_id`: the workflow generation a protocol presents | yes | yes |
-| C18 | `public.experiments(id, hypothesis_id)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance` | `run_samples`: the samples a run consumed, produced or measured. A run is a kernel experiment, and it is as visible as the claim it tests | yes | yes |
+| C16 | `public.workflows(id, owner_group_id, visibility)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`, UPDATE by `epigraph_maintenance` (a row lock needs it); row security enabled | `protocols.workflow_id`: the workflow generation a protocol presents | yes | yes |
+| C18 | `public.experiments(id, hypothesis_id)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`. `public.claims`: row security enabled, SELECT by `epigraph_app`, UPDATE by `epigraph_maintenance` (a row lock needs it) | `run_samples`: the samples a run consumed, produced or measured. A run is a kernel experiment, and it is as visible as the claim it tests | yes | yes |
 
 What EpiScience holds on its side of each:
 

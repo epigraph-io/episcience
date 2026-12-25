@@ -290,28 +290,44 @@ BEGIN
                 END IF;
             END LOOP;
 
+            -- What the read-through policies ask is answered by the kernel's own
+            -- row security on the workflow and on the hypothesis claim.
             FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
-                ARRAY['C16', 'workflows',   'owner_group_id'],
-                ARRAY['C16', 'workflows',   'visibility'],
-                ARRAY['C18', 'experiments', 'hypothesis_id']
+                ARRAY['C16', 'workflows'],
+                ARRAY['C18', 'claims']
+            ] LOOP
+                IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c
+                                WHERE c.oid = pg_catalog.to_regclass('public.' || v_spec[2]) AND c.relrowsecurity) THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: row security is not enabled on public.%',
+                        v_spec[1], v_spec[2];
+                END IF;
+            END LOOP;
+
+            FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
+                ARRAY['C16', 'workflows',   'owner_group_id', 'uuid'],
+                ARRAY['C16', 'workflows',   'visibility',     NULL],
+                ARRAY['C18', 'experiments', 'hypothesis_id',  'uuid']
             ] LOOP
                 IF NOT EXISTS (
                     SELECT 1 FROM pg_catalog.pg_attribute a
                      WHERE a.attrelid = pg_catalog.to_regclass('public.' || v_spec[2]) AND a.attname = v_spec[3]
-                       AND a.attnum > 0 AND NOT a.attisdropped) THEN
-                    RAISE EXCEPTION 'kernel contract v3: % failed: column public.%.% is missing',
-                        v_spec[1], v_spec[2], v_spec[3];
+                       AND a.attnum > 0 AND NOT a.attisdropped
+                       AND (v_spec[4] IS NULL OR a.atttypid = pg_catalog.to_regtype('pg_catalog.' || v_spec[4]))) THEN
+                    RAISE EXCEPTION 'kernel contract v3: % failed: column public.%.% is missing%',
+                        v_spec[1], v_spec[2], v_spec[3], coalesce(' or is not a ' || v_spec[4], '');
                 END IF;
             END LOOP;
 
-            -- SELECT for the policies and guards; UPDATE for the row lock
-            -- episcience_lock_readable takes on a workflow.
+            -- SELECT for the policies and guards; UPDATE for the row locks
+            -- episcience_lock_readable takes on a workflow and on a claim.
             FOREACH v_spec SLICE 1 IN ARRAY ARRAY[
                 ARRAY['C16', 'epigraph_app',         'SELECT', 'workflows'],
                 ARRAY['C16', 'epigraph_maintenance', 'SELECT', 'workflows'],
                 ARRAY['C16', 'epigraph_maintenance', 'UPDATE', 'workflows'],
                 ARRAY['C18', 'epigraph_app',         'SELECT', 'experiments'],
-                ARRAY['C18', 'epigraph_maintenance', 'SELECT', 'experiments']
+                ARRAY['C18', 'epigraph_maintenance', 'SELECT', 'experiments'],
+                ARRAY['C18', 'epigraph_app',         'SELECT', 'claims'],
+                ARRAY['C18', 'epigraph_maintenance', 'UPDATE', 'claims']
             ] LOOP
                 IF NOT pg_catalog.has_table_privilege(v_spec[2]::name, 'public.' || v_spec[4], v_spec[3]) THEN
                     RAISE EXCEPTION 'kernel contract v3: % failed: % cannot % public.%',
