@@ -77,17 +77,35 @@ pub const REASON_EDGES: &str =
 /// [`SynthesisError::recorded_reason`] of a refused write.
 pub const REASON_WRITE_REFUSED: &str =
     "the principal the job runs as may no longer write this synthesis or its provenance links";
+/// [`SynthesisError::recorded_reason`] of a failed call to a model or
+/// embedding provider.
+pub const REASON_PROVIDER: &str =
+    "a call to a model provider failed or gave no usable answer; it can be tried again";
+/// [`SynthesisError::recorded_reason`] of a usage or rate limit.
+pub const REASON_LIMITED: &str = "the model provider's usage limit is reached; it is tried later";
+/// [`SynthesisError::recorded_reason`] of a provider outage.
+pub const REASON_OUTAGE: &str = "the model provider is unavailable; it is tried later";
+/// [`SynthesisError::recorded_reason`] of a refused prompt.
+pub const REASON_REFUSED: &str = "LLM refused the request";
 
 impl SynthesisError {
     /// The reason stored on the synthesis and its job and sent in
-    /// `synthesis.failed`. A database failure gives a fixed text: the
-    /// database's own words (the `Display` text) are for the server log.
+    /// `synthesis.failed`. A database or provider failure gives a fixed text:
+    /// the database's or provider's own words (the `Display` text) are for the
+    /// server log.
     #[must_use]
     pub fn recorded_reason(&self) -> String {
         match self {
             Self::Db(_) => REASON_DATABASE.to_string(),
             Self::EdgeWrite(_) => REASON_EDGES.to_string(),
             Self::WriteRefused(_) => REASON_WRITE_REFUSED.to_string(),
+            Self::Llm(_) => REASON_PROVIDER.to_string(),
+            Self::Unavailable {
+                retry_after_secs: Some(_),
+                ..
+            } => REASON_LIMITED.to_string(),
+            Self::Unavailable { .. } => REASON_OUTAGE.to_string(),
+            Self::Refused(_) => REASON_REFUSED.to_string(),
             other => other.to_string(),
         }
     }
@@ -97,12 +115,16 @@ impl SynthesisError {
 mod tests {
     use super::*;
 
-    /// Kills: a database's own words in a stored reason, one reason for a
-    /// failure and a refusal, and a fixed text over an error whose words are
-    /// this code's.
+    /// Kills: a database's or provider's own words in a stored reason, one
+    /// reason for a failure and a refusal or for a limit and an outage, and a
+    /// fixed text over an error whose words are this code's.
     #[test]
-    fn the_recorded_reason_never_quotes_the_database() {
+    fn the_recorded_reason_never_quotes_the_database_or_a_provider() {
         let planted = || "PLANTED".to_string();
+        let unavailable = |retry_after_secs| SynthesisError::Unavailable {
+            message: planted(),
+            retry_after_secs,
+        };
         for (e, reason) in [
             (SynthesisError::Db(planted()), REASON_DATABASE),
             (SynthesisError::EdgeWrite(planted()), REASON_EDGES),
@@ -110,6 +132,10 @@ mod tests {
                 SynthesisError::WriteRefused(planted()),
                 REASON_WRITE_REFUSED,
             ),
+            (SynthesisError::Llm(planted()), REASON_PROVIDER),
+            (unavailable(Some(5)), REASON_LIMITED),
+            (unavailable(None), REASON_OUTAGE),
+            (SynthesisError::Refused(planted()), REASON_REFUSED),
         ] {
             assert_eq!(e.recorded_reason(), reason);
             assert!(e.to_string().contains("PLANTED"), "the log keeps it: {e}");

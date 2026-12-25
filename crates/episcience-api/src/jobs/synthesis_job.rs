@@ -450,7 +450,8 @@ impl SynthesisJobHandler {
             retry_after_secs, ..
         } = &e
         {
-            let reason = e.to_string();
+            tracing::warn!(%synthesis_id, error = %e, "the model provider is unavailable");
+            let reason = e.recorded_reason();
             let written = async {
                 let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
                 SynthesisRepository::mark_waiting(&mut *tx, synthesis_id)
@@ -1887,11 +1888,11 @@ mod tests {
         assert!(n.is_empty());
     }
 
-    /// A refusal becomes a job error the worker does not retry, with the
-    /// provider's message in its text; a malformed answer and a transport
-    /// failure stay retryable. Kills: mapping a refusal to `ProcessingFailed`
-    /// (the job is re-run and pays again), and making every LLM error
-    /// permanent.
+    /// A refusal becomes a job error the worker does not retry, which says it
+    /// is a refusal and not the provider's message; a malformed answer and a
+    /// transport failure stay retryable. Kills: mapping a refusal to
+    /// `ProcessingFailed` (the job is re-run and pays again), and making every
+    /// LLM error permanent.
     #[test]
     fn a_refusal_is_a_permanent_job_failure_and_other_llm_errors_retry() {
         let refused = synth_err_to_job_err(SynthesisError::Refused(
@@ -1900,9 +1901,7 @@ mod tests {
         assert!(!refused.should_retry(), "{refused:?}");
         assert!(matches!(refused, JobError::PermanentFailure { .. }));
         assert!(
-            refused
-                .to_string()
-                .contains("LLM refused the request: claude -p stopped by safety classifier"),
+            refused.to_string().ends_with("LLM refused the request"),
             "{refused}"
         );
         for retryable in [

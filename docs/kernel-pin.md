@@ -315,8 +315,8 @@ the answers of the default model, `claude-sonnet-5-6`.
   **Superseded by a later change:** a refusal is now its own
   `SynthesisError::Refused`, which the job layer maps to
   `JobError::PermanentFailure`, so the worker ends the job `failed` after one
-  attempt instead of retrying it. Its text reads "LLM refused the request:
-  claude -p stopped by safety classifier: ..." (no "LLM error: " prefix).
+  attempt instead of retrying it. Its stored text is "LLM refused the
+  request"; which signal stopped the call is in the worker's log.
   `MalformedResponse` is still retried within the prompt, and transport,
   rate-limit, no-provider and missing-key errors still map to
   `ProcessingFailed` and are retried by the job runner.

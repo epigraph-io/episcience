@@ -2206,10 +2206,12 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
 /// (never a new job row) until `max_attempts`, then ends `failed`. Kills:
 /// finishing on the first transient failure, and retrying forever. The
 /// synthesis is `pending`, unannounced, while a retry follows, and failed and
-/// announced ONCE by the last attempt. Kills: announcing every attempt, and a
-/// last attempt mistaken for one with a retry left.
+/// announced ONCE by the last attempt, with a fixed reason. Kills: announcing
+/// every attempt, a last attempt mistaken for one with a retry left, and the
+/// provider's own words in a stored or published reason.
 #[tokio::test]
 async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
+    use episcience_core::synthesis::errors::REASON_PROVIDER;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2235,11 +2237,13 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
         "{announced:?}"
     );
     assert_eq!(announced[0], "synthesis.failed");
-    assert!(reason.unwrap_or_default().contains("the model is down"));
+    assert_eq!(reason.as_deref(), Some(REASON_PROVIDER));
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 3, 1));
-    let err = err.unwrap_or_default();
-    assert!(err.contains("the model is down"), "{err}");
+    let of_the_job = format!("job processing failed: {REASON_PROVIDER}");
+    assert_eq!(err, Some(of_the_job));
+    let events = failures(a, s).await;
+    assert_eq!(events[0].1["failure_reason"], REASON_PROVIDER);
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
 }
 
@@ -2251,6 +2255,7 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
 /// on to the next job, and a row left `failed` or `running`.
 #[tokio::test]
 async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
+    use episcience_core::synthesis::errors::REASON_LIMITED;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2266,13 +2271,13 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
     match w.run_once().await.unwrap() {
         JobOutcome::Deferred { job, reason } => {
             assert_eq!(job, first);
-            assert!(reason.contains("rate limited"), "{reason}");
+            assert_eq!(reason, REASON_LIMITED);
         }
         other => panic!("a usage limit must put the job back, got {other:?}"),
     }
     let (state, err, attempts, rows) = job(a, first).await;
     assert_eq!((state.as_str(), attempts, rows), ("queued", 0, 1));
-    assert!(err.unwrap_or_default().contains("rate limited"));
+    assert_eq!(err.as_deref(), Some(REASON_LIMITED));
     let wait: f64 = sqlx::query_scalar(
         "SELECT extract(epoch FROM scheduled_at - now())::float8 FROM synthesis_jobs WHERE id = $1",
     )
@@ -2360,14 +2365,16 @@ async fn an_attempt_cut_short_by_an_outage_is_charged_the_calls_it_was_served() 
 }
 
 /// A refused prompt ends the job at once: `failed` after ONE attempt and ONE
-/// model call, never back on the queue, with the refusal as the job's
-/// `last_error` and the synthesis row's `failure_reason`. A re-run would
+/// model call, never back on the queue, with the fact of the refusal, not the
+/// provider's message, as the job's `last_error` and the synthesis row's
+/// `failure_reason`. A re-run would
 /// re-send the same prompt, pay for it again and be refused again. (Contrast
 /// `a_transient_failure_is_retried_until_the_attempts_run_out`: a transport
 /// failure is still retried.) Kills: a refusal mapped to a retryable job
 /// error, and a worker that retries every handler failure but a bad payload.
 #[tokio::test]
 async fn a_refused_prompt_fails_the_job_without_a_retry() {
+    use episcience_core::synthesis::errors::REASON_REFUSED;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2377,14 +2384,14 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     match w.run_once().await.unwrap() {
         JobOutcome::Failed { job, reason } => {
             assert_eq!(job, s);
-            assert!(reason.contains(REFUSAL), "{reason}");
+            assert!(reason.ends_with(REASON_REFUSED), "{reason}");
         }
         other => panic!("a refusal must fail the job, not retry it: got {other:?}"),
     }
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
     let err = err.unwrap_or_default();
-    assert!(err.contains(REFUSAL), "{err}");
+    assert!(err.ends_with(REASON_REFUSED), "{err}");
     assert_eq!(*llm.calls.lock().unwrap(), 1, "one model call, paid once");
     let (row_status, failure_reason): (String, Option<String>) =
         sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
@@ -2393,11 +2400,7 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
             .await
             .expect("synthesis row");
     assert_eq!(row_status, "failed");
-    let failure_reason = failure_reason.unwrap_or_default();
-    assert!(
-        failure_reason.contains(&format!("LLM refused the request: {REFUSAL}")),
-        "{failure_reason}"
-    );
+    assert_eq!(failure_reason.as_deref(), Some(REASON_REFUSED));
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
 }
@@ -2937,8 +2940,9 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
 /// the kernel edge or the completion to the principal (write access that
 /// changed while the job ran; SQLSTATE 42501) or fails at the completion, or
 /// when the login itself may not insert edges (a missing grant: the same
-/// SQLSTATE, and not about the principal). The refusals are made real on this
-/// clone only. Kills: the database's own words in any of the three, a refusal
+/// SQLSTATE, and not about the principal). An edge that was not written has the
+/// same reason on its outbox row. The refusals are made real on this
+/// clone only. Kills: the database's own words in any of the four, a refusal
 /// recorded like any other failure (the SQLSTATE lost on either path), and a
 /// failure or a missing grant recorded as a refusal.
 #[tokio::test]
@@ -2997,6 +3001,20 @@ async fn a_publish_the_database_stops_records_a_fixed_reason() {
         .await
         .expect("one failed row and one event");
         assert_eq!([row, event], [reason, reason], "{stop}");
+        let edges: Vec<String> = sqlx::query_scalar(
+            "SELECT last_error FROM synthesis_provo_edges
+              WHERE synthesis_id = $1 AND last_error IS NOT NULL",
+        )
+        .bind(s)
+        .fetch_all(a)
+        .await
+        .unwrap();
+        let of_the_edge = if stop.contains("public.edges") {
+            vec![reason]
+        } else {
+            vec![]
+        };
+        assert_eq!(edges, of_the_edge, "{stop}");
     }
 }
 
@@ -3465,6 +3483,7 @@ async fn a_panic_after_completion_announces_no_failure() {
 /// `pending`. Kills: ending the job alone.
 #[tokio::test]
 async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
+    use episcience_core::synthesis::errors::REASON_OUTAGE;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -3482,12 +3501,12 @@ async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
         inner: valid_llm(&db, s),
     });
     match worker(&db, llm).await.run_once().await.unwrap() {
-        JobOutcome::Failed { reason, .. } => assert!(reason.contains("overloaded"), "{reason}"),
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains(REASON_OUTAGE), "{reason}"),
         other => panic!("nothing can follow this attempt: got {other:?}"),
     }
     let (row, reason, announced) = told(a, s).await;
     assert_eq!(row, "failed");
-    assert!(reason.unwrap().contains("overloaded"));
+    assert_eq!(reason.as_deref(), Some(REASON_OUTAGE));
     assert_eq!(announced, vec!["synthesis.failed"]);
 }
 
