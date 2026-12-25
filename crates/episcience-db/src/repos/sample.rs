@@ -262,7 +262,8 @@ impl SampleRepository {
     ///
     /// `decl` is the caller's: the sample's own pair when the sample is
     /// `group` (the observation is as private as the sample), otherwise
-    /// `public` owned by the author's default group. A claim with the same
+    /// `public`, owned by the sample's team or by the author's default group
+    /// (`observation_decl` in `episcience-api` decides). A claim with the same
     /// content is reused only at that tenancy: a public one for a public
     /// observation, one of the same group for a group observation. (Evidence
     /// takes its claim's visibility, so evidence naming a group sample must

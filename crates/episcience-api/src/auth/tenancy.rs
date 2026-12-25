@@ -139,11 +139,7 @@ pub async fn default_group(conn: &mut PgConnection, viewer: &Viewer) -> Result<U
             epigraph_db::DbError::MembershipRevoked { .. }
             | epigraph_db::DbError::PersonalGroupNotOwned { .. },
         ) => return Err(ApiError::Forbidden(NO_WRITABLE_DEFAULT_GROUP.into())),
-        Err(e) => {
-            return Err(ApiError::Internal(format!(
-                "resolve the caller's default group: {e}"
-            )))
-        }
+        Err(e) => return Err(e.into()),
     };
     let group = decl.owner_group_bind().ok_or_else(|| {
         ApiError::Internal("the caller's default declaration names no group".into())
@@ -243,11 +239,31 @@ pub async fn narrow_for_prerequisites(
     Ok(visibility)
 }
 
+/// Whether the caller may write `group` and it is a TEAM group, not somebody's
+/// personal group. Row security shows the caller only groups it belongs to, so
+/// the writable set is asked first.
+pub async fn is_writable_team(
+    conn: &mut PgConnection,
+    viewer: &Viewer,
+    group: Uuid,
+) -> Result<bool, ApiError> {
+    if !viewer.writable_groups().contains(&group) {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM groups WHERE id = $1 AND kind = 'team')")
+        .bind(group)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| epigraph_db::DbError::from(e).into())
+}
+
 /// The tenancy declaration of an observation claim: as private as its sample
 /// (`('group', <the sample's group>)`) when the sample is `group`; otherwise
-/// `public`, owned by the author's (the caller's) default group, which the
-/// caller must be able to write ([`default_group`]). Never the world or seed
-/// group.
+/// `public`. A public observation is owned by the sample's team when the
+/// caller may write in that team. For any other sample (one owned by a
+/// personal or `community` group, or by a team the caller may not write in) it
+/// is owned by the caller's default group, which the caller must be able to
+/// write ([`default_group`]). Never the world or seed group.
 pub async fn observation_decl(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -255,6 +271,9 @@ pub async fn observation_decl(
 ) -> Result<TenancyDecl, ApiError> {
     match (sample.visibility, sample.owner_group_id) {
         (Some(Visibility::Group), Some(g)) => Ok(TenancyDecl::group(g)),
+        (Some(Visibility::Public), Some(g)) if is_writable_team(conn, viewer, g).await? => {
+            Ok(TenancyDecl::public(g))
+        }
         _ => Ok(TenancyDecl::public(default_group(conn, viewer).await?)),
     }
 }
@@ -316,8 +335,10 @@ pub async fn blob_ownership(
 /// `group` row in the other team: the owning team could neither see it nor
 /// supersede its own protocol, and its refused supersede would disclose that
 /// a hidden successor exists. A new version of a `public` protocol takes the
-/// requested visibility. This rule is enforced here, in the application; the
-/// database's supersede trigger only fills a missing pair.
+/// requested visibility. The database keeps the rule for a `group`
+/// predecessor (5052), also when it was narrowed after this read; for a
+/// `public` one its guard only fills a missing pair, and the owner is enforced
+/// here.
 pub async fn protocol_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -352,11 +373,15 @@ pub async fn protocol_ownership(
     root_ownership(conn, viewer, requested_group, visibility).await
 }
 
-/// The pair of a countersignature of a claim with the given pair (brief 7.1):
-/// a PUBLIC claim's attestation is `public`, owned by the writer's default
-/// group; a GROUP claim's attestation is `('group', <the claim's group>)`,
-/// and the writer must be able to write that group (403 otherwise). The
-/// caller has already established that it can read the claim.
+/// The pair of a countersignature of a claim with the given pair. A PUBLIC
+/// claim's attestation is `public`: owned by the claim's team when the caller
+/// may write in that team, and otherwise (a claim owned by a personal group,
+/// or by a team the caller may not write in) by the caller's default group. A
+/// GROUP claim's attestation is `('group', <the claim's group>)`, and the
+/// caller must be able to write that group (403 otherwise). The caller is the
+/// recording principal, not the signer; both stay on the row
+/// (`countersigned_by`, `signer_id`) whoever owns it. The caller has already
+/// established that it can read the claim.
 pub async fn countersign_ownership(
     conn: &mut PgConnection,
     viewer: &Viewer,
@@ -364,6 +389,9 @@ pub async fn countersign_ownership(
     claim_owner: Uuid,
 ) -> Result<Ownership, ApiError> {
     if claim_visibility == "public" {
+        if is_writable_team(conn, viewer, claim_owner).await? {
+            return Ok(Ownership::new(claim_owner, Visibility::Public));
+        }
         return root_ownership(conn, viewer, None, Visibility::Public).await;
     }
     if !viewer.writable_groups().contains(&claim_owner) {

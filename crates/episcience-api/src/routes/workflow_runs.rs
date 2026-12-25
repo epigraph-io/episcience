@@ -42,6 +42,7 @@ use crate::auth::tenancy::{RequestedOwnership, RequestedVisibility};
 use crate::errors::ApiError;
 use crate::state::ElnState;
 use episcience_core::{SampleType, Visibility};
+use episcience_db::errors::DbError;
 
 /// The first key of the two-key advisory lock this route takes on a run's
 /// `content_hash` (ASCII `WFRU`). The two-key form does not overlap the
@@ -116,7 +117,7 @@ async fn create_workflow_run(
         .bind(lock_key)
         .execute(&mut *tx)
         .await
-        .map_err(|e| ApiError::Internal(format!("lock workflow_run key: {e}")))?;
+        .map_err(DbError::from)?;
     let existing: Option<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
         r#"
         SELECT id, owner_group_id, visibility::text FROM samples
@@ -138,7 +139,7 @@ async fn create_workflow_run(
     .bind(&started_at_rfc3339)
     .fetch_optional(&mut *tx)
     .await
-    .map_err(|e| ApiError::Internal(format!("look up workflow_run sample: {e}")))?;
+    .map_err(DbError::from)?;
     if let Some((sample_id, owner_group_id, visibility)) = existing {
         let visibility: Visibility = visibility.parse().map_err(ApiError::Internal)?;
         if requested.visibility == Some(Visibility::Group) && visibility == Visibility::Public {
@@ -203,7 +204,7 @@ async fn create_workflow_run(
     .bind(owner.visibility.as_str())
     .execute(&mut *tx)
     .await
-    .map_err(|e| ApiError::Internal(format!("insert workflow_run sample: {e}")))?;
+    .map_err(DbError::from)?;
     tx.commit().await?;
 
     Ok((

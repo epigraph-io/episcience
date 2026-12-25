@@ -128,8 +128,8 @@ pub async fn refuse_revoked(
 /// ([`refuse_revoked`]), names a principal and holds the scope the request's
 /// method needs (`auth::scopes::rest_required_scope`), then the request's one
 /// authority decision
-/// (`EpiscienceDb::resolve_principal`: an operated or unresolvable principal
-/// is 403). The handler receives both the [`AuthContext`] and the
+/// (`EpiscienceDb::resolve_principal`: an operated principal is 403, an
+/// authority that could not be read 503). The handler receives both the [`AuthContext`] and the
 /// [`CallerViewer`].
 pub async fn bearer_auth_middleware(
     State(state): State<ElnState>,

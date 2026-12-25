@@ -90,12 +90,16 @@ const CLI_MAX_RETRIES: &str = "3";
 ///   It also keeps out the `CLAUDE.md` files of the directories above the
 ///   working directory (measured on 2.1.354), which [`NO_MEMORY_FILES`] turns
 ///   off by name.
+/// - `--no-session-persistence`: the CLI saves no session transcript, which
+///   would hold the prompt and the answer. A print-mode (`-p`) flag, listed in
+///   the `--help` of 2.1.354; the CLI in use must know it.
 const ISOLATION_ARGS: &[&str] = &[
     "--setting-sources",
     "project,local",
     "--strict-mcp-config",
     "--settings",
     r#"{"permissions":{"deny":["Read"]}}"#,
+    "--no-session-persistence",
 ];
 
 /// The CLI's switch for loading no `CLAUDE.md` or rules file from any directory.
@@ -1943,6 +1947,35 @@ mod tests {
                 settings,
                 serde_json::json!({ "permissions": { "deny": ["Read"] } })
             );
+        }
+    }
+
+    /// Every call, with a schema or without, tells the CLI to keep no session
+    /// transcript, in the print mode the flag needs, and asks for no session.
+    /// Kills: the flag dropped, or a session flag added beside it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_keeps_no_session_transcript() {
+        let schema = serde_json::json!({ "type": "object" });
+        for schema in [None, Some(&schema)] {
+            let s = spawn_recorded_with(|bin| provider_from_vars(bin, None), schema).await;
+            assert_eq!(
+                s.argv
+                    .iter()
+                    .filter(|a| *a == "--no-session-persistence")
+                    .count(),
+                1,
+                "argv: {:?}",
+                s.argv
+            );
+            assert!(s.argv.iter().any(|a| a == "-p"), "argv: {:?}", s.argv);
+            for session in ["--resume", "-r", "--continue", "-c", "--session-id"] {
+                assert!(
+                    !s.argv.iter().any(|a| a.starts_with(session)),
+                    "{session}; argv: {:?}",
+                    s.argv
+                );
+            }
         }
     }
 

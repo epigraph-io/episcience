@@ -2,6 +2,8 @@
 //! shared by MCP `attach_figure` and the figure upload route, so a file whose
 //! bytes arrive later is owned and linked exactly as an inline one.
 
+use std::collections::BTreeMap;
+
 use epigraph_db::Viewer;
 use episcience_core::{BlobClaimRelation, BlobRef, Ownership, Visibility};
 use episcience_db::errors::DbError;
@@ -318,6 +320,9 @@ pub struct FileLinks<'a> {
 /// caller's order: two calls that write the same links wait for one another
 /// instead of deadlocking. The answer has the caller's order.
 ///
+/// The claims are locked before the first link, in claim id order, the order of
+/// every transaction that locks several claims.
+///
 /// # Errors
 /// The position in `files` of the file that failed, and why.
 pub async fn link_all(
@@ -335,6 +340,18 @@ pub async fn link_all(
         let (claim, relation) = files[f].links[l];
         (files[f].blob_id, claim, relation.as_str())
     });
+    // Each claim with the first file that names it, for the error's position.
+    let mut claims: BTreeMap<Uuid, usize> = BTreeMap::new();
+    for (f, file) in files.iter().enumerate() {
+        for &(claim, _) in file.links {
+            claims.entry(claim).or_insert(f);
+        }
+    }
+    for (claim, f) in claims {
+        KernelClaimRepository::lock_readable(&mut *conn, claim)
+            .await
+            .map_err(|e| (f, e.into()))?;
+    }
     let mut views: Vec<Vec<Option<LinkView>>> =
         files.iter().map(|f| vec![None; f.links.len()]).collect();
     for (f, l) in order {

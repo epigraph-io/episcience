@@ -67,12 +67,14 @@ pub fn is_transient_db(e: &epigraph_db::DbError) -> bool {
 /// is a database error; a transient one is [`SessionError::Db`] (the job is
 /// retried), anything else fails closed as [`SessionError::Authority`].
 fn resolve_failure(e: &epigraph_db::DbError) -> SessionError {
+    // The reason of an authority refusal is stored with the job.
     if is_transient_db(e) {
         SessionError::Db(format!(
             "the acting principal could not be resolved now: {e}"
         ))
     } else {
-        SessionError::Authority(format!("the acting principal cannot be resolved: {e}"))
+        tracing::error!(error = %e, "the acting principal cannot be resolved");
+        SessionError::Authority("the acting principal cannot be resolved".into())
     }
 }
 

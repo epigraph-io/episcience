@@ -545,6 +545,14 @@ pub const DELETED_KEEPS_TEXT_VERSION: i64 = 5048;
 /// narrows derived rows left public under a group parent (5049 is unused).
 pub const DERIVED_ROWS_VERSION: i64 = 5050;
 
+/// An attach to a synthesis, sample or claim the writer can read but not write
+/// locks it as well (`episcience_lock_readable`).
+pub const ATTACH_LOCK_VERSION: i64 = 5051;
+
+/// A protocol version is never public after a group one: the insert guard locks
+/// the superseded protocol, and the sweep and `verify` cover the versions.
+pub const PROTOCOL_VERSIONS_VERSION: i64 = 5052;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -563,7 +571,8 @@ pub const DERIVED_ROWS_VERSION: i64 = 5050;
 ///    every row carries the hash of its own signature, and every chained
 ///    hash is the hash of a countersignature of the same claim.
 /// 6. The derived rows ([`crate::catalog::derived_pair_findings`]): each
-///    carries its parent's ownership pair.
+///    carries its parent's ownership pair, and no version of a `group`
+///    protocol is public.
 ///
 /// # Errors
 /// [`LedgerError::Refused`] naming the first failed check.
@@ -681,7 +690,9 @@ mod tests {
                 QUEUE_DEFER_VERSION,
                 QUEUE_LEASES_VERSION,
                 DELETED_KEEPS_TEXT_VERSION,
-                DERIVED_ROWS_VERSION
+                DERIVED_ROWS_VERSION,
+                ATTACH_LOCK_VERSION,
+                PROTOCOL_VERSIONS_VERSION
             ]
         );
     }

@@ -1732,7 +1732,7 @@ async fn patch_visibility_survives_a_deadlock_with_a_run() {
 }
 
 /// The retry is bounded, and only a deadlock is retried: a request that loses
-/// every time ends with an error after three runs of its transaction, another
+/// every time ends with a retryable answer after three runs of its transaction, another
 /// database error after one. Kills: a retry without an end, or of every error.
 #[tokio::test]
 async fn patch_visibility_gives_up_after_three_deadlocks() {
@@ -1759,7 +1759,7 @@ async fn patch_visibility_gives_up_after_three_deadlocks() {
         let resp = narrow(&server, owner, id).await;
         assert_eq!(
             resp.status_code(),
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
             "{code}"
         );
         let ran: i64 = sqlx::query_scalar("SELECT last_value FROM public.test_runs")

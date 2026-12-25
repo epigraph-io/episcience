@@ -18,10 +18,10 @@
 //! [`EpiscienceDb::resolve_principal`] is the request's one authority
 //! decision (kernel parity, `epigraph-api` `middleware/bearer.rs`): no
 //! principal is a 401; a principal with ANY operator-link record (acting or
-//! retired: operated agents are stdio-only) or one that cannot be resolved is
-//! a 403. [`EpiscienceDb::write_as`] replicates the kernel's write-authority
+//! retired: operated agents are stdio-only) is a 403; one whose authority
+//! cannot be read is a 503. [`EpiscienceDb::write_as`] replicates the kernel's write-authority
 //! triple: no stamped pool (impossible here by construction: the type holds
-//! one), an unresolvable viewer, or an EMPTY writable set refuse BEFORE the
+//! one), a viewer without a principal, or an EMPTY writable set refuse BEFORE the
 //! transaction begins.
 //!
 //! [`EpiscienceDb::connect`] carries the boot refusals the worker has (E1f):
@@ -60,17 +60,20 @@ pub enum RequestRefusal {
          stdio-only and carry no HTTP authority"
     )]
     Operated(Uuid),
-    /// The principal's authority could not be established (the membership or
-    /// the operator-link read failed). Fails closed. HTTP 403.
-    #[error("the caller's authority cannot be resolved: {0}")]
+    /// The principal's authority could not be read (the membership or the
+    /// operator-link read failed): not an answer about the principal. Fails
+    /// closed; the caller may try again. HTTP 503. The field is the failure,
+    /// for the server log; the text a caller sees does not carry it.
+    #[error("the caller's authority could not be read; try again later")]
     Unresolvable(String),
     /// A write by a principal that may write no group (no `admin` or
     /// `writer` membership). Refused before BEGIN; reads still serve public
     /// rows. HTTP 403.
     #[error("the caller may write no group (it holds no admin or writer membership)")]
     NoWritableGroup,
-    /// The stamped session could not be opened. HTTP 500.
-    #[error("the caller's database session could not be opened: {0}")]
+    /// The stamped session could not be opened. HTTP 503. The field as in
+    /// [`Self::Unresolvable`].
+    #[error("the caller's database session could not be opened; try again later")]
     Session(String),
 }
 
@@ -271,14 +274,12 @@ impl EpiscienceDb {
     /// Commit it; dropping it rolls back.
     ///
     /// # Errors
-    /// [`RequestRefusal::Unresolvable`] (no principal),
+    /// [`RequestRefusal::PrincipalRequired`],
     /// [`RequestRefusal::NoWritableGroup`], or
     /// [`RequestRefusal::Session`] when the transaction cannot be opened.
     pub async fn write_as(&self, viewer: &Viewer) -> Result<ScopedTx<'_>, RequestRefusal> {
         if viewer.principal().is_none() {
-            return Err(RequestRefusal::Unresolvable(
-                "a write needs a resolved principal".into(),
-            ));
+            return Err(RequestRefusal::PrincipalRequired);
         }
         if viewer.writable_groups().is_empty() {
             return Err(RequestRefusal::NoWritableGroup);
@@ -321,6 +322,14 @@ mod tests {
         assert!(RequestRefusal::Operated(p)
             .to_string()
             .contains(&p.to_string()));
+        for r in [
+            RequestRefusal::Unresolvable("PLANTED".into()),
+            RequestRefusal::Session("PLANTED".into()),
+        ] {
+            let said = r.to_string();
+            assert!(said.contains("try again later"), "{said}");
+            assert!(!said.contains("PLANTED"), "{said}");
+        }
         assert!(RequestRefusal::NoWritableGroup
             .to_string()
             .contains("may write no group"));

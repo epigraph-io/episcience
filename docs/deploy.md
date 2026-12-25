@@ -109,7 +109,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPIGRAPH_SESSION_GUC_MODE` | Optional; `transaction` behind a transaction-mode pooler (the boot probe proves the choice). |
 | `EPISCIENCE_LLM_MODE` | The synthesis LLM: `claude_cli` (the `claude -p` CLI) or `anthropic` (the Messages API; read the note below first). Anything else, or `anthropic` without `ANTHROPIC_API_KEY`, runs the mock. |
 | `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
-| `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. |
+| `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. Every call passes `--no-session-persistence`, so no session transcript is written; the CLI must know the flag (`<binary> --help` lists it; 2.1.354 does). |
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
 | `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (unset or empty: the system's temporary directory). When it is set, in any mode, the worker refuses to start, naming the variable and what is wrong, unless it is a directory the worker can write to that, with every directory above it, is owned by root or the worker's user and not writable by group or others. Symbolic links are resolved first. A sticky directory of root's above it, such as `/tmp`, is accepted. The same is checked before each call, and a directory that has become unsafe fails the call. A systemd `RuntimeDirectory=` fits. |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
@@ -160,7 +160,8 @@ narrowing sweep and then the blocked-row check: exit 0 when nothing is blocked, 
 could not narrow a row (each named on stderr; each audited as `episcience.maint.sweep_blocked`). Treat exit
 3 as an alert (the unit's `OnFailure=` hook); it repeats every run until an operator remedies the row: for a
 public sample blocked by another owner's public child, a privileged session detaches the child
-(`parent_sample_id = NULL`) or re-owns it; the next tick then narrows the sample.
+(`parent_sample_id = NULL`) or re-owns it; the next tick then narrows the sample. For a protocol version, see
+"The protocol versions (5052)".
 
 ### `episcience-filer` (names only)
 
@@ -229,7 +230,8 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
 env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
-# `episcience-maint tick` between the two (see "The parent locks (5050)"). One `run` applies every pending version.
+# `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
+# versions (5052)"). 5051 needs neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -519,6 +521,67 @@ episcience-migrate recompute-embeddings --apply   # one embedder call per comple
 
 It refuses the mock embedder. A run that stops part way keeps what it wrote; run it again. A vector stored under
 a real model's name before this version may be a mock one (both had the same name), so recompute them all.
+
+## The protocol versions (5052)
+
+Before `run`, as the migration owner in a session that sees every row, list the public versions of a `group`
+protocol; the tick makes each one `group`, and the versions after it. `sees_every_row` must be true:
+
+```sql
+BEGIN READ ONLY;
+SELECT public.episcience_session_is_privileged() AS sees_every_row;
+WITH RECURSIVE v (id, supersedes, owner_group_id) AS (
+  SELECT x.id, x.supersedes, x.owner_group_id FROM protocols x JOIN protocols p ON p.id = x.supersedes
+   WHERE x.visibility = 'public' AND p.visibility <> 'public' UNION
+  SELECT x.id, x.supersedes, x.owner_group_id FROM protocols x JOIN v ON v.id = x.supersedes WHERE x.visibility = 'public'
+) SELECT * FROM v;
+COMMIT;
+```
+
+The order is run, tick, verify, as for 5050:
+
+```sh
+episcience-migrate run      # 5052: a version follows the protocol it supersedes; the sweep and verify check it
+episcience-maint tick       # narrows the public versions of group protocols
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version.
+
+**Exit 3 naming a `protocol`:** the tick could not narrow that version. The versions after it wait for it and are not
+named. No rule of the data model refuses this change, so something outside the migrations does. As the migration
+owner, read the cause from the last audit row of the version:
+
+```sql
+SELECT created_at, details->>'sqlstate' AS sqlstate, details->>'error' AS error FROM security_events
+ WHERE event_type = 'episcience.maint.sweep_blocked' AND details->>'protocol_id' = '<protocol id>'
+ ORDER BY created_at DESC LIMIT 1;
+```
+
+Remove the cause: end the session that holds the row (55P03, 40P01), restore the grant of `epigraph_maintenance`
+(42501), or repair the trigger or constraint the text names, which was added outside the migrations. The next tick
+then narrows the version and the ones after it, and exits 0. If the version has no such audit row, its predecessor
+changed while the tick ran, and the next tick narrows it. Do not detach or re-own the version: a sample may need that,
+a protocol does not.
+
+Rollback, on an explicit decision only: `docs/runbooks/5052-undo.sql`, the step before `5051-undo.sql`; then use a
+pre-5052 `episcience-migrate`. Rows already narrowed stay narrowed.
+
+## The attach locks (5051)
+
+```sh
+episcience-migrate run      # 5051: an attach locks a parent of another group, through a definer
+episcience-migrate verify   # must exit 0
+```
+
+No row changes in the migration and the previous binaries run on it; their own `episcience-migrate verify` refuses
+the version. The new server and MCP call the lock helper when they attach figures, so 5051 goes in before them.
+`run` refuses while `epigraph_maintenance` has no UPDATE on `public.claims` (the kernel grants it); if
+the kernel ever revokes it, every attach to a claim is refused until it is granted again. While an
+attach is open, a write of the claim it names waits for it, and the reverse. Rollback, on an explicit decision
+only: the previous server and MCP first, then `docs/runbooks/5051-undo.sql`, the step before `5050-undo.sql`; then use
+a pre-5051 `episcience-migrate`.
 
 ## The parent locks (5050)
 

@@ -7,13 +7,46 @@ use serde_json::json;
 pub const TENANCY_REFUSED: &str =
     "refused by the tenancy guard: not permitted for the caller's groups";
 
-/// The whole `Internal` text of a missing grant under SQLSTATE 42501. REST
-/// answers every `Internal` with a generic 500, but MCP sends an `Internal`
-/// message to the caller as its -32603 text, and the driver's own message
-/// names the table ("permission denied for table ..."): it goes only to the
-/// server log.
+/// The whole answer when the kernel refuses a claim because its author is not
+/// linked to a human operator (`OPL01`, `OperatorLinkRequired`). The kernel's
+/// own words name the agent: they go only to the server log.
+pub const OPERATOR_LINK_REQUIRED: &str =
+    "refused by the kernel: this deployment accepts claims only from a human operator or from an \
+     agent bound to one, and the caller is neither; an operator must bind the agent first";
+
+/// The whole answer when the kernel refuses a claim because the caller's human
+/// operator may not write the group that would own it (`OPL02`,
+/// `OperatorScopeRefused`). The kernel's own words name the agent, the
+/// operator and the group: they go only to the server log.
+pub const OPERATOR_SCOPE_REFUSED: &str =
+    "refused by the kernel: the group that would own this record is not one the caller's human \
+     operator may write; use a record owned by a team that both may write";
+
+/// The whole answer when the kernel refuses a claim because the author is
+/// attached to a role that its human operator does not hold (`ROL01`,
+/// `RoleHolderRequired`). The kernel's own words name the role and the agent:
+/// they go only to the server log.
+pub const ROLE_HOLDER_REQUIRED: &str =
+    "refused by the kernel: the caller is attached to a role that its human operator does not \
+     hold; an operator must assign the role or detach the caller first";
+
+/// The whole answer to any other refusal of the caller's authority that the
+/// kernel gives a type of its own. The kernel's words go only to the server
+/// log.
+pub const AUTHORITY_REFUSED: &str =
+    "refused by the kernel: the caller does not have the authority for this write";
+
+/// The whole `Internal` text of a missing grant under SQLSTATE 42501, the one
+/// `Internal` text MCP sends to the caller as it is (REST answers a generic
+/// 500). The driver's own message names the table ("permission denied for
+/// table ..."): it goes only to the server log.
 pub const MISSING_PRIVILEGE: &str =
     "missing database privilege (a deployment defect, not a tenancy refusal)";
+
+/// The whole answer to a request the database could not serve at that moment
+/// (503 on REST, an internal error over MCP): the same request may succeed
+/// later. The database's own words go only to the server log.
+pub const TRY_AGAIN: &str = "the database could not serve this request now; try again later";
 
 pub enum ApiError {
     NotFound(String),
@@ -56,17 +89,19 @@ impl IntoResponse for ApiError {
 }
 
 /// The request path's refusals (`EpiscienceDb`): no principal is 401; an
-/// operated or unresolvable principal, or a write by one who may write no
-/// group, is 403; a session that cannot be opened is 500.
+/// operated principal, or a write by one who may write no group, is 403; an
+/// authority that could not be read, or a session that could not be opened, is
+/// 503 with a fixed text, the failure itself logged.
 impl From<episcience_db::tenancy::RequestRefusal> for ApiError {
     fn from(r: episcience_db::tenancy::RequestRefusal) -> Self {
         use episcience_db::tenancy::RequestRefusal as R;
         match r {
             R::PrincipalRequired => ApiError::Unauthorized(r.to_string()),
-            R::Operated(_) | R::Unresolvable(_) | R::NoWritableGroup => {
-                ApiError::Forbidden(r.to_string())
+            R::Operated(_) | R::NoWritableGroup => ApiError::Forbidden(r.to_string()),
+            R::Unresolvable(ref detail) | R::Session(ref detail) => {
+                tracing::error!(%detail, "{r}");
+                ApiError::ServiceUnavailable(r.to_string())
             }
-            R::Session(_) => ApiError::Internal(r.to_string()),
         }
     }
 }
@@ -104,12 +139,56 @@ fn from_insufficient_privilege(d: &dyn sqlx::error::DatabaseError) -> ApiError {
     ApiError::Forbidden(TENANCY_REFUSED.to_string())
 }
 
+/// Whether SQLSTATE `code` says the statement met a schema being changed: a
+/// relation, column or function it names is not there (`42P01`, `42703`,
+/// `42883`), or its cached plan no longer fits (`0A000`). A migration of the
+/// kernel or of EpiScience that runs beside the server causes these.
+fn is_schema_change(code: &str) -> bool {
+    matches!(code, "42P01" | "42703" | "42883" | "0A000")
+}
+
+/// A database error that is not the caller's: [`TRY_AGAIN`] when the same
+/// request may succeed later (a transient failure, or a schema that is being
+/// changed), otherwise `Internal`.
+fn from_database_failure(source: &sqlx::Error, detail: String) -> ApiError {
+    let retryable = crate::jobs::session::is_transient_sqlx(source)
+        || matches!(source, sqlx::Error::Database(d)
+            if d.code().is_some_and(|c| is_schema_change(&c)));
+    if retryable {
+        tracing::error!(%detail, "the database could not serve a request");
+        ApiError::ServiceUnavailable(TRY_AGAIN.to_string())
+    } else {
+        ApiError::Internal(detail)
+    }
+}
+
+/// The fixed text for a kernel error that refuses the caller's authority by its
+/// own type; `None` for every other error.
+fn typed_authority_refusal(e: &epigraph_db::DbError) -> Option<&'static str> {
+    use epigraph_db::{DbError as K, RefusalKind};
+    match e {
+        K::OperatorLinkRequired { .. } => Some(OPERATOR_LINK_REQUIRED),
+        K::OperatorScopeRefused { .. } => Some(OPERATOR_SCOPE_REFUSED),
+        K::RoleHolderRequired { .. } => Some(ROLE_HOLDER_REQUIRED),
+        K::WriteRefused { .. }
+        | K::Refused {
+            kind: RefusalKind::Authority,
+            ..
+        } => Some(AUTHORITY_REFUSED),
+        _ if e.is_write_authority_refusal() => Some(AUTHORITY_REFUSED),
+        _ => None,
+    }
+}
+
 /// A kernel repository error on a request transaction (a kernel write such as
 /// an observation claim, reached through `episcience_db::errors::DbError::Kernel`,
 /// or a commit). A row-security or guard refusal
 /// (SQLSTATE 42501) is the caller's: 403, as for EpiScience's own guards; a
 /// missing grant under the same SQLSTATE is 500 ([`from_insufficient_privilege`]).
-/// Everything else is 500.
+/// A refusal of the caller's authority that the kernel gives a type of its own
+/// (its operator binding, a role without a holder, ...) is 403 with a fixed
+/// text, the kernel's words logged ([`typed_authority_refusal`]).
+/// Everything else is 503 or 500 ([`from_database_failure`]).
 impl From<epigraph_db::DbError> for ApiError {
     fn from(e: epigraph_db::DbError) -> Self {
         use epigraph_db::DbError as K;
@@ -120,7 +199,16 @@ impl From<epigraph_db::DbError> for ApiError {
             | K::ConnectionFailed {
                 source: sqlx::Error::Database(d),
             } if d.code().as_deref() == Some("42501") => from_insufficient_privilege(d.as_ref()),
-            _ => ApiError::Internal(e.to_string()),
+            K::QueryFailed { source } | K::ConnectionFailed { source } => {
+                from_database_failure(source, e.to_string())
+            }
+            _ => match typed_authority_refusal(&e) {
+                Some(text) => {
+                    tracing::warn!(detail = %e, "request refused by the kernel");
+                    ApiError::Forbidden(text.to_string())
+                }
+                None => ApiError::Internal(e.to_string()),
+            },
         }
     }
 }
@@ -155,7 +243,70 @@ impl From<episcience_db::errors::DbError> for ApiError {
             {
                 ApiError::NotFound("a referenced row was not found".into())
             }
+            episcience_db::errors::DbError::Sqlx(e) => from_database_failure(&e, e.to_string()),
             other => ApiError::Internal(other.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use epigraph_db::{DbError as K, RefusalKind};
+
+    /// Kills: an authority refusal the kernel types answered as a server
+    /// failure, its own words sent to the caller, and a refusal of another
+    /// kind answered as one of authority.
+    #[test]
+    fn a_typed_authority_refusal_is_403_without_the_kernels_words() {
+        let message = || "PLANTED".to_string();
+        let refused = |kind| K::Refused {
+            kind,
+            message: message(),
+        };
+        for (e, text) in [
+            (
+                K::OperatorLinkRequired { message: message() },
+                OPERATOR_LINK_REQUIRED,
+            ),
+            (
+                K::OperatorScopeRefused { message: message() },
+                OPERATOR_SCOPE_REFUSED,
+            ),
+            (
+                K::RoleHolderRequired { message: message() },
+                ROLE_HOLDER_REQUIRED,
+            ),
+            (
+                K::MembershipRevoked { message: message() },
+                AUTHORITY_REFUSED,
+            ),
+            (
+                K::PersonalGroupNotOwned { message: message() },
+                AUTHORITY_REFUSED,
+            ),
+            (K::ElevatedReadOnly, AUTHORITY_REFUSED),
+            (
+                K::WriteRefused {
+                    entity: message(),
+                    id: uuid::Uuid::nil(),
+                    action: message(),
+                },
+                AUTHORITY_REFUSED,
+            ),
+            (refused(RefusalKind::Authority), AUTHORITY_REFUSED),
+        ] {
+            let kernel = e.to_string();
+            assert!(
+                matches!(ApiError::from(e), ApiError::Forbidden(m) if m == text),
+                "{kernel}"
+            );
+        }
+        for kind in [RefusalKind::Input, RefusalKind::State] {
+            assert!(matches!(
+                ApiError::from(refused(kind)),
+                ApiError::Internal(_)
+            ));
         }
     }
 }

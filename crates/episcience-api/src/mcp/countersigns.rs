@@ -14,7 +14,9 @@
 //! Author / signer split: `signer_id` (default: the caller) holds the key
 //! that signed; `countersigned_by` is always the authenticated caller. The
 //! attestation's owner follows the claim (a group claim's attestation stays
-//! in that group, which the caller must be able to write).
+//! in that group, which the caller must be able to write; a public claim's
+//! belongs to the claim's team when the caller may write in it, else to the
+//! caller's default group).
 
 use rmcp::model::{CallToolResult, ContentBlock};
 use schemars::JsonSchema;
