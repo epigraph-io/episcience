@@ -1,9 +1,10 @@
-//! R10 (tenancy contract v1) and T-S1 (5033 refuses a drifted kernel).
+//! R10 (tenancy contract v1 and v2) and T-S1 (5033 refuses a drifted kernel).
 //!
 //! Contract v1 is asserted in three copies: the inline DO block that opens
 //! migration 5033, `public.episcience_assert_kernel_contract(1)` (which every
 //! later migration calls first), and the boot probe
-//! `episcience_db::tenancy_contract::probe`. Every negative case below breaks
+//! `episcience_db::tenancy_contract::probe`. Contract v2 (migration 5054) adds
+//! C16 to the function and the probe. Every negative case below breaks
 //! ONE item on a throwaway clone, proves the break took effect, and then
 //! requires every copy that covers the item to refuse naming exactly that
 //! item. A copy that drifts from the others (a check dropped, renumbered or
@@ -21,6 +22,8 @@ use sqlx::postgres::PgPoolOptions;
 use sqlx::{Connection, PgConnection};
 
 const MIGRATION_5033: &str = include_str!("../../../migrations/5033_kernel_contract_v1.sql");
+
+const MIGRATION_5054: &str = include_str!("../../../migrations/5054_worklist_live_memberships.sql");
 
 /// The migration's first statement: the inline DO block.
 fn inline_do() -> &'static str {
@@ -65,6 +68,15 @@ fn the_inline_check_and_the_function_carry_identical_checks() {
     );
 }
 
+/// 5054 replaces the assertion function and must keep 5033's v1 checks word for
+/// word. Kills: a v1 check dropped or weakened while adding v2.
+#[test]
+fn the_v2_function_keeps_the_v1_checks_verbatim() {
+    let r = regions(MIGRATION_5054);
+    assert_eq!(r.len(), 1, "5054 must hold exactly one v1 check region");
+    assert_eq!(r[0], regions(MIGRATION_5033)[1]);
+}
+
 fn db_error(r: Result<sqlx::postgres::PgQueryResult, sqlx::Error>) -> String {
     match r {
         Ok(_) => String::new(),
@@ -85,27 +97,36 @@ async fn run_function(pool: &sqlx::PgPool) -> String {
     )
 }
 
+async fn run_function_v2(pool: &sqlx::PgPool) -> String {
+    db_error(
+        sqlx::query("SELECT public.episcience_assert_kernel_contract(2)")
+            .execute(pool)
+            .await,
+    )
+}
+
 /// Positive: on the kernel the pin builds, all three copies pass, and the
 /// probe reports every non-row item checked and exactly C6/C7/C8 skipped.
 /// Kills: an item whose check is wrong on the real kernel (a false refusal
 /// would stop every deploy).
 #[tokio::test]
-async fn contract_v1_holds_on_the_pinned_kernel() {
+async fn the_contract_holds_on_the_pinned_kernel() {
     let db = TestDb::fresh().await;
     assert_eq!(run_inline(&db.admin).await, "", "inline DO must pass");
     assert_eq!(run_function(&db.admin).await, "", "function must pass");
+    assert_eq!(run_function_v2(&db.admin).await, "", "v2 must pass");
     let report = tenancy_contract::probe(&db.admin)
         .await
         .expect("probe passes");
     assert_eq!(
         report.checked,
         vec![
-            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "L1",
-            "S1", "S2"
+            "C1", "C2", "C3", "C4", "C5", "C9", "C10", "C11", "C12", "C13", "C14", "C15", "C16",
+            "L1", "S1", "S2"
         ]
     );
     assert_eq!(report.skipped, vec!["C6", "C7", "C8"]);
-    assert_eq!(CONTRACT_VERSION, 1);
+    assert_eq!(CONTRACT_VERSION, 2);
 }
 
 /// The probe passes on the APPLICATION login too: once the runtime moves off
@@ -269,13 +290,13 @@ async fn the_probe_refuses_a_login_that_does_not_inherit_the_application_role() 
     );
 }
 
-/// `episcience_assert_kernel_contract` knows v1 only. Kills: a version
-/// argument that is ignored (a v2 migration would then run against a v1
+/// `episcience_assert_kernel_contract` knows v1 and v2 only. Kills: a version
+/// argument that is ignored (a v3 migration would then run against a v2
 /// database unchecked).
 #[tokio::test]
 async fn an_unknown_contract_version_is_refused() {
     let db = TestDb::fresh().await;
-    for arg in ["2", "0", "NULL"] {
+    for arg in ["3", "0", "NULL"] {
         let msg = db_error(
             sqlx::query(&format!(
                 "SELECT public.episcience_assert_kernel_contract({arg})"
@@ -623,7 +644,60 @@ async fn each_broken_item_is_refused_by_every_copy_naming_it() {
     }
 }
 
-/// S1: a binary for contract v1 refuses a database 5033 never reached.
+/// C16 (contract v2): the live-membership read the owner worklist makes for
+/// each job principal. Absent, returning another shape, or not EXECUTE-able by
+/// the maintenance role: v2 and the probe refuse on C16 alone, and v1, which
+/// earlier migrations and binaries assert, still passes. Kills: the C16 check
+/// dropped or weakened in either copy, and C16 added to v1.
+#[tokio::test]
+async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
+    for (how, breaks, took_effect) in [
+        (
+            "is missing",
+            "ALTER FUNCTION public.epigraph_live_memberships_unbound(uuid) RENAME TO moved_away;",
+            "SELECT to_regprocedure('public.epigraph_live_memberships_unbound(uuid)') IS NULL",
+        ),
+        (
+            "returns uuid",
+            "ALTER FUNCTION public.epigraph_live_memberships_unbound(uuid) RENAME TO moved_away; \
+             CREATE FUNCTION public.epigraph_live_memberships_unbound(uuid) RETURNS uuid \
+               LANGUAGE sql AS 'SELECT $1';",
+            "SELECT pg_get_function_result('public.epigraph_live_memberships_unbound(uuid)'::regprocedure) = 'uuid'",
+        ),
+        (
+            "cannot EXECUTE",
+            "ALTER FUNCTION public.epigraph_live_memberships_unbound(uuid) OWNER TO CURRENT_USER; \
+             REVOKE EXECUTE ON FUNCTION public.epigraph_live_memberships_unbound(uuid) \
+               FROM PUBLIC, epigraph_maintenance;",
+            "SELECT NOT has_function_privilege('epigraph_maintenance', \
+                    'public.epigraph_live_memberships_unbound(uuid)', 'EXECUTE')",
+        ),
+    ] {
+        let db = TestDb::fresh().await;
+        sqlx::raw_sql(breaks)
+            .execute(&db.admin)
+            .await
+            .unwrap_or_else(|e| panic!("{how}: break C16: {e}"));
+        let took: bool = sqlx::query_scalar(took_effect)
+            .fetch_one(&db.admin)
+            .await
+            .expect("check the break");
+        assert!(took, "{how}: the break took effect");
+        let v2 = run_function_v2(&db.admin).await;
+        assert!(
+            v2.contains("kernel contract v2: C16 failed") && v2.contains(how),
+            "{how}: {v2:?}"
+        );
+        assert_eq!(run_function(&db.admin).await, "", "{how}: v1 still passes");
+        let items = tenancy_contract::probe(&db.admin)
+            .await
+            .expect_err("probe must refuse")
+            .items();
+        assert_eq!(items, vec!["C16"], "{how}");
+    }
+}
+
+/// S1: a binary refuses a database 5033 never reached.
 /// Kills: dropping the S1 check (a binary deployed before its migration would
 /// serve against a schema without the contract function).
 #[tokio::test]

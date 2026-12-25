@@ -8,7 +8,7 @@
 //! episcience-migrate adopt-baseline  record 5032 on a legacy database whose
 //!                                    live tables match the committed fingerprint
 //! episcience-migrate verify          ledger complete and consistent, kernel
-//!                                    ledger isolated, tenancy contract v1
+//!                                    ledger isolated, tenancy contract v2
 //!                                    holds, the tenancy catalog matches the
 //!                                    model (definers, row security, grants,
 //!                                    policies, guards, no sentinel-owned
@@ -166,7 +166,7 @@ async fn real_main() -> i32 {
         Command::Verify => ledger::verify(&mut conn).await.map(|()| {
             println!(
                 "episcience-migrate: verify OK (ledger complete and consistent; kernel ledger \
-                 isolated; tenancy contract v1 holds; tenancy catalog matches the model; \
+                 isolated; tenancy contract v2 holds; tenancy catalog matches the model; \
                  countersignature links whole; derived rows in their parents' pair)"
             );
         }),

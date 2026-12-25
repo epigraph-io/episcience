@@ -11,17 +11,18 @@ Nothing outside the list may be referenced; everything on it is asserted.
 | Place | What | Fails how |
 |---|---|---|
 | Migration 5033 | an inline check (the file's first statement) | the migration refuses, naming the first missing item; nothing of 5033 is created |
-| `public.episcience_assert_kernel_contract(1)` | the same checks, created by 5033; **every later EpiScience migration calls it first** | that migration refuses, naming the item |
+| `public.episcience_assert_kernel_contract(version)` | the same checks, created by 5033; **every later EpiScience migration calls it first**. From 5054 it knows version 2 as well, which adds C16; version 1 keeps its checks | that migration refuses, naming the item |
 | Boot probe (`episcience_db::tenancy_contract::probe`) | the server and the MCP binary, right after connecting and before serving | the process exits non-zero, listing every failed item |
 | `episcience-migrate verify` | the function above plus ledger consistency | non-zero exit (the deploy guard) |
 | CI (`kernel_contract` tests) | all of the above against the schema the **pinned** kernel rev builds, plus a negative case per item except C1 (see the residuals register) | red build |
 | Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the whole test suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
 
-The preamble and `verify` fail with `kernel contract v1: <item> failed: …`; the
-boot probe fails with `tenancy contract v1 probe failed: <item>: expected …`
+The preamble and `verify` fail with `kernel contract v1: <item> failed: …`
+(`v2` for C16; `verify` asserts version 2); the
+boot probe fails with `tenancy contract v2 probe failed: <item>: expected …`
 (every failed item, separated by `;`).
 
-## Version 1 (migration 5033, `CONTRACT_VERSION = 1`)
+## Version 1 (migration 5033)
 
 All items exist at kernel migration head 110, except C15 (probe only), which
 needs kernel migration 141: the boot probe therefore refuses a kernel below 141,
@@ -52,14 +53,25 @@ the assertion function; "probe" = the boot probe.
 C11-C14 are probed at boot as well as asserted by the preamble because each
 fails silently at run time (C13's probe-only `key_kind` would fail every
 countersignature on the application role). C15 is probed only: 5033 cannot
-change once applied, and the contract version stays 1 because no migration
-asserts the item (as with `key_kind`); a binary with C15 refuses to boot on a
+change once applied, and the item needed no new contract version because no
+migration asserts it (as with `key_kind`); a binary with C15 refuses to boot on a
 kernel below migration 141, or on one whose application role cannot read the
 denylist, instead of answering every authenticated request 503. S2 then checks that the login the process
 connected as actually holds those privileges. The probe uses only catalog reads and the
 `has_*_privilege` inquiry functions, so it works on the non-superuser
 application login; the three row-content items (C6-C8) are left to the
 preamble, which runs as the migration owner.
+
+## Version 2 (migration 5054, `CONTRACT_VERSION = 2`)
+
+Every item of version 1, and:
+
+| Item | Kernel object | Why EpiScience needs it | Preamble | Probe |
+|---|---|---|---|---|
+| C16 | `public.epigraph_live_memberships_unbound(uuid)` returning `TABLE(group_id uuid, role text)` (kernel migration 236), EXECUTE by `epigraph_maintenance` | the owner worklist, a maintenance-owned definer, asks which groups each job principal is a live member of. The C12 function answers only for the session's own principal, and the worklist runs before one is set | yes (version 2) | yes |
+
+The kernel grants the C16 function to no application login: only a
+maintenance-owned definer calls it.
 
 **Rust contract** (compile-time, versioned by the kernel pin, see
 `docs/kernel-pin.md`): `ScopedPool::{connect_with_options, begin_as, read_as,
@@ -72,14 +84,15 @@ belief_query::get_belief}`, `epigraph_auth::{JwtConfig, EpiGraphClaims,
 assert_production_secret}`.
 
 **Never referenced** (outside the contract): kernel functions newer than head
-110, any kernel trigger function, the kernel's literal table arrays,
+110 other than C16's, any kernel trigger function, the kernel's literal table arrays,
 `epigraph_node_tenancy`, `epigraph_link_operator` and its siblings,
 `epigraph_seed`, `tenancy_exempt`, `epigraph.allow_declassify`.
 
 What the migration lint enforces of this, in code (comments excluded; bodies
 and string literals included): every kernel `epigraph_*` name must be one of
 the contract-v1 names (`epigraph_app`, `epigraph_maintenance`, the five C2
-functions, the two C12 functions), which refuses the 114+ functions, the
+functions, the two C12 functions), or C16's function in a migration that
+asserts version 2 as a statement of its own, which refuses the 114+ functions, the
 kernel's prefixed tenancy trigger functions and the operator-link siblings;
 no kernel `epigraph.*` setting may be named; and an explicit list refuses
 `tenancy_exempt` and the kernel's unprefixed trigger functions at the pinned
@@ -261,7 +274,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_lock_readable` | 5051 | `episcience_rw` | locks one synthesis, sample or claim `FOR SHARE` until the transaction ends, for the insert guards and for `figures.rs::link_all`; only a row the caller may read, and it says nothing about any other id |
-| `episcience_owner_worklist` | 5037 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; ids only |
+| `episcience_owner_worklist` | 5037, 5054 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; from 5054 by the kernel's live memberships (C16), the rule the worker's own session is resolved by, so a member through a role counts while the role does; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
 | `episcience_maint_sweep_narrowed` | 5037, 5050, 5052 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it). From 5052 a public version of a `group` protocol becomes `group` as well, along the chain of versions |
 | `episcience_maint_unpublishable_public` | 5039, 5052 | `episcience_maint_ops` | every public synthesis or sample that is not publishable, and every public version of a `group` protocol (ids only), by the sweep's own rules: right after a sweep, exactly the rows it could not narrow. `episcience-maint tick` exits 3 while any remains, so the maintenance unit fails and alerts on every run until an operator acts |
@@ -314,7 +327,7 @@ listing every finding.
 writer left out (rows written before 5037, by the previous binary while it
 still runs, or in an `e1e-undo` window); it runs as the migration owner
 because the hash is computed outside SQL.
-5036 to 5052 set a transaction-local lock timeout: on a busy table they give
+5036 to 5054 set a transaction-local lock timeout: on a busy table they give
 up (nothing applied) instead of queueing the service behind them; re-run. Ratchets R1-R5
 (`crates/episcience-db/tests/{tenancy_coverage,owner_scoped_writes,policy_arms,privilege_matrix,definers}.rs`)
 pin the same model from the tests' side; a future EpiScience table must be

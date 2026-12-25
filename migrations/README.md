@@ -138,6 +138,12 @@ reason every object an EpiScience migration creates or references is
   `verify` refuses while one is public. No row changes in the migration: run
   `episcience-maint tick` between `run` and `verify`. Undo (operator request
   only; the step before `5051-undo.sql`): `docs/runbooks/5052-undo.sql`.
+- `5054_worklist_live_memberships.sql` — tenancy contract v2 (C16, the kernel's
+  `epigraph_live_memberships_unbound`, kernel migration 236), and the owner
+  worklist names a synthesis when its job principal is a live writer of the
+  owner group by that function, members through a role included. No row changes.
+  (5053 is reserved for another change.) Undo (operator request only; the step
+  before `5052-undo.sql`): `docs/runbooks/5054-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -153,7 +159,8 @@ reason every object an EpiScience migration creates or references is
 Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
 
 - the first statement is `SELECT public.episcience_assert_kernel_contract(1);`
-  (5033 itself opens with the same checks inline);
+  (5033 itself opens with the same checks inline; a file after 5054 may open
+  with version 2);
 - no session `search_path` change; every function is created with
   `SET search_path = public, pg_temp`;
 - every object is `public.`-qualified (the migrator's `search_path` is
@@ -179,7 +186,8 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
   which SQL joins into one string), anywhere;
 - names are read with whitespace around the schema dot removed, and `UPDATE`
   with its whole grammar (`ONLY`, `*`, a bare or quoted alias);
-- every kernel `epigraph_*` name is a contract-v1 name, except an
+- every kernel `epigraph_*` name is a contract-v1 name, or a contract-v2 name in
+  a file that asserts version 2 as a statement of its own, except an
   `epigraph_`-prefixed column a migration here declared on an EpiScience table
   (such as `synthesis_provo_edges.epigraph_edge_id`), used as a column (not
   called, not as a role); no kernel `epigraph.*` setting; none of the listed
