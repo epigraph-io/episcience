@@ -543,6 +543,9 @@ so run the check above before installing them too. Rollback, on an explicit deci
 `docs/runbooks/5056-undo.sql`, the step before `5054-undo.sql`; it refuses while a protocol names a workflow, a run
 names a sample, or a protocol's predecessor is gone. Then use a pre-5056 `episcience-migrate`.
 
+From 5056 on a protocol is written, and deleted by itself, only in a READ COMMITTED transaction (the default, and what
+every binary uses). A delete of a workflow has no such limit.
+
 ## The live worklist (5054)
 
 ```sh

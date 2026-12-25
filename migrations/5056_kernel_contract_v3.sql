@@ -25,8 +25,9 @@ SET LOCAL lock_timeout = '5s';
 -- version under another workflow. That version stays, so `supersedes` no longer
 -- has a foreign key: the later version's content hash covers the id, and
 -- clearing it would make the hash false. What the key held is held by triggers:
--- a version names an existing protocol when it is written (5052's guard), and a
--- superseded protocol goes only together with its workflow.
+-- a version names an existing protocol when it is written (5052's guard), a
+-- superseded protocol goes only together with its workflow, and no protocol
+-- changes its id or takes one that a version still names.
 --
 -- NOT NULL is not set on workflow_id: the protocols already stored, and those
 -- the application writes today, name no workflow. NULL means "not recorded".
@@ -440,8 +441,16 @@ CREATE POLICY protocols_workflow_visible ON public.protocols AS RESTRICTIVE FOR 
         OR EXISTS (SELECT 1 FROM public.workflows w WHERE w.id = protocols.workflow_id));
 
 -- What the foreign key on `supersedes` held, except that a protocol may go with
--- its workflow while a later version stays. A definer, because a later version
--- can belong to a group the caller does not read; the refusal names nothing.
+-- its workflow while a later version stays: a superseded protocol is not
+-- deleted by itself, a protocol's id never changes, and the id of a protocol
+-- that is gone is not given to another while a version names it. The first and
+-- the last are definers, because a later version can belong to a group the
+-- caller does not read; the refusals name nothing.
+--
+-- Both read what is committed now. Above READ COMMITTED a transaction reads what
+-- was committed when it began, and could miss a version, so there they refuse
+-- (a foreign key reads past the snapshot; a trigger cannot). A delete that goes
+-- with its workflow needs no such read and is never refused.
 ALTER TABLE public.protocols DROP CONSTRAINT protocols_supersedes_fkey;
 
 CREATE FUNCTION public.episcience_protocol_predecessor_kept()
@@ -449,6 +458,13 @@ RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
 SET search_path = public, pg_temp AS $fn$
 BEGIN
+    IF current_setting('transaction_isolation') IN ('repeatable read', 'serializable')
+       AND EXISTS (SELECT 1 FROM gone g
+                    WHERE g.workflow_id IS NULL
+                       OR EXISTS (SELECT 1 FROM workflows w WHERE w.id = g.workflow_id)) THEN
+        RAISE EXCEPTION 'a protocol is deleted by itself only in a READ COMMITTED transaction'
+            USING ERRCODE = '0A000';
+    END IF;
     IF EXISTS (SELECT 1 FROM gone g
                  JOIN protocols x ON x.supersedes = g.id
                 WHERE g.workflow_id IS NULL
@@ -464,6 +480,42 @@ REVOKE ALL ON FUNCTION public.episcience_protocol_predecessor_kept() FROM PUBLIC
 CREATE TRIGGER tenancy_80_predecessor_kept AFTER DELETE ON public.protocols
     REFERENCING OLD TABLE AS gone
     FOR EACH STATEMENT EXECUTE FUNCTION public.episcience_protocol_predecessor_kept();
+
+-- One statement may write a protocol and its next version together.
+CREATE FUNCTION public.episcience_protocol_id_unused()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = public, pg_temp AS $fn$
+BEGIN
+    IF current_setting('transaction_isolation') IN ('repeatable read', 'serializable')
+       AND EXISTS (SELECT 1 FROM fresh) THEN
+        RAISE EXCEPTION 'a protocol is written only in a READ COMMITTED transaction'
+            USING ERRCODE = '0A000';
+    END IF;
+    IF EXISTS (SELECT 1 FROM fresh n
+                 JOIN protocols x ON x.supersedes = n.id
+                WHERE NOT EXISTS (SELECT 1 FROM fresh f WHERE f.id = x.id)) THEN
+        RAISE EXCEPTION 'this protocol id was used before' USING ERRCODE = '23505';
+    END IF;
+    RETURN NULL;
+END $fn$;
+ALTER FUNCTION public.episcience_protocol_id_unused() OWNER TO epigraph_maintenance;
+REVOKE ALL ON FUNCTION public.episcience_protocol_id_unused() FROM PUBLIC;
+
+CREATE TRIGGER tenancy_80_id_unused AFTER INSERT ON public.protocols
+    REFERENCING NEW TABLE AS fresh
+    FOR EACH STATEMENT EXECUTE FUNCTION public.episcience_protocol_id_unused();
+
+CREATE FUNCTION public.episcience_protocol_id_fixed()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = public, pg_temp AS $fn$
+BEGIN
+    RAISE EXCEPTION 'the id of a protocol does not change' USING ERRCODE = '23503';
+END $fn$;
+CREATE TRIGGER tenancy_12_id_fixed BEFORE UPDATE ON public.protocols
+    FOR EACH ROW WHEN (OLD.id IS DISTINCT FROM NEW.id)
+    EXECUTE FUNCTION public.episcience_protocol_id_fixed();
 
 -- An insert is held by episcience_root_require_tenancy, which reads the
 -- predecessor FOR SHARE and refuses a missing one. Only a privileged session may
@@ -545,9 +597,9 @@ CREATE POLICY run_samples_delete_owner ON public.run_samples AS RESTRICTIVE FOR 
         (SELECT public.epigraph_bypass())
         OR (SELECT public.epigraph_definer_bypass())
         OR owner_group_id = ANY ((SELECT public.epigraph_writable_groups())::uuid[]));
--- A run is as visible as the hypothesis claim it tests, on every kernel this
--- contract accepts: a newer kernel gives the run its own pair, which is that
--- claim's. A run without a readable hypothesis shows no sample.
+-- A run is as visible as the hypothesis claim it tests; from kernel migration
+-- 426 on the run has its own pair, which is that claim's. A run without a
+-- readable hypothesis shows no sample.
 CREATE POLICY run_samples_run_visible ON public.run_samples AS RESTRICTIVE FOR ALL TO PUBLIC
     USING (
         (SELECT public.epigraph_bypass())

@@ -98,14 +98,25 @@ What EpiScience holds on its side of each:
 - **`protocols.supersedes`** is not a foreign key any more, so that a protocol
   can go with its workflow while a later version stays. The later version keeps
   the id it names, which its content hash covers. Triggers hold the rest: a
-  version is written only over a protocol that exists, and a superseded protocol
-  is deleted only with its workflow (or in one statement with its versions).
+  version is written only over a protocol that exists, a superseded protocol is
+  deleted only with its workflow (or in one statement with its versions), a
+  protocol's id never changes, and an id that a version still names is not given
+  to another protocol, whoever writes it. These read what is committed now, so a
+  protocol is written, and deleted by itself, only in a READ COMMITTED
+  transaction.
 - **`run_samples`** takes its sample's pair and follows it. A run whose
   hypothesis is a `group` claim takes only `group` samples of that claim's
   group; the links of a run whose hypothesis the reader cannot read are hidden;
   a run without a hypothesis takes no samples and shows none.
 
-No route or tool writes either link yet.
+`episcience-migrate verify` refuses while one of these guards is disabled or a
+key does not cascade. `docs/runbooks/5056-check.sql` asks before the migration
+for all it needs, kernel migration 426 included, which gives a run its own row
+security.
+
+No route or tool writes either link yet. The route that will write
+`workflow_id` locks the workflow before the predecessor, the order a workflow's
+delete takes them in.
 
 **Rust contract** (compile-time, versioned by the kernel pin, see
 `docs/kernel-pin.md`): `ScopedPool::{connect_with_options, begin_as, read_as,
@@ -305,6 +316,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
 | `episcience_propagate_run_sample_tenancy` | 5056 | (trigger) | a sample's run links follow the sample's pair; refuses to make a sample public while it is linked to a run whose hypothesis is not |
+| `episcience_protocol_id_unused` | 5056 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
 | `episcience_protocol_predecessor_kept` | 5056 | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
 | `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |

@@ -61,7 +61,8 @@
 #   5056: the two kernel keys without their cascade, `supersedes` a foreign key
 #   again, each guard, pin and policy of `protocols.workflow_id` and
 #   `run_samples`, both halves of each pair rule, the locks, the predecessor
-#   rule's three clauses, and the propagation with its refusal.
+#   rule's three clauses, the id rules, the isolation rule of both, and the
+#   propagation with its refusal.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -85,6 +86,8 @@ SKIPS="--skip the_5035_undo_script_reverts_and_5035_reapplies --skip the_rollbac
 SKIPS="$SKIPS --skip the_coverage_predicate_names_each_drift --skip the_owner_scope_predicate_names_each_drift"
 SKIPS="$SKIPS --skip the_policy_shape_predicate_names_each_drift --skip the_privilege_predicate_names_each_drift"
 SKIPS="$SKIPS --skip verify_refuses_each_catalog_drift_and_names_it --skip verify_refuses_each_policy_or_guard_drift_and_names_it"
+# Likewise for 5056: its undo and redo compare the whole catalog.
+SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_database_upgrades_to_v3_and_goes_back"
 
 # name | SQL applied to the clone (one line).
 MUTANTS=$(cat <<'EOF'
@@ -285,6 +288,14 @@ the lock helper does not know workflows|DO $m$ DECLARE d text; m text; BEGIN SEL
 the predecessor rule refuses a workflow's delete|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, 'g.workflow_id IS NULL', 'true'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the predecessor rule skips protocols of a workflow|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, 'OR EXISTS (SELECT 1 FROM workflows w WHERE w.id = g.workflow_id)', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 the predecessor rule reads as the caller|ALTER FUNCTION public.episcience_protocol_predecessor_kept() SECURITY INVOKER; GRANT EXECUTE ON FUNCTION public.episcience_protocol_predecessor_kept() TO PUBLIC;
+the predecessor rule holds in a stale snapshot|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, '''repeatable read''', '''x'''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the predecessor rule holds in a serializable snapshot|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_predecessor_kept()'::regprocedure) INTO d; m := replace(d, '''serializable''', '''x'''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a gone protocol's id is given to another|DROP TRIGGER tenancy_80_id_unused ON public.protocols;
+the id rule reads as the caller|ALTER FUNCTION public.episcience_protocol_id_unused() SECURITY INVOKER; GRANT EXECUTE ON FUNCTION public.episcience_protocol_id_unused() TO PUBLIC;
+the id rule refuses versions written in one statement|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_id_unused()'::regprocedure) INTO d; m := replace(d, 'WHERE f.id = x.id', 'WHERE false'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the id rule holds in a stale snapshot|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_id_unused()'::regprocedure) INTO d; m := replace(d, '''repeatable read''', '''x'''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the id rule holds in a serializable snapshot|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_protocol_id_unused()'::regprocedure) INTO d; m := replace(d, '''serializable''', '''x'''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol changes its id|DROP TRIGGER tenancy_12_id_fixed ON public.protocols;
 no guard on a link's run|DROP TRIGGER tenancy_20_run_guard ON public.run_samples;
 a link keeps the pair it declares|DROP TRIGGER tenancy_10_inherit ON public.run_samples;
 a session moves a link|DROP TRIGGER tenancy_12_parent_pinned ON public.run_samples;

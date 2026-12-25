@@ -59,8 +59,12 @@ DROP FUNCTION public.episcience_run_sample_guard();
 
 DROP TRIGGER tenancy_20_predecessor_exists ON public.protocols;
 DROP TRIGGER tenancy_80_predecessor_kept ON public.protocols;
+DROP TRIGGER tenancy_80_id_unused ON public.protocols;
+DROP TRIGGER tenancy_12_id_fixed ON public.protocols;
 DROP FUNCTION public.episcience_protocol_predecessor_exists();
 DROP FUNCTION public.episcience_protocol_predecessor_kept();
+DROP FUNCTION public.episcience_protocol_id_unused();
+DROP FUNCTION public.episcience_protocol_id_fixed();
 ALTER TABLE public.protocols
     ADD CONSTRAINT protocols_supersedes_fkey FOREIGN KEY (supersedes) REFERENCES public.protocols(id);
 
@@ -97,7 +101,7 @@ BEGIN
     END IF;
 END $fn$;
 
--- The body of 5033.
+-- The body of 5054.
 CREATE OR REPLACE FUNCTION public.episcience_assert_kernel_contract(p_version integer)
 RETURNS void
 LANGUAGE plpgsql

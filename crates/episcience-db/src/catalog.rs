@@ -33,6 +33,8 @@
 //!   enabled statement-level principal guard of 5036.
 //! - [`signature_hash_guard_findings`]: countersignatures carries 5038's
 //!   enabled, row-level, INVOKER insert-time signature-hash guard.
+//! - [`kernel_link_findings`]: the triggers of 5056 are enabled, and its keys
+//!   cascade.
 //!
 //! Every query is schema-qualified: the migrator's session runs with
 //! `search_path = episcience_meta`. The reads need a session that row
@@ -58,7 +60,7 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 19] = [
+pub const DEFINERS: [Definer; 20] = [
     Definer {
         signature: "episcience_lock_readable(text,uuid)",
         execute: Some("episcience_rw"),
@@ -91,6 +93,11 @@ pub const DEFINERS: [Definer; 19] = [
     },
     Definer {
         signature: "episcience_propagate_run_sample_tenancy()",
+        execute: None,
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_protocol_id_unused()",
         execute: None,
         lock_timeout: None,
     },
@@ -160,11 +167,12 @@ pub const DEFINERS: [Definer; 19] = [
 /// only from an AFTER ... FOR EACH STATEMENT trigger: a synthesis' or sample's
 /// pair to its children (5035), a blob's pair to its claim links (5045), a
 /// sample's pair to its run links, and the refusal to delete a superseded
-/// protocol without its workflow (5056).
-pub const STATEMENT_DEFINERS: [&str; 4] = [
+/// protocol without its workflow or to give its id to another (5056).
+pub const STATEMENT_DEFINERS: [&str; 5] = [
     "episcience_propagate_parent_tenancy",
     "episcience_propagate_blob_tenancy",
     "episcience_propagate_run_sample_tenancy",
+    "episcience_protocol_id_unused",
     "episcience_protocol_predecessor_kept",
 ];
 
@@ -879,6 +887,130 @@ pub async fn signature_hash_guard_findings(
     })
 }
 
+/// The triggers 5056 adds, as (table, trigger, function): what a foreign key or
+/// a stored pair would otherwise leave open while one is disabled.
+pub const KERNEL_LINK_TRIGGERS: [(&str, &str, &str); 13] = [
+    (
+        "protocols",
+        "tenancy_12_id_fixed",
+        "episcience_protocol_id_fixed",
+    ),
+    (
+        "protocols",
+        "tenancy_12_workflow_pinned",
+        "episcience_parent_pinned",
+    ),
+    (
+        "protocols",
+        "tenancy_20_predecessor_exists",
+        "episcience_protocol_predecessor_exists",
+    ),
+    (
+        "protocols",
+        "tenancy_20_workflow_guard",
+        "episcience_protocol_workflow_guard",
+    ),
+    (
+        "protocols",
+        "tenancy_20_workflow_guard_update",
+        "episcience_protocol_workflow_guard",
+    ),
+    (
+        "protocols",
+        "tenancy_80_id_unused",
+        "episcience_protocol_id_unused",
+    ),
+    (
+        "protocols",
+        "tenancy_80_predecessor_kept",
+        "episcience_protocol_predecessor_kept",
+    ),
+    (
+        "run_samples",
+        "tenancy_10_inherit",
+        "episcience_inherit_from_sample",
+    ),
+    (
+        "run_samples",
+        "tenancy_12_parent_pinned",
+        "episcience_parent_pinned",
+    ),
+    (
+        "run_samples",
+        "tenancy_20_run_guard",
+        "episcience_run_sample_guard",
+    ),
+    (
+        "run_samples",
+        "tenancy_30_derived_pinned",
+        "episcience_derived_pinned",
+    ),
+    (
+        "run_samples",
+        "tenancy_30_owner_immutable",
+        "episcience_owner_immutable",
+    ),
+    (
+        "samples",
+        "tenancy_91_propagate_runs",
+        "episcience_propagate_run_sample_tenancy",
+    ),
+];
+
+/// The keys 5056 adds, as (table, column, referenced table). Each cascades.
+pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
+    ("protocols", "workflow_id", "workflows"),
+    ("run_samples", "owner_group_id", "groups"),
+    ("run_samples", "run_id", "experiments"),
+    ("run_samples", "sample_id", "samples"),
+];
+
+/// The guards and keys of 5056: every trigger enabled and running its function,
+/// every key validated and ON DELETE CASCADE.
+pub async fn kernel_link_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    let mut out = Vec::new();
+    for (table, trigger, function) in KERNEL_LINK_TRIGGERS {
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+               JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
+              WHERE t.tgrelid = pg_catalog.to_regclass('public.' || $1) AND t.tgname = $2 \
+                AND NOT t.tgisinternal AND t.tgenabled = 'O' AND p.proname = $3 \
+                AND p.pronamespace = 'public'::pg_catalog.regnamespace)",
+        )
+        .bind(table)
+        .bind(trigger)
+        .bind(function)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !ok {
+            out.push(format!("guards: {table} lacks the enabled {trigger}"));
+        }
+    }
+    for (table, column, parent) in KERNEL_LINK_KEYS {
+        // A key's own triggers can be disabled too.
+        let ok: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint k \
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = k.conrelid AND k.conkey = ARRAY[a.attnum] \
+              WHERE k.contype = 'f' AND k.convalidated AND k.confdeltype = 'c' \
+                AND k.conrelid = pg_catalog.to_regclass('public.' || $1) AND a.attname = $2 \
+                AND k.confrelid = pg_catalog.to_regclass('public.' || $3) \
+                AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
+                                 WHERE t.tgconstraint = k.oid AND t.tgenabled <> 'O'))",
+        )
+        .bind(table)
+        .bind(column)
+        .bind(parent)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !ok {
+            out.push(format!(
+                "keys: {table}.{column} lacks its cascading foreign key to {parent}"
+            ));
+        }
+    }
+    Ok(out)
+}
+
 /// Every check above, in order.
 pub async fn findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let mut out = definer_findings(conn).await?;
@@ -888,6 +1020,7 @@ pub async fn findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
     out.extend(policy_findings(conn).await?);
     out.extend(principal_guard_findings(conn).await?);
     out.extend(signature_hash_guard_findings(conn).await?);
+    out.extend(kernel_link_findings(conn).await?);
     Ok(out)
 }
 

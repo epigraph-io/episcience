@@ -36,6 +36,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
             "episcience_propagate_blob_tenancy",
             "episcience_propagate_parent_tenancy",
             "episcience_propagate_run_sample_tenancy",
+            "episcience_protocol_id_unused",
             "episcience_protocol_predecessor_kept",
             "episcience_queue_claim",
             "episcience_queue_defer",
