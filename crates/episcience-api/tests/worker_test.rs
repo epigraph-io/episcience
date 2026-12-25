@@ -4842,6 +4842,60 @@ async fn a_refused_failure_event_does_not_hold_back_the_next() {
     assert_eq!(marked(a).await, Vec::<Uuid>::new());
 }
 
+/// The retry call fails for a reason that is not "the attempts are used": the
+/// job is not ended for it. It stays under its claim, nothing is said about the
+/// synthesis, and once the lease is out it runs again and completes, or, if
+/// that was its last attempt, the claim ends it with one event. Kills: every
+/// failure of the call read as the end of the attempts.
+#[tokio::test]
+async fn a_retry_call_that_fails_does_not_end_the_job() {
+    for (code, attempts) in [("42P01", 3), ("42703", 3), ("0A000", 3), ("42703", 1)] {
+        let what = format!("{code}, {attempts} attempts");
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = $2 WHERE id = $1")
+            .bind(s)
+            .bind(attempts)
+            .execute(a)
+            .await
+            .unwrap();
+        sqlx::raw_sql(&format!(
+            "ALTER FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text)
+                 RENAME TO fixture_retry;
+             CREATE FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text)
+                 RETURNS void LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'fixture' USING ERRCODE = '{code}'; END $$;
+             GRANT EXECUTE ON FUNCTION
+                 public.episcience_queue_retry(uuid, uuid, interval, text) TO PUBLIC;"
+        ))
+        .execute(a)
+        .await
+        .expect("plant");
+        next_call_fails(a, READABLE_TEAMS, "40001").await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+
+        let e = w.run_once().await.expect_err("the call's own error");
+        let got = e.as_database_error().and_then(|d| d.code());
+        assert_eq!(got.as_deref(), Some(code), "{what}");
+        let (state, _, used, _) = job(a, s).await;
+        assert_eq!((state.as_str(), used), ("running", 1), "{what}");
+        assert_eq!(told(a, s).await, ("pending".into(), None, vec![]), "{what}");
+
+        run_out_lease(a, s).await;
+        let next = w.run_once().await.unwrap();
+        if attempts > 1 {
+            assert_eq!(next, JobOutcome::Completed(s), "{what}");
+        } else {
+            assert_eq!(next, JobOutcome::Idle, "{what}");
+            let (row, _, announced) = told(a, s).await;
+            assert_eq!(row, "failed", "{what}");
+            assert_eq!(announced, ["synthesis.failed"], "{what}");
+        }
+    }
+}
+
 /// Always answers with the same summary.
 struct CitesLlm(&'static str);
 

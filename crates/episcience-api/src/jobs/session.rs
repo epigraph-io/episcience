@@ -286,9 +286,10 @@ mod tests {
     use super::*;
 
     /// The transient classes retry; an answer does not. Kills: widening the
-    /// transient set to every database error (a missing relation or a
-    /// permission refusal would then be retried until the attempts run out
-    /// instead of failing closed), and narrowing it to transport errors only.
+    /// transient set to every database error (a permission refusal would then
+    /// be retried until the attempts run out instead of failing closed; a
+    /// missing relation is [`is_schema_change`]'s), and narrowing it to
+    /// transport errors only.
     #[test]
     fn transient_sqlstates_and_errors_are_told_from_answers() {
         for code in [

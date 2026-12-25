@@ -22,9 +22,9 @@
 //!    unresolvable → `failed: authority: …`; any operator link →
 //!    `failed: principal_operated` (kernel parity: the kernel refuses that
 //!    principal's tokens); no writable group → `failed: authority: …`. Nothing
-//!    is written for a refused job. A TRANSIENT database failure of these
-//!    checks (connection, pool, lock timeout) is not a refusal: the job goes
-//!    back to the queue;
+//!    is written for a refused job. A database failure of these checks that
+//!    may pass (connection, pool, lock timeout, a schema being changed) is not
+//!    a refusal: the job goes back to the queue;
 //! 4. run every stage stamped as that principal
 //!    ([`SynthesisJobHandler::run`] on a [`StageSession::Owner`]); a stage
 //!    refused for authority ends the job `failed: authority: …` and is never
@@ -120,6 +120,14 @@ const CLAIM_LOST: &str = "QC001";
 
 fn is_claim_lost(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some(CLAIM_LOST))
+}
+
+/// The SQLSTATE the retry definer raises when the job has used its attempts
+/// (5047).
+const ATTEMPTS_USED: &str = "55000";
+
+fn is_attempts_used(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some(ATTEMPTS_USED))
 }
 
 /// The failure reason for an expired job (5047's finish definer knows it).
@@ -524,10 +532,11 @@ impl Worker {
     }
 
     /// Send a job back to the queue (a transient failure), or finish it
-    /// `failed` when the retry definer refuses (the job used its attempts).
-    /// A retry call that still fails transiently after its tries is returned
-    /// as an error (logged by the loop; the job runs again once its lease is
-    /// out).
+    /// `failed` when the retry definer says the job used its attempts
+    /// ([`ATTEMPTS_USED`]). Any other failure of the call says nothing about
+    /// the attempts and is returned as an error (logged by the loop): once the
+    /// lease is out the claim definer hands the job out again, or ends it if
+    /// this was its last attempt.
     async fn retry_or_fail(
         &self,
         job: &ClaimedJob,
@@ -555,11 +564,9 @@ impl Worker {
                     reason,
                 })
             }
-            Err(e) if is_transient_sqlx(&e) || is_claim_lost(&e) => Err(e),
-            // Still this worker's claim (a lost one returned above), and the
-            // definer refuses a job that has used its attempts: finish
-            // it failed, and its synthesis if the attempt left it waiting.
-            Err(_) => {
+            // Still this worker's claim, and no attempt is left: finish the
+            // job failed, and its synthesis if the attempt left it waiting.
+            Err(e) if is_attempts_used(&e) => {
                 let workflow = job.payload["workflow_run_id"].as_str();
                 self.handler
                     .no_attempt_follows(
@@ -571,6 +578,10 @@ impl Worker {
                     )
                     .await;
                 self.failed(job, reason).await
+            }
+            Err(e) => {
+                tracing::warn!(job = %job.job_id, %reason, "the job was not put back; its claim runs out instead");
+                Err(e)
             }
         }
     }
@@ -681,9 +692,10 @@ impl Worker {
     /// while the model is unavailable ([`ModelPause`]).
     ///
     /// # Errors
-    /// A database failure on a queue definer (the claim, or a finish or retry
-    /// that still fails transiently after [`QUEUE_CALL_TRIES`] tries); the
-    /// job is claimed again once its lease is out.
+    /// A database failure on a queue definer (the claim, or a finish, retry
+    /// or defer that did not go through; a transient failure is tried
+    /// [`QUEUE_CALL_TRIES`] times first). A claimed job is claimed again once
+    /// its lease is out.
     pub async fn run_once(&self) -> Result<JobOutcome, sqlx::Error> {
         if self.model_pause.active() {
             return Ok(JobOutcome::Paused);
