@@ -755,8 +755,9 @@ where
     /// leaked tool-call markup, with this variant; those are retried too,
     /// which is bounded by the same budgets and has no side effects (the CLI
     /// runs with no tools). If the final attempt is malformed, it is returned
-    /// as [`SynthesisError::Llm`]. The retry log line carries the parse error
-    /// and the message length only, never the model's text.
+    /// as [`SynthesisError::Llm`] with a fixed text and the message length
+    /// ([`malformed_error`]). The retry log line carries the parse error and the
+    /// message length. Neither holds the model's text.
     ///
     /// Returns [`SynthesisError::CostBudgetExceeded`] if the next call would
     /// exceed `self.cost_budget`. Returns [`SynthesisError::Refused`] for a
@@ -825,10 +826,11 @@ where
                         message_len,
                         "LLM returned malformed JSON; retrying"
                     );
-                    last_err = Some(SynthesisError::Llm(
-                        epigraph_interfaces::LlmError::MalformedResponse { message }.to_string(),
-                    ));
+                    last_err = Some(malformed_error(&message));
                     continue;
+                }
+                Err(epigraph_interfaces::LlmError::MalformedResponse { message }) => {
+                    return Err(malformed_error(&message))
                 }
                 Err(epigraph_interfaces::LlmError::Refusal { message }) => {
                     return Err(SynthesisError::Refused(message))
@@ -1338,14 +1340,25 @@ fn compose_prompt(
     )
 }
 
+/// The error of a call whose last answer was not usable JSON. The provider's
+/// message can hold the whole answer, and this error is logged where the run
+/// ends, so it says only how long the message was.
+fn malformed_error(message: &str) -> SynthesisError {
+    SynthesisError::Llm(format!(
+        "LLM returned malformed JSON (a message of {} bytes)",
+        message.len()
+    ))
+}
+
 /// What the per-retry `warn!` in [`SynthesisPipeline::call_llm_with_retry`]
 /// may log about a malformed LLM response: the provider's message up to
-/// `". Raw: "` (the parse error, without the model's text), capped at 200
+/// `". Raw"` (the parse error, without the model's text: the providers write
+/// `". Raw: "` or `". Raw text: "` before it), capped at 200
 /// chars on a char boundary, plus the full message length. The model's text
 /// can quote group-visibility claim content, and a retry that then succeeds
 /// must not leave it in the journal.
 fn malformed_log_summary(message: &str) -> (&str, usize) {
-    const RAW_MARKER: &str = ". Raw: ";
+    const RAW_MARKER: &str = ". Raw";
     const MAX_CHARS: usize = 200;
     let head = message.find(RAW_MARKER).map_or(message, |i| &message[..i]);
     let end = head
@@ -2111,6 +2124,10 @@ mod tests {
         );
         assert!(!summary.contains("group-only"));
         assert_eq!(len, message.len());
+        assert_eq!(
+            malformed_log_summary("not JSON: expected value. Raw text: group-only").0,
+            "not JSON: expected value"
+        );
 
         // Another provider's message without the marker is capped at 200
         // chars on a char boundary (multi-byte text must not panic).

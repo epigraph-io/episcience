@@ -4921,6 +4921,59 @@ async fn every_waiting_failure_event_is_published_however_many() {
     }
 }
 
+/// Answers every call with text that is not JSON, reported as the CLI provider
+/// reports it: the parse error, then the whole answer.
+struct ProseLlm;
+
+const PROSE: &str = "claude -p `result` is not JSON: expected value. Raw: PLANTED claim text";
+
+#[async_trait]
+impl LlmProvider for ProseLlm {
+    fn name(&self) -> &str {
+        "prose"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "prose"
+    }
+    async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+        Err(LlmError::MalformedResponse {
+            message: PROSE.into(),
+        })
+    }
+}
+
+/// A run that ends because the model's answers are not JSON logs that and the
+/// length of the last one, never the answer. Kills: the provider's message in
+/// the error the run ends with.
+#[tokio::test]
+async fn a_run_that_ends_on_a_malformed_answer_does_not_log_it() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(ProseLlm)).await;
+    let log = LogCapture::default();
+    let _guard = log.install();
+    let ran = w.run_once().await.unwrap();
+    assert!(matches!(ran, JobOutcome::Failed { job, .. } if job == s));
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let end = logged
+        .lines()
+        .find(|l| l.contains("synthesis stage failed"))
+        .expect("the end is logged");
+    let length = format!("malformed JSON (a message of {} bytes)", PROSE.len());
+    assert!(end.contains(&length), "{end}");
+    assert!(!logged.contains("PLANTED"), "{logged}");
+}
+
 /// A run whose failure event cannot be written yet leaves the failure to the
 /// queue, which ends the synthesis with the job; the event is published once,
 /// after the database is ready again. The job keeps the run's reason. An event
