@@ -127,7 +127,7 @@ Expected (illustrative — exact set depends on cluster contents):
 | Symptom | Interpretation |
 | --- | --- |
 | Row stuck at `pending` for >10s | Worker not running. The synthesis-job runner is spawned by the API server itself; check the server logs and restart. |
-| Row reaches `verifying` then `failed` (not `rejected`) | The Stage 6 call itself errored (DB read failure, LLM timeout during a stricter skill's verifier). Inspect `failure_reason` on the row. |
+| Row reaches `verifying` then `failed` (not `rejected`) | The Stage 6 call itself errored (DB read failure, LLM timeout during a stricter skill's verifier). Inspect `failure_reason` on the row; the full error is in the worker's log. |
 | `verifier_attempts = 1` but `status = 'rejected'` and no child row | Refinement was at the ceiling immediately (refinement_temperature `depth_delta` already 3) — possible only if the row was manually constructed. Default-submit rows always start at depth_delta 0. |
 | `novelty_score` is `NULL` on a `complete` row | Novelty backend failed (e.g. embedder unavailable). Concept §9 documents this is non-fatal; the row still completes. |
 

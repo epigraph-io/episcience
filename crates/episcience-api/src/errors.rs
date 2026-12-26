@@ -139,22 +139,11 @@ fn from_insufficient_privilege(d: &dyn sqlx::error::DatabaseError) -> ApiError {
     ApiError::Forbidden(TENANCY_REFUSED.to_string())
 }
 
-/// Whether SQLSTATE `code` says the statement met a schema being changed: a
-/// relation, column or function it names is not there (`42P01`, `42703`,
-/// `42883`), or its cached plan no longer fits (`0A000`). A migration of the
-/// kernel or of EpiScience that runs beside the server causes these.
-fn is_schema_change(code: &str) -> bool {
-    matches!(code, "42P01" | "42703" | "42883" | "0A000")
-}
-
 /// A database error that is not the caller's: [`TRY_AGAIN`] when the same
 /// request may succeed later (a transient failure, or a schema that is being
 /// changed), otherwise `Internal`.
 fn from_database_failure(source: &sqlx::Error, detail: String) -> ApiError {
-    let retryable = crate::jobs::session::is_transient_sqlx(source)
-        || matches!(source, sqlx::Error::Database(d)
-            if d.code().is_some_and(|c| is_schema_change(&c)));
-    if retryable {
+    if crate::jobs::session::is_retryable_sqlx(source) {
         tracing::error!(%detail, "the database could not serve a request");
         ApiError::ServiceUnavailable(TRY_AGAIN.to_string())
     } else {

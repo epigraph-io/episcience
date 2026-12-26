@@ -1606,7 +1606,7 @@ async fn an_operated_principal_is_failed_unrun() {
 
 /// Parity on the WORKLIST: a principal that gained an operator link after its
 /// synthesis completed still holds its live admin membership, so the
-/// worklist definer (which filters on membership only) OFFERS both of its
+/// worklist definer (which filters on live membership only) OFFERS both of its
 /// items: a public synthesis with pending outbox rows (`stage6_pending`) that
 /// is also due a recheck (`staleness_check`). The worker refuses to act as
 /// that principal for either: no kernel edge is written, the recheck does not
@@ -1684,6 +1684,59 @@ async fn an_operated_principal_gets_nothing_done_from_the_worklist() {
             .await
             .unwrap();
     assert!(!checked, "the recheck did not run as an operated principal");
+}
+
+/// A principal that writes the owner group through a role assignment, with no
+/// membership row, gets its worklist items done: its completed group synthesis
+/// is rechecked. Once the assignment ends the item is no longer offered (it is
+/// not counted as skipped either). Kills: a worklist that reads the stored
+/// membership rows.
+#[tokio::test]
+async fn a_member_through_a_role_gets_its_synthesis_rechecked() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let owner = support::principal(a, "owner").await;
+    let holder = support::principal(a, "holder").await;
+    assert!(support::human_operator(a, &holder).await);
+    let team = support::team_group(a, &owner, &[]).await;
+    sqlx::query(
+        "SELECT public.epigraph_define_group_role('role:worklist-writer', 'fixture', $1, \
+                                                  'writer', 'holder_only', 'fixture')",
+    )
+    .bind(team)
+    .execute(a)
+    .await
+    .expect("define the role");
+    let assignment: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_grant_role('role:worklist-writer', $1, NULL, \
+                                           NULL, NULL, 'fixture', NULL)",
+    )
+    .bind(holder.agent)
+    .fetch_one(a)
+    .await
+    .expect("assign the role");
+    let s = enqueue(a, holder.agent, holder.agent, team, Visibility::Group).await;
+    let w = worker(&db, valid_llm(&db, s)).await;
+    assert_eq!(w.run_once().await.expect("run"), JobOutcome::Completed(s));
+    let due = || async {
+        sqlx::query("UPDATE syntheses SET staleness_checked_at = NULL WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .expect("make the recheck due");
+    };
+    due().await;
+    let r = w.run_worklist(50).await.expect("worklist");
+    assert_eq!((r.rechecked, r.skipped), (1, 0), "{r:?}");
+
+    sqlx::query("SELECT public.epigraph_end_role_assignment($1, 'fixture', NULL)")
+        .bind(assignment)
+        .execute(a)
+        .await
+        .expect("end the assignment");
+    due().await;
+    let r = w.run_worklist(50).await.expect("worklist");
+    assert_eq!((r.rechecked, r.skipped), (0, 0), "{r:?}");
 }
 
 /// Stage 6 REPLACES the planned outbox on a retry, on the worker's stamped
@@ -2206,10 +2259,12 @@ async fn a_closed_resolve_pool_is_transient_not_an_authority_refusal() {
 /// (never a new job row) until `max_attempts`, then ends `failed`. Kills:
 /// finishing on the first transient failure, and retrying forever. The
 /// synthesis is `pending`, unannounced, while a retry follows, and failed and
-/// announced ONCE by the last attempt. Kills: announcing every attempt, and a
-/// last attempt mistaken for one with a retry left.
+/// announced ONCE by the last attempt, with a fixed reason. Kills: announcing
+/// every attempt, a last attempt mistaken for one with a retry left, and the
+/// provider's own words in a stored or published reason.
 #[tokio::test]
 async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
+    use episcience_core::synthesis::errors::REASON_PROVIDER;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2235,11 +2290,13 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
         "{announced:?}"
     );
     assert_eq!(announced[0], "synthesis.failed");
-    assert!(reason.unwrap_or_default().contains("the model is down"));
+    assert_eq!(reason.as_deref(), Some(REASON_PROVIDER));
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 3, 1));
-    let err = err.unwrap_or_default();
-    assert!(err.contains("the model is down"), "{err}");
+    let of_the_job = format!("job processing failed: {REASON_PROVIDER}");
+    assert_eq!(err, Some(of_the_job));
+    let events = failures(a, s).await;
+    assert_eq!(events[0].1["failure_reason"], REASON_PROVIDER);
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
 }
 
@@ -2251,6 +2308,7 @@ async fn a_transient_failure_is_retried_until_the_attempts_run_out() {
 /// on to the next job, and a row left `failed` or `running`.
 #[tokio::test]
 async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
+    use episcience_core::synthesis::errors::REASON_LIMITED;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2266,13 +2324,13 @@ async fn a_usage_limit_keeps_the_jobs_queued_and_pauses_the_worker() {
     match w.run_once().await.unwrap() {
         JobOutcome::Deferred { job, reason } => {
             assert_eq!(job, first);
-            assert!(reason.contains("rate limited"), "{reason}");
+            assert_eq!(reason, REASON_LIMITED);
         }
         other => panic!("a usage limit must put the job back, got {other:?}"),
     }
     let (state, err, attempts, rows) = job(a, first).await;
     assert_eq!((state.as_str(), attempts, rows), ("queued", 0, 1));
-    assert!(err.unwrap_or_default().contains("rate limited"));
+    assert_eq!(err.as_deref(), Some(REASON_LIMITED));
     let wait: f64 = sqlx::query_scalar(
         "SELECT extract(epoch FROM scheduled_at - now())::float8 FROM synthesis_jobs WHERE id = $1",
     )
@@ -2360,14 +2418,16 @@ async fn an_attempt_cut_short_by_an_outage_is_charged_the_calls_it_was_served() 
 }
 
 /// A refused prompt ends the job at once: `failed` after ONE attempt and ONE
-/// model call, never back on the queue, with the refusal as the job's
-/// `last_error` and the synthesis row's `failure_reason`. A re-run would
+/// model call, never back on the queue, with the fact of the refusal, not the
+/// provider's message, as the job's `last_error` and the synthesis row's
+/// `failure_reason`. A re-run would
 /// re-send the same prompt, pay for it again and be refused again. (Contrast
 /// `a_transient_failure_is_retried_until_the_attempts_run_out`: a transport
 /// failure is still retried.) Kills: a refusal mapped to a retryable job
 /// error, and a worker that retries every handler failure but a bad payload.
 #[tokio::test]
 async fn a_refused_prompt_fails_the_job_without_a_retry() {
+    use episcience_core::synthesis::errors::REASON_REFUSED;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -2377,14 +2437,14 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     match w.run_once().await.unwrap() {
         JobOutcome::Failed { job, reason } => {
             assert_eq!(job, s);
-            assert!(reason.contains(REFUSAL), "{reason}");
+            assert!(reason.ends_with(REASON_REFUSED), "{reason}");
         }
         other => panic!("a refusal must fail the job, not retry it: got {other:?}"),
     }
     let (state, err, attempts, rows) = job(a, s).await;
     assert_eq!((state.as_str(), attempts, rows), ("failed", 1, 1));
     let err = err.unwrap_or_default();
-    assert!(err.contains(REFUSAL), "{err}");
+    assert!(err.ends_with(REASON_REFUSED), "{err}");
     assert_eq!(*llm.calls.lock().unwrap(), 1, "one model call, paid once");
     let (row_status, failure_reason): (String, Option<String>) =
         sqlx::query_as("SELECT status, failure_reason FROM syntheses WHERE id = $1")
@@ -2393,11 +2453,7 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
             .await
             .expect("synthesis row");
     assert_eq!(row_status, "failed");
-    let failure_reason = failure_reason.unwrap_or_default();
-    assert!(
-        failure_reason.contains(&format!("LLM refused the request: {REFUSAL}")),
-        "{failure_reason}"
-    );
+    assert_eq!(failure_reason.as_deref(), Some(REASON_REFUSED));
     assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
 }
@@ -2937,8 +2993,9 @@ async fn a_job_that_can_never_run_fails_before_any_model_call() {
 /// the kernel edge or the completion to the principal (write access that
 /// changed while the job ran; SQLSTATE 42501) or fails at the completion, or
 /// when the login itself may not insert edges (a missing grant: the same
-/// SQLSTATE, and not about the principal). The refusals are made real on this
-/// clone only. Kills: the database's own words in any of the three, a refusal
+/// SQLSTATE, and not about the principal). An edge that was not written has the
+/// same reason on its outbox row. The refusals are made real on this
+/// clone only. Kills: the database's own words in any of the four, a refusal
 /// recorded like any other failure (the SQLSTATE lost on either path), and a
 /// failure or a missing grant recorded as a refusal.
 #[tokio::test]
@@ -2997,6 +3054,20 @@ async fn a_publish_the_database_stops_records_a_fixed_reason() {
         .await
         .expect("one failed row and one event");
         assert_eq!([row, event], [reason, reason], "{stop}");
+        let edges: Vec<String> = sqlx::query_scalar(
+            "SELECT last_error FROM synthesis_provo_edges
+              WHERE synthesis_id = $1 AND last_error IS NOT NULL",
+        )
+        .bind(s)
+        .fetch_all(a)
+        .await
+        .unwrap();
+        let of_the_edge = if stop.contains("public.edges") {
+            vec![reason]
+        } else {
+            vec![]
+        };
+        assert_eq!(edges, of_the_edge, "{stop}");
     }
 }
 
@@ -3062,7 +3133,8 @@ impl EmbeddingService for NextResolveFails {
 }
 
 /// The principal a job's stages read as cannot be resolved, once, after the
-/// job has started. A transient failure is a database failure like any other:
+/// job has started. A transient failure, or one of a schema that is being
+/// changed (42703), is a database failure like any other:
 /// the job is retried and then completes, or, on its last attempt, the job,
 /// the synthesis and `synthesis.failed` get the fixed reason. Any other
 /// failure is an authority refusal: ended at once, attempts left or not.
@@ -3072,7 +3144,13 @@ impl EmbeddingService for NextResolveFails {
 #[tokio::test]
 async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reason() {
     use episcience_core::synthesis::errors::REASON_DATABASE;
-    for (code, attempts) in [("40001", 3), ("40001", 1), ("XX000", 3)] {
+    for (code, attempts) in [
+        ("40001", 3),
+        ("40001", 1),
+        ("42703", 3),
+        ("42703", 1),
+        ("XX000", 3),
+    ] {
         let what = format!("{code}, {attempts} attempts");
         let db = TestDb::fresh().await;
         let a = &db.admin;
@@ -3105,9 +3183,9 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
         let of_the_job = format!("job processing failed: {REASON_DATABASE}");
         let refused = "authority: the acting principal cannot be resolved".to_string();
         let (reason, ends) = match (code, attempts) {
-            ("40001", 3) => (of_the_job, false),
-            ("40001", _) => (of_the_job, true),
-            _ => (refused, true),
+            ("XX000", _) => (refused, true),
+            (_, 3) => (of_the_job, false),
+            _ => (of_the_job, true),
         };
         assert_eq!(last_error.as_deref(), Some(reason.as_str()), "{what}");
         if !ends {
@@ -3122,7 +3200,7 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
         assert_eq!(announced, ["synthesis.failed"], "{what}");
         let stored = stored.expect("a reason");
         assert!(!stored.contains("PLANTED"), "{what}: {stored}");
-        if code == "40001" {
+        if code != "XX000" {
             assert_eq!(stored, REASON_DATABASE, "{what}");
         }
         let events = failures(a, s).await;
@@ -3132,10 +3210,10 @@ async fn a_failure_to_resolve_the_owner_mid_job_keeps_its_class_and_a_fixed_reas
 }
 
 /// Either of the two checks before a job starts fails in the database: the
-/// principal's resolution, then the operator read. A transient failure puts the
-/// job back, with nothing said about the synthesis, and the next claim completes
-/// it; any other ends the job, and the synthesis and `synthesis.failed` with the
-/// queue's fixed reason. The job's reason names the check that failed and nothing
+/// principal's resolution, then the operator read. A transient failure, or one of
+/// a schema that is being changed (42703), puts the job back, with nothing said
+/// about the synthesis, and the next claim completes it; any other ends the job,
+/// and the synthesis and `synthesis.failed` with the queue's fixed reason. The job's reason names the check that failed and nothing
 /// else. Kills, for each check: the database's own words in its reason, and one
 /// class for the two failures.
 #[tokio::test]
@@ -3148,7 +3226,11 @@ async fn a_failed_authority_check_records_which_check_failed() {
         (READABLE_TEAMS, "the principal could not be resolved"),
         (OPERATOR, "the operator check could not run"),
     ] {
-        for (code, class) in [("40001", "transient"), ("XX000", "authority")] {
+        for (code, class) in [
+            ("40001", "transient"),
+            ("42703", "transient"),
+            ("XX000", "authority"),
+        ] {
             let db = TestDb::fresh().await;
             let a = &db.admin;
             let h1 = support::principal(a, "h1").await;
@@ -3454,6 +3536,7 @@ async fn a_panic_after_completion_announces_no_failure() {
 /// `pending`. Kills: ending the job alone.
 #[tokio::test]
 async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
+    use episcience_core::synthesis::errors::REASON_OUTAGE;
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let h1 = support::principal(a, "h1").await;
@@ -3471,12 +3554,12 @@ async fn a_refused_defer_on_the_last_attempt_fails_the_synthesis_too() {
         inner: valid_llm(&db, s),
     });
     match worker(&db, llm).await.run_once().await.unwrap() {
-        JobOutcome::Failed { reason, .. } => assert!(reason.contains("overloaded"), "{reason}"),
+        JobOutcome::Failed { reason, .. } => assert!(reason.contains(REASON_OUTAGE), "{reason}"),
         other => panic!("nothing can follow this attempt: got {other:?}"),
     }
     let (row, reason, announced) = told(a, s).await;
     assert_eq!(row, "failed");
-    assert!(reason.unwrap().contains("overloaded"));
+    assert_eq!(reason.as_deref(), Some(REASON_OUTAGE));
     assert_eq!(announced, vec!["synthesis.failed"]);
 }
 
@@ -4754,7 +4837,8 @@ async fn a_failure_is_announced_later_when_events_is_locked() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let ended = unannounced(&db, 3).await;
-    let w = deployed_worker(&db, Arc::new(DownLlm)).await;
+    let mut w = deployed_worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
 
     let mut lock = a.begin().await.unwrap();
     sqlx::query("LOCK TABLE events IN ACCESS EXCLUSIVE MODE")
@@ -4810,4 +4894,316 @@ async fn a_refused_failure_event_does_not_hold_back_the_next() {
     assert_eq!(failures(a, ended[0]).await.len(), 0, "refused");
     assert_eq!(failures(a, ended[1]).await.len(), 1, "the next one");
     assert_eq!(marked(a).await, Vec::<Uuid>::new());
+}
+
+/// Every `synthesis.failed` insert whose synthesis is not `spared` fails with
+/// SQLSTATE `code` on this clone, until [`events_written_again`].
+async fn events_fail(a: &PgPool, spared: Uuid, code: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION public.fixture_event() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN RAISE EXCEPTION 'fixture' USING ERRCODE = '{code}'; END $$;
+         CREATE TRIGGER fixture_event BEFORE INSERT ON events FOR EACH ROW
+             WHEN (NEW.payload ->> 'synthesis_id' <> '{spared}')
+             EXECUTE FUNCTION public.fixture_event();"
+    ))
+    .execute(a)
+    .await
+    .expect("plant");
+}
+
+async fn events_written_again(a: &PgPool) {
+    sqlx::raw_sql("DROP FUNCTION public.fixture_event() CASCADE")
+        .execute(a)
+        .await
+        .expect("unplant");
+}
+
+/// An event that meets a schema being changed ends the pass and keeps every
+/// mark, however many passes that takes; once the schema is there, each event is
+/// published exactly once. Kills: the mark cleared, and a pass that goes on
+/// after such a mark.
+#[tokio::test]
+async fn a_failure_event_waits_for_a_schema_change() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
+    for code in ["42P01", "42703", "42883", "0A000"] {
+        let ended = unannounced(&db, 3).await;
+        // The last one could be written: a pass that got to it would show.
+        events_fail(a, ended[2], code).await;
+        for _ in 0..3 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            assert_eq!(marked(a).await, ended, "{code}: every mark is kept");
+            assert_eq!(failures(a, ended[2]).await.len(), 0, "{code}: pass ended");
+        }
+        events_written_again(a).await;
+        for _ in 0..2 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            for s in &ended {
+                assert_eq!(failures(a, *s).await.len(), 1, "{code}: published once");
+            }
+        }
+        assert_eq!(marked(a).await, Vec::<Uuid>::new(), "{code}");
+    }
+}
+
+/// No event is lost when more failures wait than one pass announces: 50 go out
+/// in the first pass after the schema is there, the rest in the next, each once.
+/// Kills: a limit on the marks kept, and a pass with no limit.
+#[tokio::test]
+async fn every_waiting_failure_event_is_published_however_many() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 52).await;
+    events_fail(a, Uuid::nil(), "42703").await;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        assert_eq!(marked(a).await, ended, "every mark is kept");
+    }
+    events_written_again(a).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(marked(a).await, ended[50..], "one pass, oldest first");
+    for _ in 0..2 {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    }
+    for s in &ended {
+        assert_eq!(failures(a, *s).await.len(), 1, "published once");
+    }
+}
+
+/// Answers every call with text that is not JSON, reported as the CLI provider
+/// reports it: the parse error, then the whole answer.
+struct ProseLlm;
+
+const PROSE: &str = "claude -p `result` is not JSON: expected value. Raw: PLANTED claim text";
+
+#[async_trait]
+impl LlmProvider for ProseLlm {
+    fn name(&self) -> &str {
+        "prose"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "prose"
+    }
+    async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+        Err(LlmError::MalformedResponse {
+            message: PROSE.into(),
+        })
+    }
+}
+
+/// A run that ends because the model's answers are not JSON logs that and the
+/// length of the last one, never the answer. Kills: the provider's message in
+/// the error the run ends with.
+#[tokio::test]
+async fn a_run_that_ends_on_a_malformed_answer_does_not_log_it() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(ProseLlm)).await;
+    let log = LogCapture::default();
+    let _guard = log.install();
+    let ran = w.run_once().await.unwrap();
+    assert!(matches!(ran, JobOutcome::Failed { job, .. } if job == s));
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    let end = logged
+        .lines()
+        .find(|l| l.contains("synthesis stage failed"))
+        .expect("the end is logged");
+    let length = format!("malformed JSON (a message of {} bytes)", PROSE.len());
+    assert!(end.contains(&length), "{end}");
+    assert!(!logged.contains("PLANTED"), "{logged}");
+}
+
+/// A run whose failure event cannot be written yet leaves the failure to the
+/// queue, which ends the synthesis with the job; the event is published once,
+/// after the database is ready again. The job keeps the run's reason. An event
+/// the database refuses does not change how the run ends. Kills: the event
+/// dropped for a passing reason, and the failure taken back for a lasting one.
+#[tokio::test]
+async fn a_failed_runs_event_that_cannot_be_written_yet_is_published_later() {
+    use episcience_core::synthesis::errors::REASON_PROVIDER;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let mut w = worker(&db, Arc::new(DownLlm)).await;
+    w.announce_delay = Duration::ZERO;
+    let ended = "the job ended before the synthesis was finished";
+    for (code, kept) in [("40001", true), ("42703", true), ("23514", false)] {
+        let p = support::principal(a, "p").await;
+        let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        events_fail(a, Uuid::nil(), code).await;
+        let ran = w.run_once().await.unwrap();
+        assert!(matches!(ran, JobOutcome::Failed { job, .. } if job == s));
+        let (status, reason, _) = told(a, s).await;
+        assert_eq!(status, "failed", "{code}");
+        assert_eq!(reason.as_deref() == Some(ended), kept, "{code}: {reason:?}");
+        let last_error = job(a, s).await.1.expect("the run's reason");
+        assert!(last_error.contains(REASON_PROVIDER), "{code}: {last_error}");
+        assert_eq!(
+            marked(a).await,
+            if kept { vec![s] } else { vec![] },
+            "{code}"
+        );
+
+        events_written_again(a).await;
+        for _ in 0..2 {
+            assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+            assert_eq!(failures(a, s).await.len(), usize::from(kept), "{code}");
+        }
+        assert_eq!(marked(a).await, Vec::<Uuid>::new(), "{code}");
+    }
+}
+
+/// After a pass that failed, a worker and its clones announce nothing until the
+/// pause ends, so an error that lasts is logged once a pause, not at every
+/// claim; then they try again. Kills: no pause, a pause of one clone only, and a
+/// pause that does not end.
+#[tokio::test]
+async fn announcing_pauses_after_a_pass_that_failed() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let ended = unannounced(&db, 1).await;
+    events_fail(a, Uuid::nil(), "42703").await;
+    let log = LogCapture::default();
+    let _guard = log.install();
+    let warnings = || {
+        String::from_utf8_lossy(&log.0.lock().unwrap())
+            .matches("a failed synthesis was not announced")
+            .count()
+    };
+    let w = worker(&db, Arc::new(DownLlm)).await;
+    let clone = w.clone();
+    for w in [&w, &clone, &w] {
+        assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+        assert_eq!(warnings(), 1, "tried once");
+    }
+
+    let mut brief = worker(&db, Arc::new(DownLlm)).await;
+    brief.announce_delay = Duration::from_millis(200);
+    assert_eq!(brief.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(warnings(), 2);
+    events_written_again(a).await;
+    assert_eq!(w.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(marked(a).await, ended, "still paused");
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(brief.run_once().await.unwrap(), JobOutcome::Idle);
+    assert_eq!(failures(a, ended[0]).await.len(), 1, "after the pause");
+}
+
+/// The retry call fails for a reason that is not "the attempts are used": the
+/// job is not ended for it. It stays under its claim, nothing is said about the
+/// synthesis, and once the lease is out it runs again and completes, or, if
+/// that was its last attempt, the claim ends it with one event. Kills: every
+/// failure of the call read as the end of the attempts.
+#[tokio::test]
+async fn a_retry_call_that_fails_does_not_end_the_job() {
+    for (code, attempts) in [("42P01", 3), ("42703", 3), ("0A000", 3), ("42703", 1)] {
+        let what = format!("{code}, {attempts} attempts");
+        let db = TestDb::fresh().await;
+        let a = &db.admin;
+        let h1 = support::principal(a, "h1").await;
+        let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = $2 WHERE id = $1")
+            .bind(s)
+            .bind(attempts)
+            .execute(a)
+            .await
+            .unwrap();
+        sqlx::raw_sql(&format!(
+            "ALTER FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text)
+                 RENAME TO fixture_retry;
+             CREATE FUNCTION public.episcience_queue_retry(uuid, uuid, interval, text)
+                 RETURNS void LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE EXCEPTION 'fixture' USING ERRCODE = '{code}'; END $$;
+             GRANT EXECUTE ON FUNCTION
+                 public.episcience_queue_retry(uuid, uuid, interval, text) TO PUBLIC;"
+        ))
+        .execute(a)
+        .await
+        .expect("plant");
+        next_call_fails(a, READABLE_TEAMS, "40001").await;
+        let w = worker(&db, valid_llm(&db, s)).await;
+
+        let e = w.run_once().await.expect_err("the call's own error");
+        let got = e.as_database_error().and_then(|d| d.code());
+        assert_eq!(got.as_deref(), Some(code), "{what}");
+        let (state, _, used, _) = job(a, s).await;
+        assert_eq!((state.as_str(), used), ("running", 1), "{what}");
+        assert_eq!(told(a, s).await, ("pending".into(), None, vec![]), "{what}");
+
+        run_out_lease(a, s).await;
+        let next = w.run_once().await.unwrap();
+        if attempts > 1 {
+            assert_eq!(next, JobOutcome::Completed(s), "{what}");
+        } else {
+            assert_eq!(next, JobOutcome::Idle, "{what}");
+            let (row, _, announced) = told(a, s).await;
+            assert_eq!(row, "failed", "{what}");
+            assert_eq!(announced, ["synthesis.failed"], "{what}");
+        }
+    }
+}
+
+/// Always answers with the same summary.
+struct CitesLlm(&'static str);
+
+#[async_trait]
+impl LlmProvider for CitesLlm {
+    fn name(&self) -> &str {
+        "cites"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "cites"
+    }
+    async fn complete_json(&self, _: &str) -> Result<serde_json::Value, LlmError> {
+        Ok(serde_json::json!({"title": "t", "summary": self.0}))
+    }
+}
+
+/// A shortened id the model wrote, that is no member's, fails the synthesis with
+/// a fixed reason on its row, its job and its event. Kills: the model's token in
+/// any of them.
+#[tokio::test]
+async fn a_shortened_citation_is_recorded_with_a_fixed_reason() {
+    use episcience_core::synthesis::errors::REASON_CITATION;
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, Arc::new(CitesLlm("Seen in [1a2b3c4d]."))).await;
+    let of_the_job = format!("job processing failed: {REASON_CITATION}");
+    let failed = JobOutcome::Failed {
+        job: s,
+        reason: of_the_job.clone(),
+    };
+    assert_eq!(w.run_once().await.unwrap(), failed);
+    assert_eq!(job(a, s).await.1, Some(of_the_job));
+    assert_eq!(told(a, s).await.1.as_deref(), Some(REASON_CITATION));
+    let events = failures(a, s).await;
+    assert_eq!(events[0].1["failure_reason"], REASON_CITATION);
 }

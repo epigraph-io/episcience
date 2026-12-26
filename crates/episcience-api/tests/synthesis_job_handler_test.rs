@@ -471,7 +471,7 @@ async fn synthesis_handler_runs_all_stages_to_completion() {
 /// no stage writes and the model is never called.
 ///
 /// Kills: running the stages with a fallback viewer when resolution fails,
-/// and mapping the failure to a retryable error.
+/// and mapping a lasting failure to a retryable error.
 #[tokio::test]
 async fn handler_fails_closed_when_the_owner_cannot_be_resolved() {
     let db = testdb::TestDb::fresh().await;
@@ -502,12 +502,20 @@ async fn handler_fails_closed_when_the_owner_cannot_be_resolved() {
     );
     // An unknown principal resolves to an EMPTY viewer (public only), which
     // is not a failure. A resolution failure needs the membership read itself
-    // to fail, so this throwaway clone loses the table it reads (a
-    // deterministic error, not a transient one).
-    sqlx::query("ALTER TABLE public.group_memberships RENAME TO group_memberships_gone")
-        .execute(&pool)
-        .await
-        .expect("break membership reads on this clone");
+    // to fail, so on this throwaway clone the kernel function that makes it
+    // raises an error no retry can pass. (One that may pass, a schema being
+    // changed among them, is retried: `worker_test`.)
+    sqlx::raw_sql(
+        "ALTER FUNCTION public.epigraph_readable_teams(uuid) RENAME TO fixture_inner;
+         CREATE FUNCTION public.epigraph_readable_teams(p_agent uuid)
+             RETURNS TABLE (group_id uuid, via text) LANGUAGE plpgsql AS $$ BEGIN
+                 RAISE EXCEPTION 'fixture' USING ERRCODE = 'XX000';
+             END $$;
+         GRANT EXECUTE ON FUNCTION public.epigraph_readable_teams(uuid) TO PUBLIC",
+    )
+    .execute(&pool)
+    .await
+    .expect("break membership reads on this clone");
     let result = run_owned(&pool, &handler, &payload_value).await;
     match result {
         Err(RunError::Authority(m)) => assert!(m.contains("cannot be resolved"), "{m}"),

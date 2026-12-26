@@ -7,7 +7,8 @@
 //! Cast: H1, H2 (personal groups H1pg, H2pg).
 mod support;
 use support::{
-    principal, team_group, viewer_of, Principal, TestDb, APP_LOGIN, MAINT_LOGIN, WORKER_LOGIN,
+    human_operator, principal, team_group, viewer_of, Principal, TestDb, APP_LOGIN, MAINT_LOGIN,
+    WORKER_LOGIN,
 };
 
 use epigraph_core::TenancyDecl;
@@ -601,10 +602,18 @@ async fn the_5047_undo_puts_running_jobs_back() {
     admin_job(a, s, h1.agent, "queued", "-1 minute").await;
     let w = login_pool(&db, WORKER_LOGIN).await;
     assert_eq!(claim_next(&w).await.expect("claimed").0, s);
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5056 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5054-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5054 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5052-undo.sql"))
         .execute(a)
         .await
-        .expect("5052 is undone first");
+        .expect("5052 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5051-undo.sql"))
         .execute(a)
         .await
@@ -1174,6 +1183,163 @@ async fn the_worklist_never_starves_behind_principals_that_lost_write_authority(
         assert_eq!(rows, vec![(valid, admin.agent)], "{kind}");
         assert!(rows.iter().all(|(s, _)| !lost.contains(s)), "{kind}");
     }
+}
+
+/// A role of the kernel (`role:<random>`) that confers `member_role` in
+/// `group` on its holders; returns its key.
+async fn group_role(a: &PgPool, group: Uuid, member_role: &str) -> String {
+    let key = format!("role:t{}", Uuid::new_v4().simple());
+    sqlx::query(
+        "SELECT public.epigraph_define_group_role($1, 'fixture', $2, $3, 'holder_only', 'fixture')",
+    )
+    .bind(&key)
+    .bind(group)
+    .bind(member_role)
+    .execute(a)
+    .await
+    .expect("define the group role");
+    key
+}
+
+/// Assign `role` to `holder` from `from` to `to` (offsets from now; no end
+/// when `to` is `None`).
+async fn assign(a: &PgPool, role: &str, holder: Uuid, from: &str, to: Option<&str>) -> Uuid {
+    sqlx::query_scalar(
+        "SELECT public.epigraph_grant_role($1, $2, now() + $3::interval, now() + $4::interval, \
+                                           NULL, 'fixture', NULL)",
+    )
+    .bind(role)
+    .bind(holder)
+    .bind(from)
+    .bind(to)
+    .fetch_one(a)
+    .await
+    .expect("assign the role")
+}
+
+/// The worklist decides write authority by the kernel's LIVE memberships, the
+/// rule the worker's own session is resolved by. Team T is made by the
+/// kernel's verb and each principal below has one due synthesis in it:
+/// - T's admin (a membership row) and the holder of a writer role (no row at
+///   all) are listed, in both kinds;
+/// - the holder of a reader role, of an ended, an expired and a not yet
+///   started assignment, and a writer whose row is still stored but who is no
+///   longer a registered human, are not.
+///
+/// Each listed principal, and only those, can write T by `Viewer::resolve`.
+/// Ending the listed holder's assignment takes it off the list. Kills: reading
+/// `group_memberships` directly (misses the role holder, lists the lapsed
+/// row), the principal-bound read (the worker's session has no principal: an
+/// empty list), and the role filter dropped (lists the reader).
+#[tokio::test]
+async fn the_worklist_decides_by_the_kernels_live_memberships() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let mut cast = Vec::new();
+    for label in [
+        "admin", "writer", "reader", "ended", "expired", "future", "lapsed",
+    ] {
+        let p = principal(a, label).await;
+        assert!(human_operator(a, &p).await, "the pinned kernel registers");
+        cast.push(p);
+    }
+    let [admin, writer, reader, ended, expired, future, lapsed] = cast[..] else {
+        unreachable!()
+    };
+    let t: Uuid = sqlx::query_scalar(
+        "SELECT public.epigraph_create_team_group('live worklist team', $1, 'fixture')",
+    )
+    .bind(admin.agent)
+    .fetch_one(a)
+    .await
+    .expect("create the team");
+    sqlx::query("SELECT * FROM public.epigraph_team_group_add_member($1, $2, 'writer', 'fixture')")
+        .bind(t)
+        .bind(lapsed.agent)
+        .execute(a)
+        .await
+        .expect("add the member");
+    let writes = group_role(a, t, "writer").await;
+    let reads = group_role(a, t, "reader").await;
+    let live = assign(a, &writes, writer.agent, "0", None).await;
+    assign(a, &reads, reader.agent, "0", None).await;
+    let over = assign(a, &writes, ended.agent, "0", None).await;
+    assign(a, &writes, expired.agent, "0", Some("1 second")).await;
+    assign(a, &writes, future.agent, "1 hour", None).await;
+    let end = |id: Uuid| async move {
+        let ended: bool =
+            sqlx::query_scalar("SELECT public.epigraph_end_role_assignment($1, 'fixture', NULL)")
+                .bind(id)
+                .fetch_one(a)
+                .await
+                .expect("end the assignment");
+        assert!(ended);
+    };
+    end(over).await;
+    sqlx::query("UPDATE oauth_clients SET status = 'suspended' WHERE agent_id = $1")
+        .bind(lapsed.agent)
+        .execute(a)
+        .await
+        .expect("the lapsed member's human client is no longer active");
+    // The kernel refuses a back-dated assignment, so the short one runs out here.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT agent_id FROM group_memberships WHERE group_id = $1 AND revoked_at IS NULL",
+    )
+    .bind(t)
+    .fetch_all(a)
+    .await
+    .unwrap();
+    assert!(
+        rows.len() == 2 && rows.contains(&admin.agent) && rows.contains(&lapsed.agent),
+        "stored rows: the admin and the lapsed member only"
+    );
+
+    let mut due = std::collections::HashMap::new();
+    for p in &cast {
+        let s = admin_synthesis(a, admin.agent, "complete", "public", t, None).await;
+        admin_job(a, s, p.agent, "complete", "0").await;
+        sqlx::query(
+            "INSERT INTO synthesis_provo_edges (synthesis_id, predicate, target_kind, target_id) \
+             VALUES ($1, 'ATTRIBUTED_TO', 'agent', gen_random_uuid())",
+        )
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+        due.insert(p.agent, s);
+        let can_write = viewer_of(a, p.agent).await.writable_groups().contains(&t);
+        assert_eq!(
+            can_write,
+            [admin.agent, writer.agent].contains(&p.agent),
+            "the kernel's own answer"
+        );
+    }
+
+    let worker = login_pool(&db, WORKER_LOGIN).await;
+    let check = |want: Vec<Uuid>, when: &'static str| {
+        let mut want: Vec<(Uuid, Uuid)> = want.iter().map(|p| (due[p], *p)).collect();
+        want.sort();
+        let worker = worker.clone();
+        async move {
+            for kind in ["stage6_pending", "staleness_check"] {
+                let mut rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
+                    "SELECT synthesis_id, principal_id \
+                       FROM public.episcience_owner_worklist($1, 50)",
+                )
+                .bind(kind)
+                .fetch_all(&worker)
+                .await
+                .unwrap_or_else(|e| panic!("worklist {kind}: {e}"));
+                rows.sort();
+                assert_eq!(rows, want, "{kind}, {when}");
+            }
+        }
+    };
+    check(vec![admin.agent, writer.agent], "while the role is held").await;
+    end(live).await;
+    check(vec![admin.agent], "once the role is over").await;
 }
 
 // ─── The countersignature chain head ────────────────────────────────────────

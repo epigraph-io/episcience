@@ -1,11 +1,13 @@
-//! Tenancy contract v1: the EpiGraph kernel objects EpiScience depends on.
+//! Tenancy contract v3: the EpiGraph kernel objects EpiScience depends on.
 //!
 //! EpiScience sits on the kernel's schema and references a fixed, versioned
 //! set of kernel objects (roles, session functions, columns, grants). The set
 //! is documented in `docs/tenancy-contract.md` and asserted in three places:
 //!
-//! 1. migration 5033's inline check and `public.episcience_assert_kernel_contract(1)`,
-//!    which every later EpiScience migration calls first;
+//! 1. migration 5033's inline check (v1) and
+//!    `public.episcience_assert_kernel_contract(version)`, which every later
+//!    EpiScience migration calls first (v2 from migration 5054 on,
+//!    v3 from 5056 on);
 //! 2. [`probe`], which the server and the MCP binary run at boot and refuse to
 //!    start on;
 //! 3. the nightly canary, which runs both against kernel `main` HEAD.
@@ -27,7 +29,7 @@
 use sqlx::PgPool;
 
 /// The contract version this build of EpiScience requires.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// Items asserted only by the migration preamble (they read table rows).
 pub const PREAMBLE_ONLY: [(&str, &str); 3] = [
@@ -100,6 +102,11 @@ const FN_OK: &str = "SELECT coalesce(pg_catalog.pg_get_function_result(p) = $2 \
      AND pg_catalog.has_function_privilege('epigraph_app'::name, p::oid, 'EXECUTE'), false) \
      FROM (SELECT pg_catalog.to_regprocedure($1) AS p) s";
 
+/// Result type of one function and EXECUTE on it by a named role.
+const FN_ROLE_OK: &str = "SELECT coalesce(pg_catalog.pg_get_function_result(p) = $2 \
+     AND pg_catalog.has_function_privilege($3::name, p::oid, 'EXECUTE'), false) \
+     FROM (SELECT pg_catalog.to_regprocedure($1) AS p) s";
+
 const FN_EXEC_OK: &str = "SELECT coalesce(\
      pg_catalog.has_function_privilege('epigraph_app'::name, pg_catalog.to_regprocedure($1)::oid, 'EXECUTE'), \
      false)";
@@ -107,6 +114,14 @@ const FN_EXEC_OK: &str = "SELECT coalesce(\
 const COLUMN_EXISTS: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a \
      WHERE a.attrelid = pg_catalog.to_regclass($1) AND a.attname = $2 \
        AND a.attnum > 0 AND NOT a.attisdropped)";
+
+/// The column is a `uuid` with a unique index of its own (what a foreign key
+/// to it needs).
+const UNIQUE_UUID: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
+     JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0] \
+     WHERE i.indrelid = pg_catalog.to_regclass($1) AND i.indisunique AND i.indisvalid \
+       AND i.indimmediate AND i.indnkeyatts = 1 AND i.indpred IS NULL \
+       AND a.attname = $2 AND a.atttypid = 'pg_catalog.uuid'::pg_catalog.regtype)";
 
 const TABLE_PRIV: &str = "SELECT coalesce(\
      pg_catalog.has_table_privilege($1::name, pg_catalog.to_regclass($2)::oid, $3), false)";
@@ -271,6 +286,58 @@ fn checks() -> Vec<Check> {
         TABLE_PRIV,
         &["epigraph_app", "public.revoked_access_tokens", "SELECT"],
     ));
+    // C16 and C18 (contract v3, migration 5056): the workflow a protocol
+    // presents, and the run (a kernel experiment) a sample was used in. Every
+    // read of `protocols` and `run_samples` goes through them.
+    for (item, table, columns) in [
+        ("C16", "workflows", &["owner_group_id", "visibility"][..]),
+        ("C18", "experiments", &["hypothesis_id"][..]),
+    ] {
+        let qualified = format!("public.{table}");
+        v.push(check(
+            item,
+            format!("{qualified}.id as a unique uuid"),
+            UNIQUE_UUID,
+            &[&qualified, "id"],
+        ));
+        for col in columns {
+            v.push(check(
+                item,
+                format!("column {qualified}.{col}"),
+                COLUMN_EXISTS,
+                &[&qualified, col],
+            ));
+        }
+        for role in ["epigraph_app", "epigraph_maintenance"] {
+            v.push(check(
+                item,
+                format!("{role} SELECT on {qualified}"),
+                TABLE_PRIV,
+                &[role, &qualified, "SELECT"],
+            ));
+        }
+    }
+    v.push(check(
+        "C16",
+        "epigraph_maintenance UPDATE on public.workflows (the row lock)".into(),
+        TABLE_PRIV,
+        &["epigraph_maintenance", "public.workflows", "UPDATE"],
+    ));
+    // C20 (contract v2): the owner worklist, a maintenance-owned definer, asks
+    // the kernel which groups each job principal is a live member of. The
+    // principal-bound form (C12) answers only for the session's principal.
+    v.push(check(
+        "C20",
+        "public.epigraph_live_memberships_unbound(uuid) returning TABLE(group_id uuid, role text), \
+         EXECUTE-able by epigraph_maintenance (kernel migration 236)"
+            .into(),
+        FN_ROLE_OK,
+        &[
+            "public.epigraph_live_memberships_unbound(uuid)",
+            "TABLE(group_id uuid, role text)",
+            "epigraph_maintenance",
+        ],
+    ));
     v.push(check(
         "L1",
         "column public.syntheses.autonomy_level (the EpiScience legacy head)".into(),
@@ -284,7 +351,7 @@ fn checks() -> Vec<Check> {
         FN_EXISTS,
         &["public.episcience_assert_kernel_contract(integer)"],
     ));
-    // S2: C1-C15 check what the kernel grants `epigraph_app`; these check that
+    // S2: the C-items check what the kernel grants its own roles; these check that
     // the login this process connected as actually holds it. A missing
     // `GRANT epigraph_app TO <login>` (or a NOINHERIT membership) would
     // otherwise pass every item above and fail silently at run time
@@ -332,7 +399,7 @@ fn push_once(v: &mut Vec<&'static str>, item: &'static str) {
     }
 }
 
-/// Run the contract v1 catalog checks on `pool`.
+/// Run the contract's catalog checks on `pool`.
 ///
 /// # Errors
 /// [`ContractError::Failed`] listing every failed item (C1 alone when a kernel
@@ -545,11 +612,11 @@ pub async fn probe_schema(pool: &PgPool) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// Every contract item of v1 is either probed at boot or explicitly left
+    /// Every contract item is either probed at boot or explicitly left
     /// to the preamble, and no item is both. Kills: a check silently dropped
     /// from [`checks`] (its item would be neither probed nor listed skipped).
     #[test]
-    fn every_v1_item_is_probed_or_explicitly_skipped() {
+    fn every_item_is_probed_or_explicitly_skipped() {
         let mut probed: Vec<&str> = vec!["C1"];
         for c in checks() {
             if !probed.contains(&c.item) {
@@ -571,7 +638,7 @@ mod tests {
             all,
             vec![
                 "C1", "C2", "C3", "C4", "C5", "C6", "C7", "C8", "C9", "C10", "C11", "C12", "C13",
-                "C14", "C15", "L1", "S1", "S2"
+                "C14", "C15", "C16", "C18", "C20", "L1", "S1", "S2"
             ]
         );
     }
@@ -589,7 +656,7 @@ mod tests {
             },
         ]);
         let s = e.to_string();
-        assert!(s.contains("contract v1 probe failed"), "{s}");
+        assert!(s.contains("contract v3 probe failed"), "{s}");
         assert!(s.contains("C11: x") && s.contains("C14: y"), "{s}");
         assert_eq!(e.items(), vec!["C11", "C14"]);
     }

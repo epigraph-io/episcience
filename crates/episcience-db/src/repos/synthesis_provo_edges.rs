@@ -142,7 +142,8 @@ impl SynthesisProvoEdgesRepository {
         crate::repos::synthesis::expect_rows(res, 1, "synthesis_provo_edge", synthesis_id)
     }
 
-    /// Records a failed write attempt, incrementing attempt_count.
+    /// Records a failed write attempt, incrementing attempt_count. `err` is
+    /// shown to every reader of the synthesis: never a database's own words.
     pub async fn record_failure<'e, E: sqlx::PgExecutor<'e>>(
         executor: E,
         synthesis_id: Uuid,
