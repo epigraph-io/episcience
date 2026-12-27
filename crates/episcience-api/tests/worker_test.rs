@@ -24,6 +24,7 @@ use epigraph_embeddings::service::{EmbeddingService, TokenUsage};
 use epigraph_interfaces::{LlmError, LlmProvider};
 use episcience_api::clients::call_model::report_not_served;
 use episcience_api::clients::claude_cli::ClaudeCliProvider;
+use episcience_api::clients::time_limit::TimeLimited;
 use episcience_api::jobs::worker::{JobOutcome, Refusal, Worker, REASON_EXPIRED, REASON_OPERATED};
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
 use episcience_api::jobs::{OwnerSession, SessionError, StageSession};
@@ -5349,6 +5350,41 @@ async fn the_log_never_quotes_an_embedding_provider() {
     assert_eq!(told(a, s).await.0, "complete");
 }
 
+/// Writes a stand-in for the `claude` CLI that runs `script`. A child writes it, so
+/// that no fork of this process holds it open.
+fn write_cli(cli: &std::path::Path, script: &str) {
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\n%s\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+            "sh",
+            script,
+        ])
+        .arg(cli)
+        .status()
+        .expect("sh");
+    assert!(made.success());
+}
+
+/// Never answers a call.
+struct NeverAnswers;
+
+#[async_trait]
+impl LlmProvider for NeverAnswers {
+    fn name(&self) -> &str {
+        "never-answers"
+    }
+    fn model_name(&self) -> &str {
+        "never-answers"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    async fn complete_json(&self, _prompt: &str) -> Result<serde_json::Value, LlmError> {
+        std::future::pending().await
+    }
+}
+
 /// Kills: the CLI's own words (its error line, which names the account's limit),
 /// in the line that reports a usage limit, and the status dropped from it.
 #[tokio::test]
@@ -5358,21 +5394,13 @@ async fn the_log_never_quotes_the_cli() {
     let provider = ClaudeCliProvider::from_lookup(|name| {
         (name == "EPISCIENCE_CLAUDE_BIN").then(|| cli.display().to_string())
     });
-    // Written by a child, so that no fork of this process holds it open.
-    let script = format!(
-        "cat '{}'; echo 'PLANTED stderr' >&2; exit 1",
-        envelope.display()
+    write_cli(
+        &cli,
+        &format!(
+            "cat '{}'; echo 'PLANTED stderr' >&2; exit 1",
+            envelope.display()
+        ),
     );
-    let made = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "printf '#!/bin/sh\n%s\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
-            "sh",
-        ])
-        .args([&script, &cli.display().to_string()])
-        .status()
-        .expect("sh");
-    assert!(made.success());
     let reply = |status: Option<u16>| {
         serde_json::json!({
             "type": "result", "subtype": "success", "is_error": true,
@@ -5396,6 +5424,110 @@ async fn the_log_never_quotes_the_cli() {
         let log = lines(&log);
         line(&log, says);
         assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+    }
+}
+
+/// Each way an answer can be malformed is in the log, in this program's words and
+/// once per call. Kills: a reason left out, one reason for all, the tag not named,
+/// and the model's text or key logged with it.
+#[tokio::test]
+async fn the_log_tells_what_is_malformed_in_a_cli_answer() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (cli, answer) = (dir.path().join("cli"), dir.path().join("answer"));
+    let provider = ClaudeCliProvider::from_lookup(|name| {
+        (name == "EPISCIENCE_CLAUDE_BIN").then(|| cli.display().to_string())
+    });
+    write_cli(&cli, &format!("cat '{}'", answer.display()));
+    let envelope = |key: &str, value: serde_json::Value| {
+        let mut e = serde_json::json!({"type": "result", "subtype": "success", "is_error": false});
+        e[key] = value;
+        e.to_string()
+    };
+    for (out, says) in [
+        ("PLANTED line".to_string(), "no JSON envelope"),
+        (
+            envelope("other", "PLANTED".into()),
+            "missing string `result`",
+        ),
+        (
+            envelope("result", "PLANTED prose".into()),
+            "is not JSON: expected value at line 1",
+        ),
+        (
+            envelope(
+                "structured_output",
+                serde_json::json!({"PLANTED key": "PLANTED </parameter> text"}),
+            ),
+            "tool-call markup (</parameter>)",
+        ),
+        (
+            envelope(
+                "structured_output",
+                serde_json::json!({"k": "PLANTED </invoke>"}),
+            ),
+            "tool-call markup (</invoke>)",
+        ),
+    ] {
+        std::fs::write(&answer, out).unwrap();
+        let log = LogCapture::default();
+        let guard = log.install();
+        let e = provider.complete_json("q").await.expect_err("an error");
+        std::mem::drop(guard);
+        assert!(matches!(e, LlmError::MalformedResponse { .. }), "{e:?}");
+        let log = lines(&log);
+        assert!(
+            line(&log, "a claude -p answer is malformed").contains(says),
+            "{log:#?}"
+        );
+        assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+    }
+}
+
+/// The one line about a failed model API call, from a call of `inner` cut off after
+/// `limit`.
+async fn api_failure_line(inner: impl LlmProvider, limit: Duration) -> String {
+    let log = LogCapture::default();
+    let guard = log.install();
+    TimeLimited::new(inner, limit)
+        .complete_json("q")
+        .await
+        .expect_err("an error");
+    std::mem::drop(guard);
+    let log = lines(&log);
+    assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+    line(&log, "a model API call failed").to_string()
+}
+
+/// The log tells a model API call that got no answer in time from one that never
+/// reached the provider, and both from a refused one. Kills: the kind left out, the
+/// same kind for two of them, and the message logged.
+#[tokio::test]
+async fn the_log_tells_why_a_model_api_call_failed() {
+    let says = api_failure_line(NeverAnswers, Duration::from_millis(50)).await;
+    assert!(says.contains("kind=\"timed out\""), "{says}");
+    let cases: [(MakeError, &str); 3] = [
+        (
+            || LlmError::RequestFailed {
+                message: "HTTP request failed: PLANTED url".into(),
+            },
+            "kind=\"no response\"",
+        ),
+        (
+            || LlmError::RequestFailed {
+                message: "API returned HTTP 529 PLANTED: PLANTED".into(),
+            },
+            "kind=\"refused\" limit_secs=60 http_status=529",
+        ),
+        (
+            || LlmError::RequestFailed {
+                message: "PLANTED no answer after 60s".into(),
+            },
+            "kind=\"other\"",
+        ),
+    ];
+    for (error, want) in cases {
+        let says = api_failure_line(ErrsLlm(error), Duration::from_secs(60)).await;
+        assert!(says.contains(want), "{says}");
     }
 }
 

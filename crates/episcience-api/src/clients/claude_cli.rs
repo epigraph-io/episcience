@@ -205,8 +205,11 @@ impl ClaudeCliProvider {
     /// outside an extracted span (or the whole text, when nothing parses)
     /// that reports a safety-classifier stop is also a classifier stop.
     fn parse_envelope(stdout: &str) -> Result<serde_json::Value, LlmError> {
-        let envelope = last_envelope(stdout).ok_or_else(|| LlmError::MalformedResponse {
-            message: "claude -p produced no JSON envelope on stdout".to_string(),
+        let envelope = last_envelope(stdout).ok_or_else(|| {
+            malformed(
+                "claude -p produced no JSON envelope on stdout".to_string(),
+                "",
+            )
         })?;
 
         if let Some(e) = failed_call(&envelope) {
@@ -252,12 +255,13 @@ impl ClaudeCliProvider {
             envelope.get("structured_output")
         {
             if let Some(tag) = leaked_tool_call_markup(v) {
-                return Err(LlmError::MalformedResponse {
-                    message: format!(
+                return Err(malformed(
+                    format!(
                         "claude -p structured_output carries tool-call markup ({tag}): \
                          the model wrote its structured-output tool call as text"
                     ),
-                });
+                    "",
+                ));
             }
             return Ok(v.clone());
         }
@@ -265,8 +269,8 @@ impl ClaudeCliProvider {
         let result_text = envelope
             .get("result")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| LlmError::MalformedResponse {
-                message: "claude -p envelope missing string `result`".to_string(),
+            .ok_or_else(|| {
+                malformed("claude -p envelope missing string `result`".to_string(), "")
             })?;
 
         let trimmed = result_text.trim();
@@ -330,9 +334,11 @@ impl ClaudeCliProvider {
         }
         // Nothing parsed: report the ORIGINAL strict-parse error (of the last
         // candidate tried) and the text as emitted, not a repaired text.
-        Err(LlmError::MalformedResponse {
-            message: format!("claude -p `result` is not JSON: {last_strict_err}. Raw: {trimmed}"),
-        })
+        // A syntax error names a position in the text, never the text.
+        Err(malformed(
+            format!("claude -p `result` is not JSON: {last_strict_err}"),
+            &format!(". Raw: {trimmed}"),
+        ))
     }
 }
 
@@ -625,9 +631,18 @@ impl LlmProvider for ClaudeCliProvider {
     }
 }
 
+/// A malformed answer: `reason` in this module's own words, which are logged here,
+/// then `answer`, the model's text, which is only in the error.
+fn malformed(reason: String, answer: &str) -> LlmError {
+    tracing::warn!(reason, "a claude -p answer is malformed");
+    LlmError::MalformedResponse {
+        message: reason + answer,
+    }
+}
+
 /// `out`, its failure logged here: where the run ends the log gives only the length
 /// of a provider's message. These two kinds are in this module's own words. A
-/// malformed answer is not logged, since its message holds the answer.
+/// malformed answer is logged by [`malformed`], since its message holds the answer.
 fn logged(out: Result<serde_json::Value, LlmError>) -> Result<serde_json::Value, LlmError> {
     if let Err(e @ (LlmError::RequestFailed { .. } | LlmError::NotAvailable(_))) = &out {
         tracing::warn!(error = %e, "a claude -p call failed");

@@ -32,17 +32,23 @@ impl<P> TimeLimited<P> {
         &self,
         call: impl Future<Output = Result<T, LlmError>>,
     ) -> Result<T, LlmError> {
-        let out = tokio::time::timeout(self.limit, call)
-            .await
-            .unwrap_or_else(|_| {
-                Err(LlmError::RequestFailed {
-                    message: format!("no answer after {}s", self.limit.as_secs()),
-                })
-            });
+        let answered = tokio::time::timeout(self.limit, call).await;
+        let timed_out = answered.is_err();
+        let out = answered.unwrap_or_else(|_| {
+            Err(LlmError::RequestFailed {
+                message: format!("no answer after {}s", self.limit.as_secs()),
+            })
+        });
         match &out {
             Err(LlmError::RateLimited { .. }) => call_model::report_not_served(),
             Err(LlmError::RequestFailed { message }) => {
+                let kind = if timed_out {
+                    "timed out"
+                } else {
+                    failure_kind(message)
+                };
                 tracing::warn!(
+                    kind,
                     limit_secs = self.limit.as_secs(),
                     http_status = http_status(message),
                     message_len = message.len(),
@@ -52,6 +58,19 @@ impl<P> TimeLimited<P> {
             _ => {}
         }
         out
+    }
+}
+
+/// What the kernel client's message says went wrong, in fixed words: the rest of it
+/// is the provider's or the HTTP library's text.
+fn failure_kind(message: &str) -> &'static str {
+    if http_status(message).is_some() {
+        "refused"
+    } else if message.starts_with("HTTP request failed: ") {
+        // DNS, connection or TLS: the client does not say which.
+        "no response"
+    } else {
+        "other"
     }
 }
 
