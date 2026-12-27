@@ -1,5 +1,6 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use epigraph_embeddings::errors::EmbeddingError;
 use serde_json::json;
 
 /// The whole answer to a row-security or row-guard refusal (SQLSTATE 42501
@@ -235,6 +236,38 @@ impl From<episcience_db::errors::DbError> for ApiError {
             episcience_db::errors::DbError::Sqlx(e) => from_database_failure(&e, e.to_string()),
             other => ApiError::Internal(other.to_string()),
         }
+    }
+}
+
+/// A failed embedding call for the log: its kind, with the HTTP status when there
+/// is one. A provider's answer can quote the text it was given, so it is left out.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) fn embedding_failure(e: &EmbeddingError) -> String {
+    let withheld =
+        |kind: &str, text: &str| format!("embedding: {kind} (a message of {} bytes)", text.len());
+    match e {
+        EmbeddingError::ApiError {
+            message,
+            status_code,
+        } => match status_code {
+            Some(status) => withheld(&format!("HTTP status {status}"), message),
+            None => withheld("the answer holds no embedding", message),
+        },
+        EmbeddingError::NetworkError(m) => withheld("network error", m),
+        EmbeddingError::DatabaseError(m) => withheld("database error", m),
+        EmbeddingError::ConfigError(m) => withheld("invalid configuration", m),
+        EmbeddingError::CacheError(m) => withheld("cache error", m),
+        EmbeddingError::ProviderUnavailable { provider } => {
+            withheld("provider not available", provider)
+        }
+        EmbeddingError::InvalidImageData { reason } => withheld("invalid image data", reason),
+        // Fixed words and numbers.
+        EmbeddingError::EmptyText
+        | EmbeddingError::TextTooLong { .. }
+        | EmbeddingError::DimensionMismatch { .. }
+        | EmbeddingError::RateLimitExceeded { .. }
+        | EmbeddingError::NormalizationError
+        | EmbeddingError::PartialBatchFailure { .. } => format!("embedding: {e}"),
     }
 }
 

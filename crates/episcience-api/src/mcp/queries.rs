@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use episcience_db::{SynthesisEmbeddingsRepository, SynthesisRepository};
 
+use crate::errors::embedding_failure;
 use crate::mcp::errors::{internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
@@ -60,7 +61,7 @@ pub async fn recall(
         .embedder
         .generate_query(&args.query)
         .await
-        .map_err(|e| internal_error(format!("embed query: {e}")))?;
+        .map_err(|e| internal_error(format!("embed query: {}", embedding_failure(&e))))?;
     let mut conn = server
         .db
         .read_as(viewer)
