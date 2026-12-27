@@ -88,8 +88,8 @@ What EpiScience holds on its side of each:
 - **A kernel delete is never blocked.** A foreign key from an EpiScience table
   to a kernel table that 5056 or a later migration adds says `ON DELETE CASCADE`
   or `ON DELETE SET NULL`, never RESTRICT or the default. Deleting a workflow
-  deletes the protocols that present it; deleting a run deletes its
-  `run_samples` rows and leaves the samples.
+  deletes the protocols that present it, older ones of other groups included;
+  deleting a run deletes its `run_samples` rows and leaves the samples.
 - **`protocols.workflow_id`** is optional: a protocol that names no workflow is
   as it was. A protocol is never visible beyond its workflow: a `group`
   workflow takes only `group` protocols of its own group, and a workflow

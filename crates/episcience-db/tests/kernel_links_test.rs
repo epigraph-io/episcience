@@ -675,9 +675,10 @@ async fn verify_names_a_disabled_guard_and_a_missing_key() {
 // ─── C16: a protocol is never wider than its workflow ───────────────────────
 
 /// A protocol names only a workflow of its own group, public or not, whoever
-/// writes it; a group workflow takes only a group protocol. Kills: the workflow
-/// guard dropped or judging one half of the pair, a public workflow let through
-/// whoever owns it, the update guard dropped.
+/// writes it, a new version like a first one; a group workflow takes only a
+/// group protocol. Kills: the workflow guard dropped or judging one half of the
+/// pair, a public workflow let through whoever owns it, new versions let
+/// through, the update guard dropped.
 #[tokio::test]
 async fn a_protocol_names_only_a_workflow_of_its_own_group() {
     let w = world().await;
@@ -710,6 +711,20 @@ async fn a_protocol_names_only_a_workflow_of_its_own_group() {
         // No session is above the rule.
         let sql = protocol_sql(Uuid::new_v4(), who, pair, Some(wf), None);
         assert_eq!(admin(&w, &sql).await, want.err().unwrap_or_default());
+    }
+
+    // A new version takes its predecessor's pair and is judged by it.
+    for visibility in ["group", "public"] {
+        let pair = (visibility, theirs);
+        let first = protocol(&w, &w.stranger, pair, None, None).await;
+        let version = |wf| protocol_sql(Uuid::new_v4(), &w.stranger, pair, Some(wf), Some(first));
+        assert_eq!(
+            run_as(&w, &w.stranger, &version(public_wf)).await,
+            Err(OWN_WORKFLOW.into())
+        );
+        assert_eq!(admin(&w, &version(public_wf)).await, OWN_WORKFLOW);
+        let own_wf = workflow(a, "public", theirs).await;
+        assert_eq!(run_as(&w, &w.stranger, &version(own_wf)).await, Ok(1));
     }
 
     // Publishing a group protocol of the group workflow, and re-owning one.
@@ -745,8 +760,9 @@ async fn a_hidden_workflow_is_refused_as_one_that_does_not_exist() {
 }
 
 /// A protocol stored before 5057 that names another group's workflow does not
-/// stop the migration, stays as it is, can still be edited and narrowed, and is
-/// listed by the read-only script; it cannot be published again. The undo of
+/// stop the migration, stays as it is, can be edited and narrowed while its
+/// group reads the workflow, and is listed by the read-only script; it cannot
+/// be published again. The undo of
 /// 5057 gives the older rule back. Kills: a migration that checks or changes
 /// stored rows, an undo that keeps the rule, a script that misses the row or
 /// lists another.
@@ -823,6 +839,63 @@ async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     assert_eq!(listed(a).await, vec![]);
 }
 
+/// After a workflow is given to another group the read-only script lists its
+/// protocols, and the statement of docs/deploy.md detaches one: it is no longer
+/// listed, its group reads and edits it, and it stays when the workflow is
+/// deleted. The one left as it was goes with the workflow. Kills: a documented
+/// statement the guards refuse, a cascade that spares the older protocol.
+#[tokio::test]
+async fn the_documented_statement_detaches_a_listed_protocol() {
+    const LIST: &str = include_str!("../../../docs/runbooks/5057-protocol-owners.sql");
+    const DEPLOY: &str = include_str!("../../../docs/deploy.md");
+    let detach = DEPLOY
+        .lines()
+        .find(|l| l.starts_with("UPDATE protocols SET visibility = 'group', workflow_id = NULL"))
+        .expect("docs/deploy.md has the statement");
+    let w = world().await;
+    let a = &w.db.admin;
+    let listed = || async {
+        let rows = sqlx::query(LIST).fetch_all(a).await.expect("the list runs");
+        let mut ids: Vec<Uuid> = rows.iter().map(|r| r.get("protocol_id")).collect();
+        ids.sort();
+        ids
+    };
+    for (protocols, given) in [
+        ("public", "public"),
+        ("public", "group"),
+        ("group", "group"),
+    ] {
+        let wf = workflow(a, "public", w.team).await;
+        let pair = (protocols, w.team);
+        let kept = protocol(&w, &w.owner, pair, Some(wf), None).await;
+        let left = protocol(&w, &w.owner, pair, Some(wf), None).await;
+        assert_eq!(listed().await, Vec::<Uuid>::new());
+        let theirs = w.stranger.personal_group;
+        let reown = format!(
+            "UPDATE workflows SET owner_group_id = '{theirs}', visibility = '{given}' \
+             WHERE id = '{wf}'"
+        );
+        assert_eq!(admin(&w, &reown).await, "");
+        let mut both = vec![kept, left];
+        both.sort();
+        assert_eq!(listed().await, both);
+
+        let sql = detach.replace("<protocol_id>", &kept.to_string());
+        assert_eq!(admin(&w, &sql).await, "", "{sql}");
+        assert_eq!(listed().await, vec![left]);
+        let row = format!("protocols WHERE id = '{kept}'");
+        assert_eq!(seen(&w, &w.reader, &row).await, 1);
+        assert_eq!(seen(&w, &w.stranger, &row).await, 0);
+        let edit = format!("UPDATE protocols SET title = 'q' WHERE id = '{kept}'");
+        assert_eq!(run_as(&w, &w.owner, &edit).await, Ok(1));
+
+        let gone = format!("DELETE FROM workflows WHERE id = '{wf}'");
+        assert_eq!(admin(&w, &gone).await, "");
+        assert_eq!(all(&w, &row).await, 1);
+        assert_eq!(all(&w, &format!("protocols WHERE id = '{left}'")).await, 0);
+    }
+}
+
 /// A session cannot move a protocol to another workflow, nor add or remove one;
 /// a privileged session can, under the same guard. Kills: the pin dropped, the
 /// guard not running on a change of `workflow_id`.
@@ -897,8 +970,9 @@ async fn write_during(w: &World, narrow: &str, write: &str) -> (bool, Result<u64
 }
 
 /// A protocol or a link written while its workflow, or the run's hypothesis, is
-/// being narrowed waits, and is then judged by what the narrowing left. Kills:
-/// either guard reading without the lock.
+/// being changed waits, and is then judged by what the change left: narrowed, or
+/// given to another group. Kills: either guard reading without the lock, the
+/// owner read before it.
 #[tokio::test]
 async fn a_write_waits_for_a_change_of_what_it_names() {
     let w = world().await;
@@ -909,6 +983,14 @@ async fn a_write_waits_for_a_change_of_what_it_names() {
     assert_eq!(
         write_during(&w, &narrow, &write).await,
         (true, Err(GROUP_PROTOCOL.into()))
+    );
+    let wf = workflow(a, "public", w.team).await;
+    let theirs = w.stranger.personal_group;
+    let reown = format!("UPDATE workflows SET owner_group_id = '{theirs}' WHERE id = '{wf}'");
+    let write = protocol_sql(Uuid::new_v4(), &w.owner, ("public", w.team), Some(wf), None);
+    assert_eq!(
+        write_during(&w, &reown, &write).await,
+        (true, Err(OWN_WORKFLOW.into()))
     );
 
     let (r, hypothesis) = run(a, &w.owner, TenancyDecl::public(w.team)).await;

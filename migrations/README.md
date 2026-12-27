@@ -161,6 +161,7 @@ reason every object an EpiScience migration creates or references is
   protocol is written, and deleted by itself, only in a READ COMMITTED
   transaction. A protocol names only a workflow of its own group, a public one
   too; `docs/runbooks/5057-protocol-owners.sql` lists older ones that do not.
+  A workflow's delete takes those as well.
   No row changes. Undo (operator request only; the step before
   `5056-undo.sql`): `docs/runbooks/5057-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,

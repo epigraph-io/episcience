@@ -566,11 +566,21 @@ From 5057 on a protocol is written, and deleted by itself, only in a READ COMMIT
 every binary uses). A delete of a workflow has no such limit.
 
 A protocol names only a workflow of its own group from then on. Protocols stored before stay as they are and do not
-stop `run`. This read-only script lists the ones that name another group's workflow, before or after 5057:
+stop `run`. This read-only script lists the ones that name another group's workflow, before or after 5057. Run it as the
+migration owner, and again after any workflow is given to another group:
 
 ```sh
 psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5057-protocol-owners.sql
 ```
+
+Deleting a workflow deletes every protocol that names it, older ones of other groups included. To detach a listed
+protocol from its workflow, as the migration owner, in one statement:
+
+```sql
+UPDATE protocols SET visibility = 'group', workflow_id = NULL WHERE id = '<protocol_id>';
+```
+
+Then run `episcience-maint tick`, which narrows its later versions too, and `episcience-migrate verify`.
 
 Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
 pre-5057 `episcience-migrate`. It touches no row.

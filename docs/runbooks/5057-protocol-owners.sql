@@ -1,12 +1,16 @@
 -- docs/runbooks/5057-protocol-owners.sql -- read-only: the protocols that name a
 -- workflow of another group. Migration 5057 refuses to write one; it leaves
--- those that are stored as they are and does not fail on them.
+-- those that are stored as they are and does not fail on them. Run as the
+-- migration owner, also after any workflow is given to another group:
 --
 --   psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5057-protocol-owners.sql
 --
 -- No row means there is none. It runs before and after 5056 and 5057: on a
 -- database without `protocols.workflow_id` it lists nothing. A session that
 -- row security keeps from seeing every row gets a row that says so.
+--
+-- Deleting a workflow deletes every protocol that names it, older ones of other
+-- groups included. docs/deploy.md, "Contract v4", says how to detach one.
 SELECT 'row security hides rows from this session' AS finding,
        NULL::uuid AS protocol_id, NULL::uuid AS protocol_group, NULL::text AS protocol_visibility,
        NULL::uuid AS workflow_id, NULL::uuid AS workflow_group, NULL::text AS workflow_visibility
