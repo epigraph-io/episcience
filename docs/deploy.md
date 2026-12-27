@@ -235,7 +235,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
 # `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
-# versions (5052)"). 5051 and 5054 need neither. One `run` applies every pending version.
+# versions (5052)"). 5051, 5054, 5056 and 5057 need neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -264,9 +264,9 @@ for an unauthenticated check.
 
 ## Tenancy contract
 
-Both binaries check tenancy contract v3 (`docs/tenancy-contract.md`) right after connecting to the
-database and before serving. The journal then shows either `tenancy contract v3 probe OK` or
-`tenancy contract v3 probe failed: <item>: expected …; …` followed by a non-zero exit. A refusal
+Both binaries check tenancy contract v4 (`docs/tenancy-contract.md`) right after connecting to the
+database and before serving. The journal then shows either `tenancy contract v4 probe OK` or
+`tenancy contract v4 probe failed: <item>: expected …; …` followed by a non-zero exit. A refusal
 means the kernel no longer provides an object EpiScience relies on (a revoked grant, a missing
 function), migration 5033 was never applied to the database (item `S1`), or the database login the
 process uses does not inherit the kernel application role's privileges (item `S2`: a missing
@@ -528,20 +528,13 @@ a real model's name before this version may be a mock one (both had the same nam
 
 ## Contract v3: workflows and runs (5056)
 
-Before `run`, as the migration owner, check what 5056 asserts of the kernel. Each column must be `t`:
+Before `run`, as the migration owner, run the read-only check. It lists what the database lacks for 5056 and 5057
+(keys, columns, row security, grants, owners; the kernel at migration 426 or later) and must return no row. It is
+written for a database at 5054: once 5056 is applied, `key protocols_supersedes_fkey under that name` and
+`no workflow_id or run_samples yet` are listed, and only those two may be:
 
-```sql
-SELECT EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                WHERE i.indrelid = 'public.workflows'::regclass AND i.indisunique AND i.indnkeyatts = 1
-                  AND i.indpred IS NULL AND a.attname = 'id') AS workflows_id,
-       EXISTS (SELECT 1 FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
-                WHERE i.indrelid = 'public.experiments'::regclass AND i.indisunique AND i.indnkeyatts = 1
-                  AND i.indpred IS NULL AND a.attname = 'id') AS experiments_id,
-       has_table_privilege('epigraph_app', 'public.workflows', 'SELECT')
-         AND has_table_privilege('epigraph_app', 'public.experiments', 'SELECT') AS app_reads,
-       has_table_privilege('epigraph_maintenance', 'public.workflows', 'SELECT')
-         AND has_table_privilege('epigraph_maintenance', 'public.workflows', 'UPDATE')
-         AND has_table_privilege('epigraph_maintenance', 'public.experiments', 'SELECT') AS maintenance;
+```sh
+psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5056-check.sql
 ```
 
 ```sh
@@ -555,6 +548,42 @@ refuses the version. The new server, MCP server and worker check C16 and C18 at 
 so run the check above before installing them too. Rollback, on an explicit decision only:
 `docs/runbooks/5056-undo.sql`, the step before `5054-undo.sql`; it refuses while a protocol names a workflow, a run
 names a sample, or a protocol's predecessor is gone. Then use a pre-5056 `episcience-migrate`.
+
+## Contract v4: the id of a protocol (5057)
+
+```sh
+episcience-migrate run      # 5057: a protocol's id never changes and is not given to another
+episcience-migrate verify   # must exit 0
+```
+
+One `run` applies 5056 and 5057 when both are pending; the check above covers both. `run` refuses, naming `C16` or
+`C18`, on a kernel without row security on `workflows` or `claims`, without the two `uuid` columns, or without the
+privileges on `claims`, and then 5057 is not applied. The new server, MCP server and worker check the same at boot. No
+row changes. It takes a short lock on `protocols` (5 s lock timeout: if `run` fails, nothing of 5057 was applied; run it
+again). The previous binaries run on it; their own `episcience-migrate verify` refuses the version.
+
+From 5057 on a protocol is written, and deleted by itself, only in a READ COMMITTED transaction (the default, and what
+every binary uses). A delete of a workflow has no such limit.
+
+A protocol names only a workflow of its own group from then on. Protocols stored before stay as they are and do not
+stop `run`. This read-only script lists the ones that name another group's workflow, before or after 5057. Run it as the
+migration owner, and again after any workflow is given to another group:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5057-protocol-owners.sql
+```
+
+Deleting a workflow deletes every protocol that names it, older ones of other groups included. To detach a listed
+protocol from its workflow, as the migration owner, in one statement:
+
+```sql
+UPDATE protocols SET visibility = 'group', workflow_id = NULL WHERE id = '<protocol_id>';
+```
+
+Then run `episcience-maint tick`, which narrows its later versions too, and `episcience-migrate verify`.
+
+Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
+pre-5057 `episcience-migrate`. It touches no row.
 
 ## The live worklist (5054)
 
