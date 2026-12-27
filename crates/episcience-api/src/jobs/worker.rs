@@ -363,6 +363,10 @@ fn deferred_delay(pause: Duration, is_limit: bool, age: chrono::Duration) -> Dur
     }
 }
 
+/// What [`Refusal::reason`] puts before a check that is made again on the job's
+/// next attempt.
+const TRANSIENT: &str = "transient: ";
+
 /// A refusal to act as a job's principal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -382,7 +386,7 @@ impl Refusal {
         match self {
             Self::Operated => REASON_OPERATED.to_string(),
             Self::Authority(m) => format!("authority: {m}"),
-            Self::Transient(m) => format!("transient: {m}"),
+            Self::Transient(m) => format!("{TRANSIENT}{m}"),
         }
     }
 }
@@ -575,6 +579,11 @@ impl Worker {
             // Still this worker's claim, and no attempt is left: finish the
             // job failed, and its synthesis if the attempt left it waiting.
             Err(e) if is_attempts_used(&e) => {
+                // `transient` promises another attempt, and none follows.
+                let reason = match reason.strip_prefix(TRANSIENT) {
+                    Some(what) => what.to_string(),
+                    None => reason,
+                };
                 let workflow = job.payload["workflow_run_id"].as_str();
                 self.handler
                     .no_attempt_follows(

@@ -3320,6 +3320,40 @@ async fn a_failed_authority_check_records_which_check_failed() {
     }
 }
 
+/// A check that could not run on the job's last attempt ends the job, and what is
+/// stored and announced then names the check without calling the failure
+/// `transient`: no attempt follows. Kills: the word of a retried job in a final
+/// reason.
+#[tokio::test]
+async fn a_final_reason_is_not_called_transient() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h1 = support::principal(a, "h1").await;
+    let s = enqueue(a, h1.agent, h1.agent, h1.personal_group, Visibility::Public).await;
+    sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    let w = worker(&db, valid_llm(&db, s)).await;
+    next_call_fails(a, READABLE_TEAMS, "42703").await;
+
+    let reason = "the principal could not be resolved";
+    let ended = JobOutcome::Failed {
+        job: s,
+        reason: reason.into(),
+    };
+    assert_eq!(w.run_once().await.expect("the queue calls work"), ended);
+    assert_eq!(job(a, s).await.1.as_deref(), Some(reason));
+    let failed = (
+        "failed".into(),
+        Some(reason.into()),
+        vec!["synthesis.failed".into()],
+    );
+    assert_eq!(told(a, s).await, failed);
+    assert_eq!(failures(a, s).await[0].1["failure_reason"], reason);
+}
+
 /// The workflow check refuses only what publishing would: a public synthesis
 /// naming a public workflow, or one of a group its principal writes to,
 /// publishes its edge to it, and a group synthesis (whose edges are deferred)
