@@ -12,7 +12,9 @@
 #[path = "../../episcience-db/tests/support/mod.rs"]
 mod support;
 
-use std::sync::{Arc, Mutex};
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -402,6 +404,7 @@ fn gate(
 // ─── Fixtures ───────────────────────────────────────────────────────────────
 
 async fn worker(db: &TestDb, llm: Arc<dyn LlmProvider>) -> Worker {
+    log_to_captures();
     let url = db.login_url(WORKER_LOGIN);
     let scoped = ScopedPool::connect_with_options(
         &url,
@@ -1062,16 +1065,49 @@ async fn t_j4_public_edges_in_stage_6_group_deferred_then_written_by_the_worklis
     assert_eq!(w.run_worklist(50).await.unwrap().edges_written, 0);
 }
 
-/// A `tracing` buffer for the stage-6 deferral-log tests (backlog 28a94e93).
-/// Installed per test as the THREAD's default subscriber: `#[tokio::test]`
-/// runs the worker on the test's own thread, and parallel tests cannot write
-/// into each other's buffers.
+/// A `tracing` buffer for the tests that read what the worker logged.
+/// Installed per test for its THREAD: `#[tokio::test]` runs the worker on the
+/// test's own thread, and parallel tests cannot write into each other's
+/// buffers. The subscriber itself is the process's ([`log_to_captures`]).
 #[derive(Clone, Default)]
 struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
-impl std::io::Write for LogCapture {
+thread_local! {
+    /// Where this thread's log lines go; nowhere when `None`.
+    static CAPTURE: RefCell<Option<LogCapture>> = const { RefCell::new(None) };
+}
+
+/// Install the one subscriber of this test process, which writes each line to
+/// the capture of the thread that logs it.
+///
+/// Not a subscriber per capturing thread: `tracing` caches, per log statement
+/// and for the whole process, whether anyone wants it, and with a single
+/// subscriber registered it asks the thread that reaches the statement first.
+/// A test with no subscriber got there first, answered "never", and the
+/// capturing test then missed the line. [`worker`] calls this, so it is done
+/// before any worker logs.
+fn log_to_captures() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(|| ThreadLog(CAPTURE.with_borrow(Clone::clone)))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        )
+        .expect("no other global subscriber in this binary");
+    });
+}
+
+/// The writer of one log line.
+struct ThreadLog(Option<LogCapture>);
+
+impl std::io::Write for ThreadLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        if let Some(log) = &self.0 {
+            log.0.lock().unwrap().extend_from_slice(buf);
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -1079,22 +1115,22 @@ impl std::io::Write for LogCapture {
     }
 }
 
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = LogCapture;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
+/// Ends the capture of the thread it was made on.
+struct CaptureGuard(PhantomData<*const ()>);
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.set(None);
     }
 }
 
 impl LogCapture {
-    fn install(&self) -> tracing::subscriber::DefaultGuard {
-        tracing::subscriber::set_default(
-            tracing_subscriber::fmt()
-                .with_writer(self.clone())
-                .with_ansi(false)
-                .with_max_level(tracing::Level::INFO)
-                .finish(),
-        )
+    #[must_use]
+    fn install(&self) -> CaptureGuard {
+        log_to_captures();
+        let before = CAPTURE.replace(Some(self.clone()));
+        assert!(before.is_none(), "one capture per thread at a time");
+        CaptureGuard(PhantomData)
     }
 
     /// The captured lines that report deferred PROV edges.
@@ -1105,6 +1141,24 @@ impl LogCapture {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// A line is captured although a thread that captures nothing reached its log
+/// statement first, and that thread's own line is not. Kills: a subscriber per
+/// capturing thread, under which the first thread's answer ("nobody wants
+/// this") holds for every other one.
+#[test]
+fn a_capture_misses_no_line_another_thread_logged_first() {
+    let say = |who: &str| tracing::info!("said by {who}");
+    let logs = LogCapture::default();
+    let _guard = logs.install();
+    std::thread::scope(|s| {
+        s.spawn(|| say("the other thread"));
+    });
+    say("this thread");
+    let logged = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(logged.contains("said by this thread"), "{logged}");
+    assert!(!logged.contains("the other thread"), "{logged}");
 }
 
 /// Outbox rows of a synthesis deferred `private`.
