@@ -958,6 +958,26 @@ pub const KERNEL_LINK_TRIGGERS: [(&str, &str, &str); 13] = [
     ),
 ];
 
+/// The guards of a change from `group` to `public`, as (table, trigger, function): on
+/// syntheses and samples since 5035, on protocols since 5058.
+pub const WIDENING_TRIGGERS: [(&str, &str, &str); 3] = [
+    (
+        "protocols",
+        "tenancy_40_widening_guard",
+        "episcience_block_widening",
+    ),
+    (
+        "samples",
+        "tenancy_40_widening_guard",
+        "episcience_block_widening",
+    ),
+    (
+        "syntheses",
+        "tenancy_40_widening_guard",
+        "episcience_block_widening",
+    ),
+];
+
 /// The keys 5056 adds, as (table, column, referenced table). Each cascades.
 pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
     ("protocols", "workflow_id", "workflows"),
@@ -966,11 +986,11 @@ pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
     ("run_samples", "sample_id", "samples"),
 ];
 
-/// The guards of 5056 and 5057 and the keys of 5056: every trigger enabled and running its function,
+/// The guards of 5056 and 5057, the widening guards and the keys of 5056: every trigger enabled and running its function,
 /// every key validated and ON DELETE CASCADE.
 pub async fn kernel_link_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let mut out = Vec::new();
-    for (table, trigger, function) in KERNEL_LINK_TRIGGERS {
+    for (table, trigger, function) in KERNEL_LINK_TRIGGERS.into_iter().chain(WIDENING_TRIGGERS) {
         let ok: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
                JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \

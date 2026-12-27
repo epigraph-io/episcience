@@ -620,11 +620,11 @@ async fn an_older_snapshot_does_not_get_past_the_predecessor_rules() {
     }
 }
 
-/// `verify` names each guard of 5056 and 5057 that is disabled, and each key that is gone
-/// or no longer cascades. Kills: a guard or key left out of the check.
+/// `verify` names each guard of 5056 and 5057 and each widening guard that is disabled or
+/// gone, and each key that is gone or no longer cascades. Kills: a guard or key left out of the check.
 #[tokio::test]
 async fn verify_names_a_disabled_guard_and_a_missing_key() {
-    use episcience_db::catalog::{KERNEL_LINK_KEYS, KERNEL_LINK_TRIGGERS};
+    use episcience_db::catalog::{KERNEL_LINK_KEYS, KERNEL_LINK_TRIGGERS, WIDENING_TRIGGERS};
     let w = world().await;
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
     ledger::verify(&mut conn).await.expect("all in place");
@@ -645,7 +645,16 @@ async fn verify_names_a_disabled_guard_and_a_missing_key() {
             "{table}.{trigger} is not checked"
         );
     }
-    for (table, trigger, _) in KERNEL_LINK_TRIGGERS {
+    // Every table with a widening guard, by the database.
+    let widening: Vec<String> = sqlx::query_scalar(
+        "SELECT tgrelid::regclass::text FROM pg_trigger \
+          WHERE tgfoid = 'episcience_block_widening()'::regprocedure ORDER BY 1",
+    )
+    .fetch_all(&w.db.admin)
+    .await
+    .unwrap();
+    assert_eq!(widening, WIDENING_TRIGGERS.map(|(table, _, _)| table));
+    for (table, trigger, _) in KERNEL_LINK_TRIGGERS.into_iter().chain(WIDENING_TRIGGERS) {
         let set = |how: &str| format!("ALTER TABLE {table} {how} TRIGGER {trigger}");
         assert_eq!(admin(&w, &set("DISABLE")).await, "");
         let e = ledger::verify(&mut conn).await.expect_err(trigger);
@@ -654,6 +663,21 @@ async fn verify_names_a_disabled_guard_and_a_missing_key() {
         assert_eq!(admin(&w, &set("ENABLE")).await, "");
     }
     ledger::verify(&mut conn).await.expect("enabled again");
+    for (table, trigger, _) in WIDENING_TRIGGERS {
+        let on = format!("tgname = '{trigger}' AND tgrelid = '{table}'::regclass");
+        let def = format!("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE {on}");
+        let def: String = sqlx::query_scalar(&def)
+            .fetch_one(&w.db.admin)
+            .await
+            .unwrap();
+        let drop = format!("DROP TRIGGER {trigger} ON {table}");
+        assert_eq!(admin(&w, &drop).await, "");
+        let e = ledger::verify(&mut conn).await.expect_err(trigger);
+        let want = format!("{table} lacks the enabled {trigger}");
+        assert!(e.to_string().contains(&want), "{e}");
+        assert_eq!(admin(&w, &def).await, "");
+    }
+    ledger::verify(&mut conn).await.expect("created again");
     for (table, column, parent) in KERNEL_LINK_KEYS {
         let name = format!("{table}_{column}_fkey");
         for with in ["", " ON DELETE CASCADE NOT VALID"] {
@@ -797,6 +821,77 @@ async fn a_protocol_is_made_public_only_with_the_interlock_and_a_public_predeces
     );
 }
 
+/// The other ways to a public protocol, on the application login and with no
+/// interlock. Allowed: a new protocol that is public from the start, one deleted
+/// and written again included, since its writer declares it. Not allowed: a public
+/// version of a `group` protocol (it is stored as `group`), a new row in the place
+/// of a superseded one, a change of owner in the same statement, an upsert. Kills:
+/// the insert's narrowing of a version, the owner rule or the widening guard
+/// dropped, and a guard that also refuses a new public protocol.
+#[tokio::test]
+async fn no_other_statement_makes_a_group_protocol_public() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let v = viewer_of(a, w.owner.agent).await;
+    let public = ("public", w.team);
+    let insert = |id, supersedes| protocol_sql(id, &w.owner, public, None, supersedes);
+    let delete = |id| format!("DELETE FROM protocols WHERE id = '{id}'");
+    let as_owner = |sql: String| {
+        let (w, v) = (&w, &v);
+        async move {
+            let mut tx = w.app.write_as(v).await.expect("write_as");
+            let out = outcome(sqlx::query(&sql).execute(&mut *tx).await);
+            if out.is_empty() {
+                tx.commit().await.expect("commit");
+            }
+            out
+        }
+    };
+    let visibility = |id: Uuid| async move {
+        sqlx::query_scalar::<_, String>("SELECT visibility::text FROM protocols WHERE id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("the protocol")
+    };
+
+    let fresh = Uuid::new_v4();
+    assert_eq!(as_owner(insert(fresh, None)).await, "");
+    assert_eq!(visibility(fresh).await, "public");
+
+    let first = protocol(&w, &w.owner, ("group", w.team), None, None).await;
+    let second = Uuid::new_v4();
+    assert_eq!(as_owner(insert(second, Some(first))).await, "");
+    assert_eq!(visibility(second).await, "group", "as its predecessor");
+
+    let kept = as_owner(delete(first)).await;
+    assert!(
+        kept.contains("a superseded protocol is deleted only with its workflow"),
+        "{kept}"
+    );
+    let single = protocol(&w, &w.owner, ("group", w.team), None, None).await;
+    assert_eq!(as_owner(delete(single)).await, "");
+    assert_eq!(as_owner(insert(single, None)).await, "");
+    assert_eq!(visibility(single).await, "public", "written anew");
+
+    let interlock = "42501|widening a protocols row to public needs the widening interlock";
+    let upsert = format!(
+        "{} ON CONFLICT (id) DO UPDATE SET visibility = excluded.visibility",
+        insert(first, None)
+    );
+    assert_eq!(as_owner(upsert).await, interlock);
+    let give = format!(
+        "UPDATE protocols SET visibility = 'public', owner_group_id = '{}' WHERE id = '{first}'",
+        w.owner.personal_group
+    );
+    let fixed = "42501|the owner of protocols rows is immutable";
+    assert_eq!(as_owner(give.clone()).await, fixed);
+    assert_eq!(run_as(&w, &w.owner, &give).await, Err(fixed.to_string()));
+    // A privileged session may change the owner, and still needs the interlock.
+    assert_eq!(admin(&w, &give).await, interlock);
+    assert_eq!(visibility(first).await, "group");
+}
+
 /// `5058-undo.sql` refuses a second run, puts back the bodies of 5035 and 5047 and
 /// takes the guard off `protocols`; `run` re-applies 5058 to the same functions and
 /// trigger, and no row changes. Kills: a body not restored, a trigger left behind
@@ -857,6 +952,11 @@ async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
     assert!(again.contains("5058 is not recorded"), "{again}");
 
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+    let e = ledger::verify(&mut conn)
+        .await
+        .expect_err("5058 is pending");
+    let pending = "version 5058 is embedded but not recorded (pending)";
+    assert!(e.to_string().contains(pending), "{e}");
     ledger::run(&mut conn).await.expect("5058 re-applies");
     ledger::verify(&mut conn).await.expect("verify passes");
     for ((name, _), f) in SOURCES.iter().zip(&applied) {

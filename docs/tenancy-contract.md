@@ -130,8 +130,8 @@ too. The rule is asked when a protocol is written, gets another owner or is made
 public. A protocol stored before keeps the workflow it names;
 `docs/runbooks/5057-protocol-owners.sql` lists those of another group.
 
-`episcience-migrate verify` refuses while a guard of 5056 or 5057 is disabled or
-a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
+`episcience-migrate verify` refuses while a guard of 5056 or 5057 or a widening
+guard (syntheses, samples, protocols) is disabled or a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
 migrations for all they need, kernel migration 426 included, which gives a run
 its own row security.
 

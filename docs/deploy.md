@@ -592,11 +592,16 @@ episcience-migrate run      # 5058: a protocol is made public under the rule of 
 episcience-migrate verify   # must exit 0
 ```
 
+Order: `run`, then `verify`, then the new binaries. `verify` names a widening guard that is missing or disabled, on
+`protocols`, `samples` and `syntheses`; before `run` it refuses with "version 5058 is embedded but not recorded
+(pending)". The services do not check for 5058 when they start.
+
 No row changes. It takes a short lock on `protocols` (5 s lock timeout: if `run` fails, nothing of 5058 was applied; run
 it again). The previous binaries run on it, and the new ones run without it; the previous `episcience-migrate verify`
 refuses the version. No service makes a protocol public after it is written. In SQL, first run
 `SELECT set_config('episcience.allow_widen', 'yes', true);` in the same transaction; the protocol it supersedes must be
-public. A version whose predecessor went with its workflow stays `group`.
+public. A version whose predecessor went with its workflow stays `group`. A new protocol may be public from the start,
+except a version of a `group` protocol, which is stored as `group`.
 
 A job whose last attempt recorded no result now ends with "the job's last attempt did not record a result in time".
 Reasons stored before stay as they are.
