@@ -143,7 +143,7 @@ or a login from which a superuser, a BYPASSRLS role or the kernel maintenance ro
 membership. `episcience-maint` applies the same check. Its sessions carry `application_name=episcience-worker`. It stops between jobs on
 SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed mid-stage stays `running`
 until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
-A job cut off on its third and last attempt ends `failed` with its synthesis.
+A job whose third and last attempt records no result before its claim runs out ends `failed` with its synthesis.
 
 A worker session waits at most 10 seconds for a lock (`lock_timeout`, set at connect time unless the DSN sets it;
 the queue's claim and finish calls: 1 second). A stage that meets a longer one fails, and its job is tried again.
@@ -235,7 +235,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
 # `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
-# versions (5052)"). 5051, 5054, 5056 and 5057 need neither. One `run` applies every pending version.
+# versions (5052)"). 5051, 5054 and 5056 to 5058 need neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -584,6 +584,25 @@ Then run `episcience-maint tick`, which narrows its later versions too, and `epi
 
 Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
 pre-5057 `episcience-migrate`. It touches no row.
+
+## The widening guard on protocols (5058)
+
+```sh
+episcience-migrate run      # 5058: a protocol is made public under the rule of samples and syntheses
+episcience-migrate verify   # must exit 0
+```
+
+No row changes. It takes a short lock on `protocols` (5 s lock timeout: if `run` fails, nothing of 5058 was applied; run
+it again). The previous binaries run on it, and the new ones run without it; the previous `episcience-migrate verify`
+refuses the version. No service makes a protocol public after it is written. In SQL, first run
+`SELECT set_config('episcience.allow_widen', 'yes', true);` in the same transaction; the protocol it supersedes must be
+public. A version whose predecessor went with its workflow stays `group`.
+
+A job whose last attempt recorded no result now ends with "the job's last attempt did not record a result in time".
+Reasons stored before stay as they are.
+
+Rollback, on an explicit decision only: `docs/runbooks/5058-undo.sql`, the step before `5057-undo.sql`; then use a
+pre-5058 `episcience-migrate`. It touches no row.
 
 ## The live worklist (5054)
 

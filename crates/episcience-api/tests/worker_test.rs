@@ -2512,6 +2512,9 @@ async fn a_refused_prompt_fails_the_job_without_a_retry() {
     assert_eq!(*llm.calls.lock().unwrap(), 1, "never called again");
 }
 
+/// The reason of a synthesis whose job's last attempt left no result.
+const NO_RESULT: &str = "the job's last attempt did not record a result in time";
+
 /// What a caller is told about synthesis `id`: its status, its failure reason
 /// and its published events.
 async fn told(a: &PgPool, id: Uuid) -> (String, Option<String>, Vec<String>) {
@@ -4479,7 +4482,7 @@ async fn a_synthesis_the_queue_ended_is_announced_once() {
             "cut off",
             "state = 'running', attempts = max_attempts, started_at = now(), \
              lease_expires_at = now() - interval '1 second'",
-            "the job was cut off on its last attempt",
+            NO_RESULT,
         ),
         (
             "expired",
@@ -5421,8 +5424,10 @@ async fn announcing_pauses_after_a_pass_that_failed() {
 /// The retry call fails for a reason that is not "the attempts are used": the
 /// job is not ended for it. It stays under its claim, nothing is said about the
 /// synthesis, and once the lease is out it runs again and completes, or, if
-/// that was its last attempt, the claim ends it with one event. Kills: every
-/// failure of the call read as the end of the attempts.
+/// that was its last attempt, the claim ends it with one event and says only
+/// that no result was recorded in time: this worker was not cut off. Kills: every
+/// failure of the call read as the end of the attempts, and a cause the claim
+/// does not know.
 #[tokio::test]
 async fn a_retry_call_that_fails_does_not_end_the_job() {
     for (code, attempts) in [("42P01", 3), ("42703", 3), ("0A000", 3), ("42703", 1)] {
@@ -5465,8 +5470,11 @@ async fn a_retry_call_that_fails_does_not_end_the_job() {
             assert_eq!(next, JobOutcome::Completed(s), "{what}");
         } else {
             assert_eq!(next, JobOutcome::Idle, "{what}");
-            let (row, _, announced) = told(a, s).await;
+            let (row, reason, announced) = told(a, s).await;
             assert_eq!(row, "failed", "{what}");
+            assert_eq!(reason.as_deref(), Some(NO_RESULT), "{what}");
+            let last_error = "the claim of the last attempt ran out with no result recorded";
+            assert_eq!(job(a, s).await.1.as_deref(), Some(last_error), "{what}");
             assert_eq!(announced, ["synthesis.failed"], "{what}");
         }
     }

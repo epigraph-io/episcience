@@ -568,6 +568,10 @@ pub const KERNEL_LINKS_VERSION: i64 = 5056;
 /// version names it.
 pub const PROTOCOL_IDS_VERSION: i64 = 5057;
 
+/// The widening guard on `protocols`, and the claim's reasons for a job that left
+/// no result.
+pub const PROTOCOL_WIDENING_VERSION: i64 = 5058;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -710,7 +714,8 @@ mod tests {
                 PROTOCOL_VERSIONS_VERSION,
                 LIVE_WORKLIST_VERSION,
                 KERNEL_LINKS_VERSION,
-                PROTOCOL_IDS_VERSION
+                PROTOCOL_IDS_VERSION,
+                PROTOCOL_WIDENING_VERSION
             ]
         );
     }

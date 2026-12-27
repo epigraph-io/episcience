@@ -164,6 +164,12 @@ reason every object an EpiScience migration creates or references is
   A workflow's delete takes those as well.
   No row changes. Undo (operator request only; the step before
   `5056-undo.sql`): `docs/runbooks/5057-undo.sql`.
+- `5058_protocol_widening_guard.sql` — `tenancy_40_widening_guard` on
+  `protocols` too: a `group` protocol becomes `public` only with the interlock
+  and when the protocol it supersedes is public. The queue claim ends a job whose
+  last attempt recorded no result with reasons that say so. No row changes. Undo
+  (operator request only; the step before `5057-undo.sql`):
+  `docs/runbooks/5058-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
