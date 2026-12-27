@@ -5081,6 +5081,263 @@ async fn a_run_that_ends_on_a_malformed_answer_does_not_log_it() {
     assert!(!logged.contains("PLANTED"), "{logged}");
 }
 
+/// Answers every call with the same error.
+struct ErrsLlm(MakeError);
+
+type MakeError = fn() -> LlmError;
+
+#[async_trait]
+impl LlmProvider for ErrsLlm {
+    fn name(&self) -> &str {
+        "errs"
+    }
+    fn is_active(&self) -> bool {
+        true
+    }
+    fn model_name(&self) -> &str {
+        "errs"
+    }
+    async fn complete_json(&self, _: &str) -> Result<serde_json::Value, LlmError> {
+        Err(self.0())
+    }
+}
+
+/// The lines of `log`.
+fn lines(log: &LogCapture) -> Vec<String> {
+    let bytes = log.0.lock().unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines().map(str::to_owned).collect()
+}
+
+/// The one line that says `what`.
+fn line<'a>(log: &'a [String], what: &str) -> &'a str {
+    let found: Vec<&String> = log.iter().filter(|l| l.contains(what)).collect();
+    assert_eq!(found.len(), 1, "{what}: {log:#?}");
+    found[0]
+}
+
+/// Whatever error a model call ends in, the log says what kind it was and how
+/// long its message is, and never quotes the message: not where a call is
+/// repeated, not where the run ends. Kills: a provider's words in any of the
+/// lines, and a line that says nothing.
+#[tokio::test]
+async fn the_log_never_quotes_a_model_provider() {
+    use episcience_core::synthesis::errors::{REASON_OUTAGE, REASON_PROVIDER, REASON_REFUSED};
+    const TEXT: &str = "PLANTED provider words";
+    let ended = "synthesis stage failed";
+    let cases: [(MakeError, &str, String); 5] = [
+        (
+            || LlmError::RequestFailed {
+                message: TEXT.into(),
+            },
+            ended,
+            REASON_PROVIDER.into(),
+        ),
+        (
+            || LlmError::MissingApiKey {
+                provider: TEXT.into(),
+            },
+            ended,
+            REASON_PROVIDER.into(),
+        ),
+        (
+            || LlmError::Refusal {
+                message: TEXT.into(),
+            },
+            ended,
+            format!("{REASON_REFUSED} (a message of {} bytes)", TEXT.len()),
+        ),
+        (
+            || LlmError::MalformedResponse {
+                message: TEXT.into(),
+            },
+            ended,
+            format!("malformed JSON (a message of {} bytes)", TEXT.len()),
+        ),
+        (
+            || LlmError::NotAvailable(TEXT.into()),
+            "the model provider is unavailable synthesis_id=",
+            REASON_OUTAGE.into(),
+        ),
+    ];
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    for (error, says, want) in cases {
+        let what = format!("{:?}", error());
+        let p = support::principal(a, "p").await;
+        let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+        sqlx::query("UPDATE synthesis_jobs SET max_attempts = 1 WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        let w = worker(&db, Arc::new(ErrsLlm(error))).await;
+        let log = LogCapture::default();
+        let guard = log.install();
+        w.run_once().await.unwrap();
+        std::mem::drop(guard);
+        let log = lines(&log);
+        assert!(line(&log, says).contains(&want), "{what}: {log:#?}");
+        if what.starts_with("Malformed") {
+            let again = line(&log, "LLM returned malformed JSON; retrying");
+            assert!(
+                again.contains(&format!("message_len={}", TEXT.len())),
+                "{again}"
+            );
+        }
+        assert!(
+            !log.iter().any(|l| l.contains("PLANTED")),
+            "{what}: {log:#?}"
+        );
+        // The next case's job is the only one left.
+        sqlx::query("UPDATE synthesis_jobs SET state = 'failed'")
+            .execute(a)
+            .await
+            .unwrap();
+    }
+}
+
+/// The same for a run whose synthesis was deleted while the model was asked.
+/// Kills: the provider's words in the line that ends such a run.
+#[tokio::test]
+async fn the_log_of_a_deleted_synthesis_never_quotes_a_model_provider() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    let error: MakeError = || LlmError::RequestFailed {
+        message: "PLANTED provider words".into(),
+    };
+    let len = error().to_string().len();
+    let (llm, entered, open) = gate(Arc::new(ErrsLlm(error)));
+    let w = worker(&db, llm).await;
+    let log = LogCapture::default();
+    let _guard = log.install();
+    let delete = async {
+        entered.await.expect("the run reaches the model");
+        sqlx::query("UPDATE syntheses SET status = 'deleted' WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        open.send(()).expect("open the gate");
+    };
+    let (ran, ()) = tokio::join!(w.run_once(), delete);
+    ran.unwrap();
+    let log = lines(&log);
+    assert!(
+        line(&log, "no longer live; stopping without a retry")
+            .contains(&format!("(a message of {len} bytes)")),
+        "{log:#?}"
+    );
+    assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+}
+
+/// [`TestEmbedder`] whose provider refuses every call, in its own words.
+#[derive(Debug)]
+struct RefusedEmbedder;
+
+fn embedding_refused() -> EmbeddingError {
+    EmbeddingError::ApiError {
+        message: "PLANTED provider body".into(),
+        status_code: Some(418),
+    }
+}
+
+#[async_trait]
+impl EmbeddingService for RefusedEmbedder {
+    async fn generate(&self, _: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Err(embedding_refused())
+    }
+    async fn batch_generate(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        Err(embedding_refused())
+    }
+    fn dimension(&self) -> usize {
+        TestEmbedder.dimension()
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TestEmbedder.token_usage()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        Err(embedding_refused())
+    }
+    async fn generate_query(&self, _: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Err(embedding_refused())
+    }
+}
+
+/// A failed embedding call is logged with its HTTP status and without the
+/// provider's answer, for the query and for the narrative. Kills: the answer in
+/// either line, and the status dropped from one.
+#[tokio::test]
+async fn the_log_never_quotes_an_embedding_provider() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let p = support::principal(a, "p").await;
+    let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
+    let mut w = worker(&db, valid_llm(&db, s)).await;
+    w.handler.embedder = Arc::new(RefusedEmbedder);
+    let log = LogCapture::default();
+    let _guard = log.install();
+    w.run_once().await.unwrap();
+    let log = lines(&log);
+    for says in ["generate_query failed", "synthesis stage failed"] {
+        assert!(line(&log, says).contains("HTTP status 418"), "{log:#?}");
+    }
+    assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+}
+
+/// Kills: the CLI's own words (its error line, which names the account's limit),
+/// in the line that reports a usage limit, and the status dropped from it.
+#[tokio::test]
+async fn the_log_never_quotes_the_cli() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (cli, envelope) = (dir.path().join("cli"), dir.path().join("envelope"));
+    let provider = ClaudeCliProvider::from_lookup(|name| {
+        (name == "EPISCIENCE_CLAUDE_BIN").then(|| cli.display().to_string())
+    });
+    // Written by a child, so that no fork of this process holds it open.
+    let script = format!(
+        "cat '{}'; echo 'PLANTED stderr' >&2; exit 1",
+        envelope.display()
+    );
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf '#!/bin/sh\n%s\n' \"$1\" > \"$2\" && chmod 700 \"$2\"",
+            "sh",
+        ])
+        .args([&script, &cli.display().to_string()])
+        .status()
+        .expect("sh");
+    assert!(made.success());
+    let reply = |status: Option<u16>| {
+        serde_json::json!({
+            "type": "result", "subtype": "success", "is_error": true,
+            "api_error_status": status, "terminal_reason": "api_error",
+            "result": "PLANTED result",
+        })
+        .to_string()
+    };
+    for (out, says) in [
+        (reply(Some(429)), "status=429"),
+        (reply(Some(529)), "API status 529"),
+        (reply(None), "no API connection"),
+        (String::new(), "exit status: 1"),
+    ] {
+        std::fs::write(&envelope, out).unwrap();
+        log_to_captures();
+        let log = LogCapture::default();
+        let guard = log.install();
+        provider.complete_json("q").await.expect_err("an error");
+        std::mem::drop(guard);
+        let log = lines(&log);
+        line(&log, says);
+        assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+    }
+}
+
 /// A run whose failure event cannot be written yet leaves the failure to the
 /// queue, which ends the synthesis with the job; the event is published once,
 /// after the database is ready again. The job keeps the run's reason. An event

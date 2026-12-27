@@ -39,11 +39,28 @@ impl<P> TimeLimited<P> {
                     message: format!("no answer after {}s", self.limit.as_secs()),
                 })
             });
-        if matches!(out, Err(LlmError::RateLimited { .. })) {
-            call_model::report_not_served();
+        match &out {
+            Err(LlmError::RateLimited { .. }) => call_model::report_not_served(),
+            Err(LlmError::RequestFailed { message }) => {
+                tracing::warn!(
+                    limit_secs = self.limit.as_secs(),
+                    http_status = http_status(message),
+                    message_len = message.len(),
+                    "a model API call failed"
+                );
+            }
+            _ => {}
         }
         out
     }
+}
+
+/// The status in the kernel client's message of a refused request (`API returned
+/// HTTP <status> <reason>: <body>`). The body can quote the request, so the log
+/// gets the number alone.
+fn http_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("API returned HTTP ")?;
+    rest.get(..3)?.parse().ok()
 }
 
 #[async_trait]
@@ -77,6 +94,26 @@ impl<P: LlmProvider> LlmProvider for TimeLimited<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kills: the body, or anything but the three digits, read as the status.
+    #[test]
+    fn the_status_of_a_refused_request_is_read_without_its_body() {
+        for (message, want) in [
+            (
+                "API returned HTTP 529 <unknown status code>: PLANTED",
+                Some(529),
+            ),
+            (
+                "API returned HTTP 400 Bad Request: {\"error\":\"401\"}",
+                Some(400),
+            ),
+            ("API returned HTTP é", None),
+            ("HTTP request failed: 500", None),
+            ("no answer after 180s", None),
+        ] {
+            assert_eq!(http_status(message), want, "{message}");
+        }
+    }
 
     /// Posts to a server that accepts the connection and never answers, with a
     /// client that sets no timeout, as the kernel's does.
