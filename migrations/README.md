@@ -243,6 +243,10 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
   kernel's default privileges give every new `public` table to the kernel
   application role) and adds it to the tenancy model; ratchets R1
   (`tenancy_coverage.rs`) and R4 (`privilege_matrix.rs`) fail otherwise.
+- a migration that adds, drops or changes a `tenancy_*` trigger updates
+  `tenancy_triggers.fingerprint` in the same change, and one that defines a function
+  writes `CREATE [OR REPLACE] FUNCTION public.episcience_… AS $fn$…$fn$;` in full:
+  `verify` compares both with the database (`tests/definers.rs` fails otherwise).
 - `5027` is permanently vacant: a top-level 5027 would sort before the
   consolidated baseline that creates the tables it would touch, and below the
   legacy 5028-5032 already applied by hand on legacy databases.
@@ -265,8 +269,9 @@ episcience-migrate status
 # contract v4 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
-# tenancy table, no sentinel-owned row, every derived row in its parent's
-# pair. Non-zero exit = do not deploy.
+# tenancy table, every tenancy trigger and episcience function as the
+# migrations define it, no sentinel-owned row, every derived row in its
+# parent's pair. Non-zero exit = do not deploy.
 episcience-migrate verify
 ```
 

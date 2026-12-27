@@ -620,64 +620,21 @@ async fn an_older_snapshot_does_not_get_past_the_predecessor_rules() {
     }
 }
 
-/// `verify` names each guard of 5056 and 5057 and each widening guard that is disabled or
-/// gone, and each key that is gone or no longer cascades. Kills: a guard or key left out of the check.
+/// `verify` names a guard that is disabled, and each key that is gone or no longer
+/// cascades. Kills: the guards or a key left out of the check.
 #[tokio::test]
 async fn verify_names_a_disabled_guard_and_a_missing_key() {
-    use episcience_db::catalog::{KERNEL_LINK_KEYS, KERNEL_LINK_TRIGGERS, WIDENING_TRIGGERS};
+    use episcience_db::catalog::KERNEL_LINK_KEYS;
     let w = world().await;
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
     ledger::verify(&mut conn).await.expect("all in place");
-    // Every trigger of the two tables that 5056 creates, by the database.
-    let own: Vec<(String, String)> = sqlx::query_as(
-        "SELECT tgrelid::regclass::text, tgname::text FROM pg_trigger \
-          WHERE NOT tgisinternal AND tgrelid = 'run_samples'::regclass \
-            AND tgname <> 'tenancy_05_principal' ORDER BY 2",
-    )
-    .fetch_all(&w.db.admin)
-    .await
-    .unwrap();
-    for (table, trigger) in &own {
-        assert!(
-            KERNEL_LINK_TRIGGERS
-                .iter()
-                .any(|(t, g, _)| t == table && g == trigger),
-            "{table}.{trigger} is not checked"
-        );
-    }
-    // Every table with a widening guard, by the database.
-    let widening: Vec<String> = sqlx::query_scalar(
-        "SELECT tgrelid::regclass::text FROM pg_trigger \
-          WHERE tgfoid = 'episcience_block_widening()'::regprocedure ORDER BY 1",
-    )
-    .fetch_all(&w.db.admin)
-    .await
-    .unwrap();
-    assert_eq!(widening, WIDENING_TRIGGERS.map(|(table, _, _)| table));
-    for (table, trigger, _) in KERNEL_LINK_TRIGGERS.into_iter().chain(WIDENING_TRIGGERS) {
-        let set = |how: &str| format!("ALTER TABLE {table} {how} TRIGGER {trigger}");
-        assert_eq!(admin(&w, &set("DISABLE")).await, "");
-        let e = ledger::verify(&mut conn).await.expect_err(trigger);
-        let want = format!("{table} lacks the enabled {trigger}");
-        assert!(e.to_string().contains(&want), "{e}");
-        assert_eq!(admin(&w, &set("ENABLE")).await, "");
-    }
+    let set = |how: &str| format!("ALTER TABLE blobs {how} TRIGGER tenancy_40_widening_guard");
+    assert_eq!(admin(&w, &set("DISABLE")).await, "");
+    let e = ledger::verify(&mut conn).await.expect_err("disabled");
+    let want = "blobs lacks the enabled tenancy_40_widening_guard";
+    assert!(e.to_string().contains(want), "{e}");
+    assert_eq!(admin(&w, &set("ENABLE")).await, "");
     ledger::verify(&mut conn).await.expect("enabled again");
-    for (table, trigger, _) in WIDENING_TRIGGERS {
-        let on = format!("tgname = '{trigger}' AND tgrelid = '{table}'::regclass");
-        let def = format!("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE {on}");
-        let def: String = sqlx::query_scalar(&def)
-            .fetch_one(&w.db.admin)
-            .await
-            .unwrap();
-        let drop = format!("DROP TRIGGER {trigger} ON {table}");
-        assert_eq!(admin(&w, &drop).await, "");
-        let e = ledger::verify(&mut conn).await.expect_err(trigger);
-        let want = format!("{table} lacks the enabled {trigger}");
-        assert!(e.to_string().contains(&want), "{e}");
-        assert_eq!(admin(&w, &def).await, "");
-    }
-    ledger::verify(&mut conn).await.expect("created again");
     for (table, column, parent) in KERNEL_LINK_KEYS {
         let name = format!("{table}_{column}_fkey");
         for with in ["", " ON DELETE CASCADE NOT VALID"] {

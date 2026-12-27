@@ -604,6 +604,11 @@ A row is made public only while nothing changes the rows it depends on (a synthe
 sample: its parent; a protocol: the one it supersedes). If one of them is being changed, the statement fails at once with
 `55P03`, and `PATCH /api/v1/eln/syntheses/{id}/visibility` answers 503 "try again later": repeat it.
 
+`verify` now compares every `tenancy_*` trigger (`migrations/tenancy_triggers.fingerprint`) and every `episcience_*`
+function with what the migrations define, and names each one that is missing, disabled or different. Nothing is changed:
+if it names one, find out who changed it, then put back the statement of the migration that defines it. The trigger lines
+are as Postgres prints them, so after a change of the Postgres major version look at the lines before the triggers.
+
 Rollback, on an explicit decision only: `docs/runbooks/5059-undo.sql`, the step before `5058-undo.sql`; then use a
 pre-5059 `episcience-migrate`. It touches no row.
 
