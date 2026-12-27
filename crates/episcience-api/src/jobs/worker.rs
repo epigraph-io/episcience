@@ -22,9 +22,9 @@
 //!    unresolvable → `failed: authority: …`; any operator link →
 //!    `failed: principal_operated` (kernel parity: the kernel refuses that
 //!    principal's tokens); no writable group → `failed: authority: …`. Nothing
-//!    is written for a refused job. A TRANSIENT database failure of these
-//!    checks (connection, pool, lock timeout) is not a refusal: the job goes
-//!    back to the queue;
+//!    is written for a refused job. A database failure of these checks that
+//!    may pass (connection, pool, lock timeout, a schema being changed) is not
+//!    a refusal: the job goes back to the queue;
 //! 4. run every stage stamped as that principal
 //!    ([`SynthesisJobHandler::run`] on a [`StageSession::Owner`]); a stage
 //!    refused for authority ends the job `failed: authority: …` and is never
@@ -55,7 +55,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::jobs::announce;
-use crate::jobs::session::{is_transient_db, is_transient_sqlx, OwnerSession, StageSession};
+use crate::jobs::session::{is_retryable_db, is_transient_sqlx, OwnerSession, StageSession};
 use crate::jobs::synthesis_job::{RunError, SynthesisJobHandler, SynthesisJobPayload};
 
 /// Jobs older than this are failed unrun (`expired`): a principal whose
@@ -90,6 +90,9 @@ const QUEUE_CALL_FIRST_PAUSE: Duration = Duration::from_millis(500);
 /// it doubles with each further one, up to [`MODEL_PAUSE_MAX`].
 pub const MODEL_PAUSE_FIRST: Duration = Duration::from_secs(60);
 
+/// The pause of [`announce`] after a pass that failed.
+pub const ANNOUNCE_DELAY: Duration = Duration::from_secs(60);
+
 /// The longest pause between two tries of an unavailable model (a longer
 /// retry time given by the provider wins).
 pub const MODEL_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
@@ -105,9 +108,6 @@ enum QueueArgs<'a> {
     Retry { delay_secs: f64, error: &'a str },
 }
 
-/// The most failures the queue recorded that are announced at a time.
-const ANNOUNCE_LIMIT: usize = 50;
-
 /// How long a claim holds a job without being renewed.
 pub const CLAIM_LEASE: Duration = Duration::from_secs(10 * 60);
 
@@ -120,6 +120,14 @@ const CLAIM_LOST: &str = "QC001";
 
 fn is_claim_lost(e: &sqlx::Error) -> bool {
     matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some(CLAIM_LOST))
+}
+
+/// The SQLSTATE the retry definer raises when the job has used its attempts
+/// (5047).
+const ATTEMPTS_USED: &str = "55000";
+
+fn is_attempts_used(e: &sqlx::Error) -> bool {
+    matches!(e, sqlx::Error::Database(d) if d.code().as_deref() == Some(ATTEMPTS_USED))
 }
 
 /// The failure reason for an expired job (5047's finish definer knows it).
@@ -362,7 +370,7 @@ pub enum Refusal {
     Operated,
     /// Anything else, with the reason (`authority: …`).
     Authority(String),
-    /// The checks could not be made NOW (a transient database failure): not
+    /// The checks could not be made NOW ([`is_retryable_db`]): not
     /// an answer about the principal. A job is retried, never failed for it.
     Transient(String),
 }
@@ -383,7 +391,7 @@ impl Refusal {
 /// the job, so it is `what` alone; the database's error goes to the log.
 fn unanswered(what: &str, e: &epigraph_db::DbError) -> Refusal {
     tracing::warn!(error = %e, "{what}");
-    if is_transient_db(e) {
+    if is_retryable_db(e) {
         Refusal::Transient(what.to_string())
     } else {
         Refusal::Authority(what.to_string())
@@ -412,6 +420,12 @@ pub struct Worker {
     pub model_pause: ModelPause,
     /// The first such pause ([`MODEL_PAUSE_FIRST`]; tests shorten it).
     pub model_pause_first: Duration,
+    /// How long failures are not announced after a pass that failed
+    /// ([`ANNOUNCE_DELAY`]; tests shorten it).
+    pub announce_delay: Duration,
+    /// When that pause ends (shared by clones; a restarted worker tries at
+    /// once).
+    announce_after: Arc<Mutex<Option<std::time::Instant>>>,
     /// The claim lease ([`CLAIM_LEASE`]; tests shorten it).
     pub lease: Duration,
 }
@@ -435,6 +449,8 @@ impl Worker {
             backoff: WorklistBackoff::default(),
             model_pause: ModelPause::default(),
             model_pause_first: MODEL_PAUSE_FIRST,
+            announce_delay: ANNOUNCE_DELAY,
+            announce_after: Arc::default(),
             lease: CLAIM_LEASE,
         }
     }
@@ -444,10 +460,11 @@ impl Worker {
     /// refuses the tokens of an agent that has an operator.
     ///
     /// # Errors
-    /// The [`Refusal`]. A TRANSIENT database failure (a connection, pool or
-    /// lock-timeout failure: [`is_transient_sqlx`]) is [`Refusal::Transient`]
-    /// and the job is retried; any other database failure is an authority
-    /// refusal (fail closed): the job is then failed, not run.
+    /// The [`Refusal`]. A database failure that may pass (a connection, pool
+    /// or lock-timeout failure, or a schema being changed:
+    /// [`is_retryable_db`]) is [`Refusal::Transient`] and the job is retried;
+    /// any other database failure is an authority refusal (fail closed): the
+    /// job is then failed, not run.
     pub async fn authorize(&self, principal: Uuid) -> Result<Viewer, Refusal> {
         let viewer = Viewer::resolve(&self.resolve_pool, principal)
             .await
@@ -523,10 +540,11 @@ impl Worker {
     }
 
     /// Send a job back to the queue (a transient failure), or finish it
-    /// `failed` when the retry definer refuses (the job used its attempts).
-    /// A retry call that still fails transiently after its tries is returned
-    /// as an error (logged by the loop; the job runs again once its lease is
-    /// out).
+    /// `failed` when the retry definer says the job used its attempts
+    /// ([`ATTEMPTS_USED`]). Any other failure of the call says nothing about
+    /// the attempts and is returned as an error (logged by the loop): once the
+    /// lease is out the claim definer hands the job out again, or ends it if
+    /// this was its last attempt.
     async fn retry_or_fail(
         &self,
         job: &ClaimedJob,
@@ -554,11 +572,9 @@ impl Worker {
                     reason,
                 })
             }
-            Err(e) if is_transient_sqlx(&e) || is_claim_lost(&e) => Err(e),
-            // Still this worker's claim (a lost one returned above), and the
-            // definer refuses a job that has used its attempts: finish
-            // it failed, and its synthesis if the attempt left it waiting.
-            Err(_) => {
+            // Still this worker's claim, and no attempt is left: finish the
+            // job failed, and its synthesis if the attempt left it waiting.
+            Err(e) if is_attempts_used(&e) => {
                 let workflow = job.payload["workflow_run_id"].as_str();
                 self.handler
                     .no_attempt_follows(
@@ -570,6 +586,10 @@ impl Worker {
                     )
                     .await;
                 self.failed(job, reason).await
+            }
+            Err(e) => {
+                tracing::warn!(job = %job.job_id, %reason, "the job was not put back; its claim runs out instead");
+                Err(e)
             }
         }
     }
@@ -623,20 +643,21 @@ impl Worker {
     }
 
     /// Publish `synthesis.failed` for the syntheses the queue itself ended
-    /// ([`announce`]). A failure is logged; the next claim tries again.
+    /// ([`announce::announce_failures`]). A failure is logged, and the first
+    /// claim after [`Self::announce_delay`] tries again.
     async fn announce_failures(&self) {
-        if !self.handler.publish_events {
+        let after = || {
+            self.announce_after
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let paused = after().is_some_and(|t| std::time::Instant::now() < t);
+        if paused || !self.handler.publish_events {
             return;
         }
-        for _ in 0..ANNOUNCE_LIMIT {
-            match announce::announce_one_failure(&self.scoped).await {
-                Ok(true) => {}
-                Ok(false) => return,
-                Err(e) => {
-                    tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
-                    return;
-                }
-            }
+        if let Err(e) = announce::announce_failures(&self.scoped).await {
+            tracing::warn!(error = %e, "a failed synthesis was not announced; trying again later");
+            *after() = Some(std::time::Instant::now() + self.announce_delay);
         }
     }
 
@@ -680,9 +701,10 @@ impl Worker {
     /// while the model is unavailable ([`ModelPause`]).
     ///
     /// # Errors
-    /// A database failure on a queue definer (the claim, or a finish or retry
-    /// that still fails transiently after [`QUEUE_CALL_TRIES`] tries); the
-    /// job is claimed again once its lease is out.
+    /// A database failure on a queue definer (the claim, or a finish, retry
+    /// or defer that did not go through; a transient failure is tried
+    /// [`QUEUE_CALL_TRIES`] times first). A claimed job is claimed again once
+    /// its lease is out.
     pub async fn run_once(&self) -> Result<JobOutcome, sqlx::Error> {
         if self.model_pause.active() {
             return Ok(JobOutcome::Paused);

@@ -320,7 +320,8 @@ pub struct EdgeWriteOutcome {
     /// synthesis cites their claim
     /// ([`SynthesisProvoEdgesRepository::discard_uncited_unwritten`]).
     pub discarded: u64,
-    /// The first failure, if any; the row carries it in `last_error` and one
+    /// The first failure, if any, in the kernel's own words: for the log. The
+    /// row carries [`SynthesisError::recorded_reason`] in `last_error` and one
     /// more `attempt_count`, and the remaining rows were not attempted.
     pub failure: Option<String>,
     /// The failure is the database refusing the write to this principal
@@ -410,12 +411,14 @@ pub async fn stage6_write_edges_conn(
         .await
         .map_err(|e| stage_error(&e))?;
     for edge in pending {
-        let written: Result<Uuid, String> =
+        // An error is what the log gets and what the row gets.
+        let written: Result<Uuid, (String, String)> =
             if !is_provo_edge_shape(&edge.predicate, &edge.target_kind) {
-                Err(format!(
+                let own = format!(
                     "refused: ({}, {}) is not a synthesis PROV edge shape",
                     edge.predicate, edge.target_kind
-                ))
+                );
+                Err((own.clone(), own))
             } else {
                 let mut sp = conn.begin().await.map_err(|e| stage_error(&e))?;
                 match epigraph_db::EdgeRepository::create(
@@ -438,7 +441,14 @@ pub async fn stage6_write_edges_conn(
                     Err(e) => {
                         outcome.refused = is_write_refusal(&e);
                         sp.rollback().await.map_err(|e| stage_error(&e))?;
-                        Err(e.to_string())
+                        let detail = e.to_string();
+                        let reason = if outcome.refused {
+                            SynthesisError::WriteRefused(detail.clone())
+                        } else {
+                            SynthesisError::EdgeWrite(detail.clone())
+                        }
+                        .recorded_reason();
+                        Err((detail, reason))
                     }
                 }
             };
@@ -470,18 +480,18 @@ pub async fn stage6_write_edges_conn(
                 .await;
                 outcome.written.push(edge_id);
             }
-            Err(msg) => {
+            Err((detail, reason)) => {
                 SynthesisProvoEdgesRepository::record_failure(
                     &mut *conn,
                     synthesis_id,
                     &edge.predicate,
                     &edge.target_kind,
                     edge.target_id,
-                    &msg,
+                    &reason,
                 )
                 .await
                 .map_err(|e| stage_error(&e))?;
-                outcome.failure = Some(msg);
+                outcome.failure = Some(detail);
                 return Ok(outcome);
             }
         }
