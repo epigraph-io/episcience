@@ -233,8 +233,10 @@ Row guards (5035) are SECURITY INVOKER and fire in name order: require /
 inherit, parent-pinned (a row's parent, prerequisites, superseded protocol
 and attached claim are fixed at insert), author, claim guard / job
 principal, owner-immutable / derived-pin, widening guard (syntheses,
-samples and, from 5058, protocols: interlock
-`episcience.allow_widen` plus every input public), publish rule, and one
+samples, from 5058 protocols and from 5059 blobs: interlock
+`episcience.allow_widen` plus every input public; from 5059 it locks the parent,
+prerequisites, predecessor or sample it judges by, and never waits for one: `55P03`
+while it is being changed), publish rule, and one
 maintenance-owned DEFINER: the statement-level propagation of a parent's pair
 to its children (a child sample follows only while it carries the parent's
 old pair; another group's child is never re-owned, and a change that would
@@ -342,6 +344,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_lock_readable` | 5051, 5056 | `episcience_rw` | locks one synthesis, sample, claim or workflow `FOR SHARE` until the transaction ends, for the insert guards and for `figures.rs::link_all`; only a row the caller may read, and it says nothing about any other id |
+| `episcience_lock_widening_inputs` | 5059 | `episcience_rw` | locks syntheses, samples or protocols `FOR SHARE NOWAIT` until the transaction ends, for the widening guard: it holds its own row by then, so waiting could close a circle with the sweep or with a sample's propagation. Only rows the caller may read; it says nothing about any other id. A member claim is not locked: one narrowed later is followed by the next maintenance sweep |
 | `episcience_owner_worklist` | 5037, 5054 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; from 5054 by the kernel's live memberships (C20), the rule the worker's own session is resolved by, so a member through a role counts while the role does; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
 | `episcience_maint_sweep_narrowed` | 5037, 5050, 5052 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it). From 5052 a public version of a `group` protocol becomes `group` as well, along the chain of versions |

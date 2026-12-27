@@ -170,6 +170,14 @@ reason every object an EpiScience migration creates or references is
   last attempt recorded no result with reasons that say so. No row changes. Undo
   (operator request only; the step before `5057-undo.sql`):
   `docs/runbooks/5058-undo.sql`.
+- `5059_widening_inputs_locked.sql` — `tenancy_40_widening_guard` on `blobs` too:
+  a `group` blob becomes `public` only with the interlock, and a blob of a sample
+  only when the sample is public. The guard now locks the rows it judges by (the
+  parent and the prerequisites of a synthesis, the parent of a sample, the
+  predecessor of a protocol, the sample of a blob) without waiting: while one of
+  them is being changed the widening is refused with `55P03`, and can be repeated.
+  No row changes. Undo (operator request only; the step before `5058-undo.sql`):
+  `docs/runbooks/5059-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.

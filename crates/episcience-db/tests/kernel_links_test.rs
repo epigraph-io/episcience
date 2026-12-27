@@ -898,6 +898,7 @@ async fn no_other_statement_makes_a_group_protocol_public() {
 /// (the re-apply fails on "already exists"), an owner or a grant lost.
 #[tokio::test]
 async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
+    const UNDO_5059: &str = include_str!("../../../docs/runbooks/5059-undo.sql");
     const UNDO: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const SOURCES: [(&str, &str); 2] = [
         (
@@ -938,6 +939,7 @@ async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
     }
     assert_eq!(guarded(&w).await, 1);
 
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO).execute(a).await), "");
     for ((name, source), f) in SOURCES.iter().zip(&applied) {
         let back = shape(&w, name).await;
@@ -957,7 +959,9 @@ async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
         .expect_err("5058 is pending");
     let pending = "version 5058 is embedded but not recorded (pending)";
     assert!(e.to_string().contains(pending), "{e}");
-    ledger::run(&mut conn).await.expect("5058 re-applies");
+    ledger::run(&mut conn)
+        .await
+        .expect("5058 and 5059 re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
     for ((name, _), f) in SOURCES.iter().zip(&applied) {
         assert_eq!(&shape(&w, name).await, f, "{name}: as first applied");
@@ -965,6 +969,436 @@ async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
     assert_eq!(guarded(&w).await, 1);
     let after: String = sqlx::query_scalar(rows).fetch_one(a).await.unwrap();
     assert_eq!(after, stored, "{first}");
+}
+
+// ─── 5059: the widening guard on blobs, and the lock on what a widening reads ──
+
+/// Ends a statement that waits for a row after ten seconds, with 57014 and not the
+/// 55P03 of a refused lock: a guard that waits fails its test and does not hang it.
+async fn no_waiting(tx: &mut sqlx::PgConnection) {
+    sqlx::query("SET LOCAL statement_timeout = '10s'")
+        .execute(tx)
+        .await
+        .expect("statement_timeout");
+}
+
+/// One statement as an administrator with the interlock set, committed when it
+/// succeeds.
+async fn admin_widens(w: &World, sql: &str) -> String {
+    let mut tx = w.db.admin.begin().await.expect("begin");
+    no_waiting(&mut tx).await;
+    sqlx::query("SELECT set_config('episcience.allow_widen', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("interlock");
+    let out = outcome(sqlx::query(sql).execute(&mut *tx).await);
+    if out.is_empty() {
+        tx.commit().await.expect("commit");
+    }
+    out
+}
+
+async fn blob(w: &World, vis: &str, sample: Option<Uuid>) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO blobs (id, filename, mime_type, size_bytes, content_hash, uploader_id, \
+                            sample_id, owner_group_id, visibility) \
+         VALUES ($1, 'f', 'image/png', 1, decode(repeat('04', 32), 'hex'), $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(w.owner.agent)
+    .bind(sample)
+    .bind(w.team)
+    .bind(vis)
+    .execute(&w.db.admin)
+    .await
+    .expect("blob");
+    id
+}
+
+async fn synthesis(w: &World, vis: &str, owner: Uuid, inputs: (Option<Uuid>, &[Uuid])) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO syntheses (id, query, agent_id, status, subgraph_snapshot, clustering_method, \
+                                llm_provider, llm_model, content_hash, visibility, owner_group_id, \
+                                parent_synthesis_id, prereq_synthesis_ids) \
+         VALUES ($1, 'q', $2, 'pending', '{}'::jsonb, 'signed_louvain', 'p', 'm', \
+                 decode(repeat('00', 32), 'hex'), $3, $4, $5, $6)",
+    )
+    .bind(id)
+    .bind(w.owner.agent)
+    .bind(vis)
+    .bind(owner)
+    .bind(inputs.0)
+    .bind(inputs.1)
+    .execute(&w.db.admin)
+    .await
+    .expect("synthesis");
+    id
+}
+
+async fn child_sample(w: &World, parent: Uuid) -> Uuid {
+    let id = Uuid::new_v4();
+    let sql = format!(
+        "INSERT INTO samples (id, name, sample_type, prepared_by, content_hash, owner_group_id, \
+                              visibility, parent_sample_id) \
+         VALUES ('{id}', 's', 'chemical', '{}', decode(repeat('01', 32), 'hex'), '{}', 'group', \
+                 '{parent}')",
+        w.owner.agent, w.team
+    );
+    assert_eq!(admin(w, &sql).await, "");
+    id
+}
+
+async fn visibility_of(w: &World, table: &str, id: Uuid) -> String {
+    sqlx::query_scalar(&format!(
+        "SELECT visibility::text FROM {table} WHERE id = '{id}'"
+    ))
+    .fetch_one(&w.db.admin)
+    .await
+    .expect("the row")
+}
+
+fn publish(table: &str, id: Uuid) -> String {
+    format!("UPDATE {table} SET visibility = 'public' WHERE id = '{id}'")
+}
+
+/// A group blob becomes public only with the interlock, whoever asks, and a blob of
+/// a sample only with the sample; publishing the sample still carries its blobs.
+/// Kills: the guard left off `blobs`, the interlock or the sample not looked at, a
+/// guard that stops the sample's own propagation.
+#[tokio::test]
+async fn a_blob_is_made_public_only_with_the_interlock_and_its_sample() {
+    let w = world().await;
+    let interlock = "42501|widening a blobs row to public needs the widening interlock";
+    let lone = blob(&w, "group", None).await;
+    let v = viewer_of(&w.db.admin, w.owner.agent).await;
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    let refused = outcome(sqlx::query(&publish("blobs", lone)).execute(&mut *tx).await);
+    assert_eq!(refused, interlock);
+    tx.rollback().await.expect("rollback");
+    assert_eq!(admin(&w, &publish("blobs", lone)).await, interlock);
+    assert_eq!(visibility_of(&w, "blobs", lone).await, "group");
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    let rename = format!("UPDATE blobs SET filename = 'g' WHERE id = '{lone}'");
+    let renamed = outcome(sqlx::query(&rename).execute(&mut *tx).await);
+    assert_eq!(renamed, "", "other columns need no interlock");
+    tx.rollback().await.expect("rollback");
+    assert_eq!(
+        run_as(&w, &w.owner, &publish("blobs", lone)).await,
+        Ok(1),
+        "with the interlock"
+    );
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    let narrow = publish("blobs", lone).replace("'public'", "'group'");
+    let narrowed = outcome(sqlx::query(&narrow).execute(&mut *tx).await);
+    assert_eq!(narrowed, "", "narrowing needs no interlock");
+    tx.rollback().await.expect("rollback");
+
+    let s = sample(&w.db.admin, &w.owner, "group", w.team).await;
+    let of_sample = blob(&w, "group", Some(s)).await;
+    assert_eq!(
+        admin_widens(&w, &publish("blobs", of_sample)).await,
+        format!("42501|blob {of_sample} cannot be public: its sample is not public")
+    );
+    let alone = run_as(&w, &w.owner, &publish("blobs", of_sample)).await;
+    assert!(
+        alone.is_err(),
+        "a blob of a sample is not edited by itself: {alone:?}"
+    );
+    assert_eq!(visibility_of(&w, "blobs", of_sample).await, "group");
+    assert_eq!(run_as(&w, &w.owner, &publish("samples", s)).await, Ok(1));
+    assert_eq!(visibility_of(&w, "blobs", of_sample).await, "public");
+}
+
+/// Every table with a `visibility` has the widening guard, or takes its pair from a
+/// parent and cannot be edited by itself, or is not updated by the application at
+/// all. Kills: a guard dropped, a pin with a condition counted as a full one; fails
+/// when a new table has none of the three.
+#[tokio::test]
+async fn every_table_with_a_visibility_is_guarded_against_a_direct_widening() {
+    let w = world().await;
+    let rows: Vec<(String, bool, bool, bool)> = sqlx::query_as(
+        "SELECT c.relname::text, \
+                EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgenabled = 'O' \
+                          AND t.tgfoid = 'episcience_block_widening()'::regprocedure), \
+                EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgenabled = 'O' \
+                          AND t.tgfoid = 'episcience_derived_pinned()'::regprocedure \
+                          AND t.tgqual IS NULL), \
+                has_any_column_privilege('episcience_rw', c.oid, 'UPDATE') \
+           FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'visibility' \
+          WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r' AND NOT a.attisdropped \
+            AND c.relname = ANY ($1) ORDER BY 1",
+    )
+    .bind(&ledger::EPISCIENCE_TABLES[..])
+    .fetch_all(&w.db.admin)
+    .await
+    .unwrap();
+    let named = |pick: fn(&(String, bool, bool, bool)) -> bool| -> Vec<&str> {
+        rows.iter()
+            .filter(|r| pick(r))
+            .map(|r| r.0.as_str())
+            .collect()
+    };
+    assert_eq!(
+        named(|r| r.1),
+        ["blobs", "protocols", "samples", "syntheses"]
+    );
+    assert_eq!(named(|r| r.2).len(), 9, "{rows:?}");
+    assert_eq!(named(|r| !r.1 && !r.2), ["countersignatures"]);
+    assert!(
+        named(|r| !r.3).contains(&"countersignatures"),
+        "insert only"
+    );
+}
+
+/// While a row that a widening is judged by is being narrowed, the widening is
+/// refused at once with 55P03, whoever owns that row; when the narrowing is through
+/// it is refused for good, and when it is given up it succeeds. Kills: the lock left
+/// out for a protocol, a sample, a parent, a prerequisite or a blob; a lock under
+/// the caller's own row security, which misses another group's row; one that waits;
+/// one too weak to meet an UPDATE.
+#[tokio::test]
+async fn a_widening_is_refused_while_its_input_is_being_narrowed() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let theirs = w.stranger.personal_group;
+    let mut cases = Vec::new();
+    for _ in ["committed", "given up"] {
+        let first = protocol(&w, &w.owner, ("public", w.team), None, None).await;
+        let next = protocol(&w, &w.owner, ("group", w.team), None, Some(first)).await;
+        let s = sample(a, &w.owner, "public", w.team).await;
+        let child = child_sample(&w, s).await;
+        let y = synthesis(&w, "public", theirs, (None, &[])).await;
+        let refined = synthesis(&w, "group", w.team, (Some(y), &[])).await;
+        let still = synthesis(&w, "public", w.team, (None, &[])).await;
+        let pre = synthesis(&w, "public", theirs, (None, &[])).await;
+        let based = synthesis(&w, "group", w.team, (Some(still), &[still, pre])).await;
+        cases.push([
+            ("protocols", first, next),
+            ("samples", s, child),
+            ("syntheses", y, refined),
+            ("syntheses", pre, based),
+        ]);
+    }
+    for (through, cases) in [true, false].into_iter().zip(cases) {
+        for (table, input, id) in cases {
+            let mut narrowing = a.begin().await.expect("begin");
+            let narrow = publish(table, input).replace("'public'", "'group'");
+            sqlx::query(&narrow)
+                .execute(&mut *narrowing)
+                .await
+                .expect("narrow");
+            let widen = publish(table, id);
+            let tried = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                run_as(&w, &w.owner, &widen),
+            )
+            .await
+            .expect("a widening never waits for its input");
+            let refused = tried.expect_err("the input is being changed");
+            assert!(refused.starts_with("55P03|"), "{table}: {refused}");
+            if through {
+                narrowing.commit().await.expect("commit");
+                let refused = run_as(&w, &w.owner, &widen).await.expect_err(table);
+                assert!(refused.starts_with("42501|"), "{table}: {refused}");
+                assert_eq!(visibility_of(&w, table, id).await, "group");
+            } else {
+                narrowing.rollback().await.expect("rollback");
+                assert_eq!(run_as(&w, &w.owner, &widen).await, Ok(1), "{table}");
+            }
+        }
+    }
+
+    // Another group's sample is not narrowed over this child; any change of it counts.
+    let s = sample(a, &w.stranger, "public", theirs).await;
+    let child = child_sample(&w, s).await;
+    let mut changing = a.begin().await.expect("begin");
+    let touch = format!("UPDATE samples SET name = 't' WHERE id = '{s}'");
+    sqlx::query(&touch)
+        .execute(&mut *changing)
+        .await
+        .expect("touch");
+    let refused = run_as(&w, &w.owner, &publish("samples", child)).await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|refused| refused.starts_with("55P03|")),
+        "{refused:?}"
+    );
+    changing.rollback().await.expect("rollback");
+    assert_eq!(
+        run_as(&w, &w.owner, &publish("samples", child)).await,
+        Ok(1)
+    );
+
+    // A blob left `group` under a public sample.
+    let s = sample(a, &w.owner, "public", w.team).await;
+    let b = blob(&w, "public", Some(s)).await;
+    let stray = publish("blobs", b).replace("'public'", "'group'");
+    assert_eq!(admin(&w, &stray).await, "");
+    let mut narrowing = a.begin().await.expect("begin");
+    let touch = format!("UPDATE samples SET name = 't' WHERE id = '{s}'");
+    sqlx::query(&touch)
+        .execute(&mut *narrowing)
+        .await
+        .expect("touch");
+    let refused = admin_widens(&w, &publish("blobs", b)).await;
+    assert!(refused.starts_with("55P03|"), "{refused}");
+    narrowing.rollback().await.expect("rollback");
+    assert_eq!(admin_widens(&w, &publish("blobs", b)).await, "");
+}
+
+/// A narrowing of an input waits for a widening that is under way. Kills: the lock
+/// left out, or released before the widening's transaction ends.
+#[tokio::test]
+async fn a_narrowing_waits_for_an_open_widening() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let first = protocol(&w, &w.owner, ("public", w.team), None, None).await;
+    let next = protocol(&w, &w.owner, ("group", w.team), None, Some(first)).await;
+    let v = viewer_of(a, w.owner.agent).await;
+    let mut widening = w.app.write_as(&v).await.expect("write_as");
+    for sql in [
+        "SELECT set_config('episcience.allow_widen', 'yes', true)".to_string(),
+        publish("protocols", next),
+    ] {
+        sqlx::query(&sql)
+            .execute(&mut *widening)
+            .await
+            .expect("widen");
+    }
+    let narrow = publish("protocols", first).replace("'public'", "'group'");
+    let mut other = a.begin().await.expect("begin");
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *other)
+        .await
+        .unwrap();
+    let waited = outcome(sqlx::query(&narrow).execute(&mut *other).await);
+    assert!(waited.starts_with("55P03|"), "{waited}");
+    other.rollback().await.expect("rollback");
+    widening.commit().await.expect("commit");
+    assert_eq!(admin(&w, &narrow).await, "");
+}
+
+/// `episcience_lock_widening_inputs` answers the same for a row the caller cannot
+/// read, locked by someone else or not, and for no row, and takes no lock on it; on
+/// a row the caller can read it takes one. Kills: the caller's own check left out of
+/// any arm, or made on the definer's rights.
+#[tokio::test]
+async fn the_widening_lock_takes_only_rows_the_caller_can_read() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let mine = w.owner.personal_group;
+    let v = viewer_of(a, w.stranger.agent).await;
+    for (vis, readable) in [("group", false), ("public", true)] {
+        for (kind, table, id) in [
+            (
+                "synthesis",
+                "syntheses",
+                synthesis(&w, vis, mine, (None, &[])).await,
+            ),
+            ("sample", "samples", sample(a, &w.owner, vis, mine).await),
+            (
+                "protocol",
+                "protocols",
+                protocol(&w, &w.owner, (vis, mine), None, None).await,
+            ),
+        ] {
+            let call = format!(
+                "SELECT public.episcience_lock_widening_inputs('{kind}', ARRAY['{}', '{id}', NULL]::uuid[])",
+                Uuid::new_v4()
+            );
+            let held = format!("SELECT 1 FROM {table} WHERE id = '{id}' FOR NO KEY UPDATE NOWAIT");
+            let mut tx = w.app.write_as(&v).await.expect("write_as");
+            assert_eq!(outcome(sqlx::query(&call).execute(&mut *tx).await), "");
+            let free = admin(&w, &held).await.is_empty();
+            assert_eq!(free, !readable, "{vis} {kind}");
+            tx.rollback().await.expect("rollback");
+
+            let mut busy = a.begin().await.expect("begin");
+            sqlx::query(&held).execute(&mut *busy).await.expect("held");
+            let mut tx = w.app.write_as(&v).await.expect("write_as");
+            no_waiting(&mut tx).await;
+            let told = outcome(sqlx::query(&call).execute(&mut *tx).await);
+            assert_eq!(told.starts_with("55P03|"), readable, "{vis} {kind}: {told}");
+            assert_eq!(told.is_empty(), !readable, "{vis} {kind}: {told}");
+        }
+    }
+    let unknown = "SELECT public.episcience_lock_widening_inputs('claim', ARRAY[]::uuid[])";
+    assert_eq!(
+        admin(&w, unknown).await,
+        "22023|episcience lock: unknown kind claim"
+    );
+}
+
+/// `5059-undo.sql` refuses a second run, puts back 5058's body and takes the guard
+/// off `blobs` and the lock away; `run` re-applies 5059 to the same function and
+/// trigger, and no row changes. Kills: a body not restored, a trigger or the lock
+/// left behind (the re-apply fails on "already exists"), an owner or a grant lost.
+#[tokio::test]
+async fn the_5059_undo_restores_the_guard_of_5058_and_run_reapplies_it() {
+    const UNDO: &str = include_str!("../../../docs/runbooks/5059-undo.sql");
+    const BEFORE: &str = include_str!("../../../migrations/5058_protocol_widening_guard.sql");
+    /// Every EpiScience function (body, owner, grants, settings) and trigger.
+    async fn shape(w: &World) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT oid::regprocedure::text, \
+                    concat_ws('|', pg_get_functiondef(oid), proowner::regrole, proacl) \
+               FROM pg_proc WHERE pronamespace = 'public'::regnamespace \
+                AND proname LIKE 'episcience\\_%' \
+             UNION ALL \
+             SELECT tgrelid::regclass || '.' || tgname, pg_get_triggerdef(oid) || tgenabled::text \
+               FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'tenancy\\_%' ORDER BY 1",
+        )
+        .fetch_all(&w.db.admin)
+        .await
+        .expect("shape")
+    }
+    async fn body(w: &World) -> String {
+        sqlx::query_scalar("SELECT prosrc FROM pg_proc WHERE proname = 'episcience_block_widening'")
+            .fetch_one(&w.db.admin)
+            .await
+            .expect("one function")
+    }
+    let w = world().await;
+    let a = &w.db.admin;
+    blob(&w, "group", None).await;
+    let rows = "SELECT jsonb_agg(to_jsonb(b))::text FROM blobs b";
+    let stored: String = sqlx::query_scalar(rows).fetch_one(a).await.unwrap();
+    let applied = shape(&w).await;
+    assert!(!BEFORE.contains(&body(&w).await), "5059's");
+
+    assert_eq!(outcome(sqlx::raw_sql(UNDO).execute(a).await), "");
+    assert!(BEFORE.contains(&body(&w).await), "restored");
+    let undone = shape(&w).await;
+    let gone: Vec<&str> = applied
+        .iter()
+        .filter(|x| undone.iter().all(|y| x.0 != y.0))
+        .map(|x| x.0.as_str())
+        .collect();
+    assert_eq!(
+        gone,
+        [
+            "blobs.tenancy_40_widening_guard",
+            "episcience_lock_widening_inputs(text,uuid[])"
+        ]
+    );
+    assert_eq!(undone.len() + 2, applied.len());
+    let again = outcome(sqlx::raw_sql(UNDO).execute(a).await);
+    assert!(again.contains("5059 is not recorded"), "{again}");
+
+    let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+    let e = ledger::verify(&mut conn)
+        .await
+        .expect_err("5059 is pending");
+    let pending = "version 5059 is embedded but not recorded (pending)";
+    assert!(e.to_string().contains(pending), "{e}");
+    ledger::run(&mut conn).await.expect("5059 re-applies");
+    ledger::verify(&mut conn).await.expect("verify passes");
+    assert_eq!(shape(&w).await, applied, "as first applied");
+    let after: String = sqlx::query_scalar(rows).fetch_one(a).await.unwrap();
+    assert_eq!(after, stored);
 }
 
 /// A workflow the writer cannot read is refused as one that does not exist.
@@ -994,6 +1428,7 @@ async fn a_hidden_workflow_is_refused_as_one_that_does_not_exist() {
 #[tokio::test]
 async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5059: &str = include_str!("../../../docs/runbooks/5059-undo.sql");
     const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const LIST: &str = include_str!("../../../docs/runbooks/5057-protocol-owners.sql");
@@ -1009,6 +1444,7 @@ async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     protocol(&w, &w.stranger, ("public", theirs), None, None).await;
     assert_eq!(listed(a).await, vec![]);
 
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     let old = Uuid::new_v4();
@@ -1061,6 +1497,7 @@ async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     assert_eq!(all(&w, &left).await, 0);
 
     // Before 5056 there is no such column, and the script still runs.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
@@ -1411,6 +1848,7 @@ async fn a_narrowed_hypothesis_hides_the_runs_samples() {
 #[tokio::test]
 async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5059: &str = include_str!("../../../docs/runbooks/5059-undo.sql");
     const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const BEFORE: [(&str, &str); 2] = [
@@ -1445,6 +1883,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     let s = sample(a, &w.owner, "public", mine).await;
     link(&w, r, s, "consumed").await;
     assert!(undo(&w).await.contains("a later EpiScience migration"));
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert!(undo(&w).await.contains("runs name samples"));
@@ -1477,7 +1916,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     assert_eq!(key, "FOREIGN KEY (supersedes) REFERENCES protocols(id)");
 
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5056 to 5058 re-apply");
+    ledger::run(&mut conn).await.expect("5056 to 5059 re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
 }
 
@@ -1493,6 +1932,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
 async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
     const MIGRATION_5056: &str = include_str!("../../../migrations/5056_kernel_contract_v3.sql");
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5059: &str = include_str!("../../../docs/runbooks/5059-undo.sql");
     const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const UNDO_5054: &str = include_str!("../../../docs/runbooks/5054-undo.sql");
@@ -1583,6 +2023,7 @@ async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
     for round in ["first", "again"] {
         // One step back, to a database that has 5056 and not 5057, and forward.
         for step in ["alone", "with 5056"] {
+            assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
             assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
             assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
             let again = outcome(sqlx::raw_sql(UNDO_5057).execute(a).await);
@@ -1643,12 +2084,13 @@ async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
         ledger::run(&mut conn).await.expect("v2 to v4");
         ledger::verify(&mut conn).await.expect("verify passes");
         assert_eq!(knows(&w).await, [true, true, true, true], "{round}: at v4");
-        assert_eq!(head(&w).await, 5058, "{round}");
+        assert_eq!(head(&w).await, 5059, "{round}");
         assert_eq!(rows(&w).await, before, "{round}: upgraded");
         assert_eq!(shape(&w).await, at_v4, "{round}: as first applied");
     }
 
     // v2 still means C20 after the undos, and 5054's own undo comes next.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5059).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");

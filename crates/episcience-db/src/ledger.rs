@@ -572,6 +572,10 @@ pub const PROTOCOL_IDS_VERSION: i64 = 5057;
 /// no result.
 pub const PROTOCOL_WIDENING_VERSION: i64 = 5058;
 
+/// The widening guard on `blobs`, and the lock every widening takes on the rows it
+/// is judged by.
+pub const WIDENING_INPUTS_VERSION: i64 = 5059;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
@@ -716,7 +720,8 @@ mod tests {
                 LIVE_WORKLIST_VERSION,
                 KERNEL_LINKS_VERSION,
                 PROTOCOL_IDS_VERSION,
-                PROTOCOL_WIDENING_VERSION
+                PROTOCOL_WIDENING_VERSION,
+                WIDENING_INPUTS_VERSION
             ]
         );
     }

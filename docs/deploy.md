@@ -235,7 +235,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
 # `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
-# versions (5052)"). 5051, 5054 and 5056 to 5058 need neither. One `run` applies every pending version.
+# versions (5052)"). 5051, 5054 and 5056 to 5059 need neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -584,6 +584,28 @@ Then run `episcience-maint tick`, which narrows its later versions too, and `epi
 
 Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
 pre-5057 `episcience-migrate`. It touches no row.
+
+## The widening guard on blobs, and its locks (5059)
+
+```sh
+episcience-migrate run      # 5059: a blob is made public under the rule of the other tables
+episcience-migrate verify   # must exit 0
+```
+
+Order: `run`, then `verify`, then the new binaries. The previous binaries run on it, and the new ones run without it; the
+previous `episcience-migrate verify` refuses the version.
+
+No row changes. It takes a short lock on `blobs` (5 s lock timeout: if `run` fails, nothing of 5059 was applied; run it
+again). No service makes a blob public after it is written, except with its sample. In SQL, first run
+`SELECT set_config('episcience.allow_widen', 'yes', true);` in the same transaction; a blob of a sample follows its
+sample and is not changed by itself.
+
+A row is made public only while nothing changes the rows it depends on (a synthesis: its parent and prerequisites; a
+sample: its parent; a protocol: the one it supersedes). If one of them is being changed, the statement fails at once with
+`55P03`, and `PATCH /api/v1/eln/syntheses/{id}/visibility` answers 503 "try again later": repeat it.
+
+Rollback, on an explicit decision only: `docs/runbooks/5059-undo.sql`, the step before `5058-undo.sql`; then use a
+pre-5059 `episcience-migrate`. It touches no row.
 
 ## The widening guard on protocols (5058)
 

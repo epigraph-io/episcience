@@ -602,10 +602,14 @@ async fn the_5047_undo_puts_running_jobs_back() {
     admin_job(a, s, h1.agent, "queued", "-1 minute").await;
     let w = login_pool(&db, WORKER_LOGIN).await;
     assert_eq!(claim_next(&w).await.expect("claimed").0, s);
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5059-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5059 is undone first");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5058-undo.sql"))
         .execute(a)
         .await
-        .expect("5058 is undone first");
+        .expect("5058 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5057-undo.sql"))
         .execute(a)
         .await
@@ -885,8 +889,12 @@ async fn each_definer_runs_only_for_its_role_and_the_maintenance_login_holds_no_
     let db = TestDb::fresh().await;
     let a = &db.admin;
     // (signature, which of app / worker / maint may execute it)
-    let expected: [(&str, [bool; 3]); 14] = [
+    let expected: [(&str, [bool; 3]); 15] = [
         ("episcience_lock_readable(text,uuid)", [true, true, false]),
+        (
+            "episcience_lock_widening_inputs(text,uuid[])",
+            [true, true, false],
+        ),
         (
             "episcience_members_all_public(text,uuid)",
             [true, true, false],

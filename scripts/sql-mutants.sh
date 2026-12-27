@@ -65,6 +65,9 @@
 #   5057: the two id rules, and the isolation rule of the predecessor and the id
 #   rule.
 #   5058: the widening guard on protocols, its interlock and its predecessor rule.
+#   5059: the same on blobs with the sample rule, the lock on each kind of input of a
+#   widening, and the lock helper waiting, too weak, or answering for rows the
+#   caller cannot read.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -88,8 +91,8 @@ SKIPS="--skip the_5035_undo_script_reverts_and_5035_reapplies --skip the_rollbac
 SKIPS="$SKIPS --skip the_coverage_predicate_names_each_drift --skip the_owner_scope_predicate_names_each_drift"
 SKIPS="$SKIPS --skip the_policy_shape_predicate_names_each_drift --skip the_privilege_predicate_names_each_drift"
 SKIPS="$SKIPS --skip verify_refuses_each_catalog_drift_and_names_it --skip verify_refuses_each_policy_or_guard_drift_and_names_it"
-# Likewise for 5056 to 5058: their undo and redo compare the whole catalog.
-SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_or_v3_database_upgrades_to_v4_and_goes_back --skip the_5058_undo_restores_the_two_functions_and_run_reapplies_it"
+# Likewise for 5056 to 5059: their undo and redo compare the whole catalog.
+SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_or_v3_database_upgrades_to_v4_and_goes_back --skip the_5058_undo_restores_the_two_functions_and_run_reapplies_it --skip the_5059_undo_restores_the_guard_of_5058_and_run_reapplies_it"
 
 # name | SQL applied to the clone (one line).
 MUTANTS=$(cat <<'EOF'
@@ -320,6 +323,18 @@ drop the widening guard on protocols|DROP TRIGGER tenancy_40_widening_guard ON p
 a protocol is widened without the interlock|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, '    IF coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN', '    IF TG_TABLE_NAME <> ''protocols'' AND coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 a protocol is widened over a group predecessor|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'AND p.visibility = ''public''', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 a protocol is widened over a predecessor that is gone|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'AND NOT EXISTS (SELECT 1 FROM protocols p', 'AND EXISTS (SELECT 1 FROM protocols p WHERE p.id = NEW.supersedes) AND NOT EXISTS (SELECT 1 FROM protocols p'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+drop the widening guard on blobs|DROP TRIGGER tenancy_40_widening_guard ON public.blobs;
+a blob is widened without the interlock|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, '    IF coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN', '    IF TG_TABLE_NAME <> ''blobs'' AND coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a blob is widened over a group sample|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, ' AND s.visibility = ''public''', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a synthesis is widened without locking its parent|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'array_append(NEW.prereq_synthesis_ids, NEW.parent_synthesis_id)', 'NEW.prereq_synthesis_ids'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a synthesis is widened without locking its prerequisites|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'array_append(NEW.prereq_synthesis_ids, NEW.parent_synthesis_id)', 'ARRAY[NEW.parent_synthesis_id]'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol is widened without locking its predecessor|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'ARRAY[NEW.supersedes]', 'ARRAY[NULL]::uuid[]'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a blob is widened without locking its sample|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'ARRAY[NEW.sample_id]', 'ARRAY[NULL]::uuid[]'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a sample is widened without locking its parent|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'ARRAY[NEW.parent_sample_id]', 'ARRAY[NULL]::uuid[]'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the widening lock waits|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_widening_inputs(text,uuid[])'::regprocedure) INTO d; m := replace(d, ' NOWAIT', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the widening lock does not meet an update|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_widening_inputs(text,uuid[])'::regprocedure) INTO d; m := replace(d, 'FOR SHARE NOWAIT', 'FOR KEY SHARE NOWAIT'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the widening lock answers for rows the caller cannot read|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_lock_widening_inputs(text,uuid[])'::regprocedure) INTO d; m := replace(d, '(v_all OR ', '(true OR '); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+the widening lock runs under the caller's row security|ALTER FUNCTION public.episcience_lock_widening_inputs(text,uuid[]) SECURITY INVOKER;
 EOF
 )
 

@@ -60,9 +60,14 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 20] = [
+pub const DEFINERS: [Definer; 21] = [
     Definer {
         signature: "episcience_lock_readable(text,uuid)",
+        execute: Some("episcience_rw"),
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_lock_widening_inputs(text,uuid[])",
         execute: Some("episcience_rw"),
         lock_timeout: None,
     },
@@ -959,8 +964,13 @@ pub const KERNEL_LINK_TRIGGERS: [(&str, &str, &str); 13] = [
 ];
 
 /// The guards of a change from `group` to `public`, as (table, trigger, function): on
-/// syntheses and samples since 5035, on protocols since 5058.
-pub const WIDENING_TRIGGERS: [(&str, &str, &str); 3] = [
+/// syntheses and samples since 5035, on protocols since 5058, on blobs since 5059.
+pub const WIDENING_TRIGGERS: [(&str, &str, &str); 4] = [
+    (
+        "blobs",
+        "tenancy_40_widening_guard",
+        "episcience_block_widening",
+    ),
     (
         "protocols",
         "tenancy_40_widening_guard",
