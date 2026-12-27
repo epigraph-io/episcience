@@ -100,7 +100,7 @@ What EpiScience holds on its side of each:
   the id it names, which its content hash covers. Triggers hold the rest: a
   version is written only over a protocol that exists, and a superseded protocol
   is deleted only with its workflow (or in one statement with its versions).
-  Version 4 adds the id rules below.
+  Version 4 adds the id rules and the owner rule below.
 - **`run_samples`** takes its sample's pair and follows it. A run whose
   hypothesis is a `group` claim takes only `group` samples of that claim's
   group; the links of a run whose hypothesis the reader cannot read are hidden;
@@ -124,6 +124,11 @@ did before 5056: it never changes, and an id that a version still names is not
 given to another protocol, whoever writes it. This rule and the refusal to
 delete a superseded protocol read what is committed now, so a protocol is
 written, and deleted by itself, only in a READ COMMITTED transaction.
+
+From 5057 on a protocol names only a workflow of its own group, a public one
+too. The rule is asked when a protocol is written, gets another owner or is made
+public. A protocol stored before keeps the workflow it names;
+`docs/runbooks/5057-protocol-owners.sql` lists those of another group.
 
 `episcience-migrate verify` refuses while a guard of 5056 or 5057 is disabled or
 a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two

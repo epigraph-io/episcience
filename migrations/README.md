@@ -159,7 +159,9 @@ reason every object an EpiScience migration creates or references is
   two column types, and the privileges on `claims`. A protocol's id never
   changes and is not given to another protocol while a version names it, and a
   protocol is written, and deleted by itself, only in a READ COMMITTED
-  transaction. No row changes. Undo (operator request only; the step before
+  transaction. A protocol names only a workflow of its own group, a public one
+  too; `docs/runbooks/5057-protocol-owners.sql` lists older ones that do not.
+  No row changes. Undo (operator request only; the step before
   `5056-undo.sql`): `docs/runbooks/5057-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.

@@ -1,6 +1,6 @@
 -- docs/runbooks/5057-undo.sql -- compensating SQL for migration 5057: drops the
--- two guards on a protocol's id, and puts back the delete guard and the contract
--- assertion of 5056 (v1, v2 and v3).
+-- two guards on a protocol's id, and puts back the delete guard, the workflow
+-- guard and the contract assertion of 5056 (v1, v2 and v3).
 --
 -- NOT a migration (the ledger is forward-only), and run ONLY on the
 -- operator's request. Run by the operator, as the migration owner, in ONE
@@ -10,7 +10,8 @@
 --
 -- It touches no stored row, so it asks nothing of the data. What it gives up:
 -- until 5057 is applied again, the id of a protocol that went with its workflow
--- can be taken by another protocol.
+-- can be taken by another protocol, and a protocol can name another group's
+-- public workflow.
 --
 -- PRECONDITION: none for the running services, which use nothing 5057 added.
 -- Afterwards only a pre-5057 `episcience-migrate verify` passes.
@@ -50,6 +51,31 @@ BEGIN
             USING ERRCODE = '23503';
     END IF;
     RETURN NULL;
+END $fn$;
+
+-- The body of 5056.
+CREATE OR REPLACE FUNCTION public.episcience_protocol_workflow_guard()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = public, pg_temp AS $fn$
+DECLARE
+    v_vis   text;
+    v_owner uuid;
+BEGIN
+    PERFORM public.episcience_lock_readable('workflow', NEW.workflow_id);
+    SELECT w.visibility::text, w.owner_group_id INTO v_vis, v_owner
+      FROM workflows w WHERE w.id = NEW.workflow_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'workflow % is not visible', NEW.workflow_id USING ERRCODE = '23503';
+    END IF;
+    IF v_vis = 'public' THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.owner_group_id IS DISTINCT FROM v_owner OR NEW.visibility IS DISTINCT FROM 'group' THEN
+        RAISE EXCEPTION 'a group workflow takes only a group protocol of the workflow''s own group'
+            USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
 END $fn$;
 
 -- The body of 5056.

@@ -16,16 +16,17 @@ SET LOCAL lock_timeout = '5s';
 --   2. a protocol's id never changes, and the id of a protocol that is gone is
 --      not given to another while a version still names it;
 --   3. a protocol is written, and deleted by itself, only in a READ COMMITTED
---      transaction.
+--      transaction;
+--   4. a protocol names only a workflow of its own group, a public one too.
 --
 -- WHY: 5056 dropped the foreign key, so that a protocol can go with its workflow
 -- while a later version stays. The later version keeps the id of the one that is
 -- gone, and its content hash covers that id; another protocol under the id would
 -- be read as the predecessor.
 --
--- EFFECT: no existing row changes. The services write protocols in READ
--- COMMITTED transactions and never change an id. Undo, on operator request only:
--- docs/runbooks/5057-undo.sql.
+-- EFFECT: no existing row changes or is checked. The services write protocols in
+-- READ COMMITTED transactions and never change an id. Undo, on operator request
+-- only: docs/runbooks/5057-undo.sql.
 
 -- ─── 1. The contract ────────────────────────────────────────────────────────
 
@@ -437,3 +438,33 @@ END $fn$;
 CREATE TRIGGER tenancy_12_id_fixed BEFORE UPDATE ON public.protocols
     FOR EACH ROW WHEN (OLD.id IS DISTINCT FROM NEW.id)
     EXECUTE FUNCTION public.episcience_protocol_id_fixed();
+
+-- ─── 3. The workflow of a protocol ──────────────────────────────────────────
+
+-- As 5056, but a public workflow too is named only by its own group's protocols.
+-- A workflow the writer cannot read is still refused first, as one that does not
+-- exist. The triggers of 5056 run it, so a protocol stored before keeps the
+-- workflow it names; docs/runbooks/5057-protocol-owners.sql lists those of
+-- another group.
+CREATE OR REPLACE FUNCTION public.episcience_protocol_workflow_guard()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = public, pg_temp AS $fn$
+DECLARE
+    v_vis   text;
+    v_owner uuid;
+BEGIN
+    PERFORM public.episcience_lock_readable('workflow', NEW.workflow_id);
+    SELECT w.visibility::text, w.owner_group_id INTO v_vis, v_owner
+      FROM workflows w WHERE w.id = NEW.workflow_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'workflow % is not visible', NEW.workflow_id USING ERRCODE = '23503';
+    END IF;
+    IF NEW.owner_group_id IS DISTINCT FROM v_owner THEN
+        RAISE EXCEPTION 'a protocol names only a workflow of its own group' USING ERRCODE = '42501';
+    END IF;
+    IF v_vis IS DISTINCT FROM 'public' AND NEW.visibility IS DISTINCT FROM 'group' THEN
+        RAISE EXCEPTION 'a group workflow takes only a group protocol' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END $fn$;

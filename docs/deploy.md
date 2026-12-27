@@ -565,6 +565,13 @@ again). The previous binaries run on it; their own `episcience-migrate verify` r
 From 5057 on a protocol is written, and deleted by itself, only in a READ COMMITTED transaction (the default, and what
 every binary uses). A delete of a workflow has no such limit.
 
+A protocol names only a workflow of its own group from then on. Protocols stored before stay as they are and do not
+stop `run`. This read-only script lists the ones that name another group's workflow, before or after 5057:
+
+```sh
+psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5057-protocol-owners.sql
+```
+
 Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
 pre-5057 `episcience-migrate`. It touches no row.
 
