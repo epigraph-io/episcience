@@ -563,14 +563,19 @@ pub const LIVE_WORKLIST_VERSION: i64 = 5054;
 /// both gone when the kernel deletes the row they name.
 pub const KERNEL_LINKS_VERSION: i64 = 5056;
 
+/// Tenancy contract v4 (the rest of what the two links ask of the kernel), and a
+/// protocol's id: it never changes, and is not given to another protocol while a
+/// version names it.
+pub const PROTOCOL_IDS_VERSION: i64 = 5057;
+
 /// `episcience-migrate verify`: the checks a deploy runs after `run`.
 ///
 /// 1. Every embedded version is recorded, successful, with the embedded
 ///    file's checksum, and the ledger records no version this binary does not
 ///    embed.
 /// 2. The kernel ledger holds no EpiScience-range version.
-/// 3. `public.episcience_assert_kernel_contract(3)` passes (tenancy contract
-///    v3, as the migration owner sees it).
+/// 3. `public.episcience_assert_kernel_contract(4)` passes (tenancy contract
+///    v4, as the migration owner sees it).
 /// 4. The tenancy catalog ([`crate::catalog::findings`]): the SECURITY
 ///    DEFINER set is exactly the closed set (owner, pinned path, EXECUTE
 ///    grantee) and no trigger runs another definer; row security is enabled
@@ -642,7 +647,7 @@ pub async fn verify(conn: &mut PgConnection) -> Result<(), LedgerError> {
             "verify: the kernel ledger holds EpiScience-range versions {foreign:?}"
         )));
     }
-    sqlx::query("SELECT public.episcience_assert_kernel_contract(3)")
+    sqlx::query("SELECT public.episcience_assert_kernel_contract(4)")
         .execute(&mut *conn)
         .await
         .map_err(|e| LedgerError::Refused(format!("verify: {e}")))?;
@@ -704,7 +709,8 @@ mod tests {
                 ATTACH_LOCK_VERSION,
                 PROTOCOL_VERSIONS_VERSION,
                 LIVE_WORKLIST_VERSION,
-                KERNEL_LINKS_VERSION
+                KERNEL_LINKS_VERSION,
+                PROTOCOL_IDS_VERSION
             ]
         );
     }

@@ -33,8 +33,8 @@
 //!   enabled statement-level principal guard of 5036.
 //! - [`signature_hash_guard_findings`]: countersignatures carries 5038's
 //!   enabled, row-level, INVOKER insert-time signature-hash guard.
-//! - [`kernel_link_findings`]: the triggers of 5056 are enabled, and its keys
-//!   cascade.
+//! - [`kernel_link_findings`]: the triggers of 5056 and 5057 are enabled, and
+//!   the keys of 5056 cascade.
 //!
 //! Every query is schema-qualified: the migrator's session runs with
 //! `search_path = episcience_meta`. The reads need a session that row
@@ -166,8 +166,9 @@ pub const DEFINERS: [Definer; 20] = [
 /// The trigger functions that are the only definers a trigger may run, and
 /// only from an AFTER ... FOR EACH STATEMENT trigger: a synthesis' or sample's
 /// pair to its children (5035), a blob's pair to its claim links (5045), a
-/// sample's pair to its run links, and the refusal to delete a superseded
-/// protocol without its workflow or to give its id to another (5056).
+/// sample's pair to its run links and the refusal to delete a superseded
+/// protocol without its workflow (5056), and the refusal to give the id of a
+/// protocol that is gone to another (5057).
 pub const STATEMENT_DEFINERS: [&str; 5] = [
     "episcience_propagate_parent_tenancy",
     "episcience_propagate_blob_tenancy",
@@ -887,7 +888,7 @@ pub async fn signature_hash_guard_findings(
     })
 }
 
-/// The triggers 5056 adds, as (table, trigger, function): what a foreign key or
+/// The triggers 5056 and 5057 add, as (table, trigger, function): what a foreign key or
 /// a stored pair would otherwise leave open while one is disabled.
 pub const KERNEL_LINK_TRIGGERS: [(&str, &str, &str); 13] = [
     (
@@ -965,7 +966,7 @@ pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
     ("run_samples", "sample_id", "samples"),
 ];
 
-/// The guards and keys of 5056: every trigger enabled and running its function,
+/// The guards of 5056 and 5057 and the keys of 5056: every trigger enabled and running its function,
 /// every key validated and ON DELETE CASCADE.
 pub async fn kernel_link_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let mut out = Vec::new();

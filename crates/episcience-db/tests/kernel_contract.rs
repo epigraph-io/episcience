@@ -1,12 +1,12 @@
-//! R10 (tenancy contract v1, v2 and v3) and T-S1 (5033 refuses a drifted
+//! R10 (tenancy contract v1 to v4) and T-S1 (5033 refuses a drifted
 //! kernel).
 //!
 //! Contract v1 is asserted in three copies: the inline DO block that opens
 //! migration 5033, `public.episcience_assert_kernel_contract(1)` (which every
 //! later migration calls first), and the boot probe
 //! `episcience_db::tenancy_contract::probe`. Contract v2 (migration 5054) adds
-//! C20 to the function and the probe, and contract v3 (migration 5056) C16 and
-//! C18. Every negative case below breaks
+//! C20 to the function and the probe, contract v3 (migration 5056) C16 and
+//! C18, and contract v4 (migration 5057) the rest of those two. Every negative case below breaks
 //! ONE item on a throwaway clone, proves the break took effect, and then
 //! requires every copy that covers the item to refuse naming exactly that
 //! item. A copy that drifts from the others (a check dropped, renumbered or
@@ -25,6 +25,7 @@ use sqlx::{Connection, PgConnection};
 
 const MIGRATION_5033: &str = include_str!("../../../migrations/5033_kernel_contract_v1.sql");
 const MIGRATION_5056: &str = include_str!("../../../migrations/5056_kernel_contract_v3.sql");
+const MIGRATION_5057: &str = include_str!("../../../migrations/5057_kernel_contract_v4.sql");
 const MIGRATION_5054: &str = include_str!("../../../migrations/5054_worklist_live_memberships.sql");
 
 /// The migration's first statement: the inline DO block.
@@ -57,15 +58,18 @@ fn regions(s: &str) -> Vec<&str> {
     out
 }
 
-/// The `IF p_version >= 2` block of a restated assertion function.
-fn v2_block(s: &str) -> &str {
-    let from = s.find("    IF p_version >= 2 THEN\n").expect("a v2 block");
+/// The `IF p_version >= <version>` block of a restated assertion function.
+fn block(s: &str, version: u32) -> &str {
+    let from = s
+        .find(&format!("    IF p_version >= {version} THEN\n"))
+        .expect("a block for the version");
     let len = s[from..].find("\n    END IF;\n").expect("the block ends");
     &s[from..from + len]
 }
 
-/// The DO block, the function and 5056's restatement of the function carry the
-/// SAME v1 checks, and 5056 carries 5054's v2 checks. Kills: editing one copy (a new item, a changed threshold, a
+/// The DO block, the function and the restatements of the function in 5056 and
+/// 5057 carry the SAME v1 checks, both carry 5054's v2 checks, and 5057 carries
+/// 5056's v3 checks. Kills: editing one copy (a new item, a changed threshold, a
 /// dropped check) without the others.
 #[test]
 fn the_inline_check_and_the_function_carry_identical_checks() {
@@ -76,12 +80,17 @@ fn the_inline_check_and_the_function_carry_identical_checks() {
         regions(inline_do()).len() == 1,
         "the first region must sit inside the opening DO block"
     );
-    let restated = regions(MIGRATION_5056);
-    assert_eq!(restated.len(), 1, "5056 holds the v1 region once");
-    assert_eq!(restated[0], r[1], "5056 changed the v1 checks");
-    let v2 = v2_block(MIGRATION_5054);
+    let v2 = block(MIGRATION_5054, 2);
     assert!(v2.contains("C20 failed"), "5054's v2 checks: {v2}");
-    assert_eq!(v2_block(MIGRATION_5056), v2, "5056 changed the v2 checks");
+    for (file, sql) in [(5056, MIGRATION_5056), (5057, MIGRATION_5057)] {
+        let restated = regions(sql);
+        assert_eq!(restated.len(), 1, "{file} holds the v1 region once");
+        assert_eq!(restated[0], r[1], "{file} changed the v1 checks");
+        assert_eq!(block(sql, 2), v2, "{file} changed the v2 checks");
+    }
+    let v3 = block(MIGRATION_5056, 3);
+    assert!(v3.contains("contract v3: % failed"), "5056's v3 checks");
+    assert_eq!(block(MIGRATION_5057, 3), v3, "5057 changed the v3 checks");
 }
 
 /// 5054 replaces the assertion function and must keep 5033's v1 checks word for
@@ -127,7 +136,7 @@ async fn the_contract_holds_on_the_pinned_kernel() {
     let db = TestDb::fresh().await;
     assert_eq!(run_inline(&db.admin).await, "", "inline DO must pass");
     assert_eq!(run_function(&db.admin).await, "", "function must pass");
-    for version in [2, 3] {
+    for version in [2, 3, 4] {
         assert_eq!(
             run_version(&db.admin, version).await,
             "",
@@ -145,7 +154,7 @@ async fn the_contract_holds_on_the_pinned_kernel() {
         ]
     );
     assert_eq!(report.skipped, vec!["C6", "C7", "C8"]);
-    assert_eq!(CONTRACT_VERSION, 3);
+    assert_eq!(CONTRACT_VERSION, 4);
 }
 
 /// The probe passes on the APPLICATION login too: once the runtime moves off
@@ -309,13 +318,13 @@ async fn the_probe_refuses_a_login_that_does_not_inherit_the_application_role() 
     );
 }
 
-/// `episcience_assert_kernel_contract` knows v1, v2 and v3 only. Kills: a version
-/// argument that is ignored (a v4 migration would then run against a v3
+/// `episcience_assert_kernel_contract` knows v1 to v4 only. Kills: a version
+/// argument that is ignored (a v5 migration would then run against a v4
 /// database unchecked).
 #[tokio::test]
 async fn an_unknown_contract_version_is_refused() {
     let db = TestDb::fresh().await;
-    for arg in ["4", "0", "NULL"] {
+    for arg in ["5", "0", "NULL"] {
         let msg = db_error(
             sqlx::query(&format!(
                 "SELECT public.episcience_assert_kernel_contract({arg})"
@@ -707,7 +716,10 @@ async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
             v2.contains("kernel contract v2: C20 failed") && v2.contains(how),
             "{how}: {v2:?}"
         );
-        assert_eq!(run_version(&db.admin, 3).await, v2, "{how}: v3 holds v2");
+        for later in [3, 4] {
+            let e = run_version(&db.admin, later).await;
+            assert_eq!(e, v2, "{how}: v{later} holds v2");
+        }
         assert_eq!(run_function(&db.admin).await, "", "{how}: v1 still passes");
         let items = tenancy_contract::probe(&db.admin)
             .await
@@ -717,12 +729,21 @@ async fn contract_v2_refuses_a_kernel_without_the_unbound_membership_read() {
     }
 }
 
-/// Each clause of C16 and C18, broken alone: v3 and the boot probe refuse it
-/// naming the item and the object, and v1 and v2, which earlier migrations
-/// assert, still pass. Kills: a clause removed from either copy, a clause under the wrong
-/// item, v3 checks that also run for an earlier version.
+/// Each clause of C16 and C18, broken alone: the version that has it (v3, or v4
+/// for the clauses in `V4`), every later one and the boot probe refuse it
+/// naming the item and the object, and the earlier versions, which earlier
+/// migrations assert, still pass. Kills: a clause removed from either copy, a
+/// clause under the wrong item or version, checks that also run for an earlier
+/// version.
 #[tokio::test]
-async fn each_broken_v3_clause_is_refused_naming_it() {
+async fn each_broken_v3_or_v4_clause_is_refused_naming_it() {
+    /// What the breaks of the v4 clauses start with or contain.
+    const V4: [&str; 4] = [
+        "ON public.claims FROM",
+        "DISABLE ROW LEVEL SECURITY",
+        "ADD COLUMN owner_group_id text",
+        "ADD COLUMN hypothesis_id text",
+    ];
     const PRIV: &str = "SELECT NOT has_table_privilege";
     let gone = |t: &str, c: &str| {
         format!(
@@ -899,6 +920,7 @@ async fn each_broken_v3_clause_is_refused_naming_it() {
             ),
         ));
     }
+    let mut v4_clauses = 0;
     for (item, names, breaks, took_effect) in &cases {
         let db = TestDb::fresh().await;
         sqlx::raw_sql(breaks)
@@ -911,15 +933,24 @@ async fn each_broken_v3_clause_is_refused_naming_it() {
             .unwrap_or_else(|e| panic!("{breaks}: confirm: {e}"));
         assert!(took, "{breaks}: did not take effect");
 
-        for earlier in [1, 2] {
+        let since = if V4.iter().any(|b| breaks.contains(b)) {
+            v4_clauses += 1;
+            4
+        } else {
+            3
+        };
+        for earlier in 1..since {
             let e = run_version(&db.admin, earlier).await;
             assert_eq!(e, "", "{breaks}: v{earlier} passes");
         }
-        let v3 = run_version(&db.admin, 3).await;
-        assert!(
-            v3.contains(&format!("kernel contract v3: {item} failed")) && v3.contains(names),
-            "{breaks}: {v3:?}"
-        );
+        for version in since..=4 {
+            let e = run_version(&db.admin, version).await;
+            assert!(
+                e.contains(&format!("kernel contract v{since}: {item} failed"))
+                    && e.contains(names),
+                "{breaks}: v{version}: {e:?}"
+            );
+        }
         let err = tenancy_contract::probe(&db.admin)
             .await
             .expect_err("probe must refuse");
@@ -930,23 +961,25 @@ async fn each_broken_v3_clause_is_refused_naming_it() {
             assert_eq!(err.items().len(), 1, "{breaks}: one clause: {err}");
         }
     }
+    assert_eq!(v4_clauses, 6, "every v4 clause has its case");
 }
 
-/// `verify` asserts v3, the version this build needs. Kills: `verify` left on
+/// `verify` asserts v4, the version this build needs. Kills: `verify` left on
 /// an earlier version.
 #[tokio::test]
-async fn verify_refuses_a_kernel_that_only_satisfies_v2() {
+async fn verify_refuses_a_kernel_that_only_satisfies_v3() {
     let db = TestDb::fresh().await;
-    sqlx::query("REVOKE SELECT ON public.experiments FROM epigraph_maintenance")
+    sqlx::query("REVOKE UPDATE ON public.claims FROM PUBLIC, epigraph_maintenance")
         .execute(&db.admin)
         .await
         .expect("revoke");
+    assert_eq!(run_version(&db.admin, 3).await, "", "v3 passes");
     let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
     let e = ledger::verify(&mut conn)
         .await
         .expect_err("C18")
         .to_string();
-    assert!(e.contains("kernel contract v3: C18 failed"), "{e}");
+    assert!(e.contains("kernel contract v4: C18 failed"), "{e}");
 }
 
 /// S1: a binary refuses a database 5033 never reached.

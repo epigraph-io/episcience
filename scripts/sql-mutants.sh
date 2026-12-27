@@ -61,8 +61,9 @@
 #   5056: the two kernel keys without their cascade, `supersedes` a foreign key
 #   again, each guard, pin and policy of `protocols.workflow_id` and
 #   `run_samples`, both halves of each pair rule, the locks, the predecessor
-#   rule's three clauses, the id rules, the isolation rule of both, and the
-#   propagation with its refusal.
+#   rule's three clauses, and the propagation with its refusal.
+#   5057: the two id rules, and the isolation rule of the predecessor and the id
+#   rule.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -86,8 +87,8 @@ SKIPS="--skip the_5035_undo_script_reverts_and_5035_reapplies --skip the_rollbac
 SKIPS="$SKIPS --skip the_coverage_predicate_names_each_drift --skip the_owner_scope_predicate_names_each_drift"
 SKIPS="$SKIPS --skip the_policy_shape_predicate_names_each_drift --skip the_privilege_predicate_names_each_drift"
 SKIPS="$SKIPS --skip verify_refuses_each_catalog_drift_and_names_it --skip verify_refuses_each_policy_or_guard_drift_and_names_it"
-# Likewise for 5056: its undo and redo compare the whole catalog.
-SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_database_upgrades_to_v3_and_goes_back"
+# Likewise for 5056 and 5057: their undo and redo compare the whole catalog.
+SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_or_v3_database_upgrades_to_v4_and_goes_back"
 
 # name | SQL applied to the clone (one line).
 MUTANTS=$(cat <<'EOF'

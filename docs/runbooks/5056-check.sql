@@ -1,11 +1,12 @@
--- docs/runbooks/5056-check.sql -- read-only: what migration 5056 needs of the
--- database it is applied to. Run as the migration owner, at 5054, before
--- `episcience-migrate run`:
+-- docs/runbooks/5056-check.sql -- read-only: what migrations 5056 and 5057 need
+-- of the database they are applied to. Run as the migration owner, at 5054,
+-- before `episcience-migrate run` (once 5056 is applied its last items are
+-- listed, because the column is there and the key is gone):
 --
 --   psql -X -v ON_ERROR_STOP=1 -f docs/runbooks/5056-check.sql
 --
--- It lists what is missing; no row means 5056 can be applied. Contract v3 checks
--- the kernel's part of it again, except what needs kernel migration 426 (row
+-- It lists what is missing; no row means both can be applied. Contracts v3 and
+-- v4 check the kernel's part of it again, except what needs kernel migration 426 (row
 -- security on `experiments`), the table owners and the rows themselves.
 WITH pk(t) AS (VALUES ('workflows'),('experiments'),('groups'),('samples'),('protocols')),
 cols(t, c, ty) AS (VALUES ('workflows','owner_group_id','uuid'),('workflows','visibility',NULL),

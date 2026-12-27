@@ -11,15 +11,15 @@ Nothing outside the list may be referenced; everything on it is asserted.
 | Place | What | Fails how |
 |---|---|---|
 | Migration 5033 | an inline check (the file's first statement) | the migration refuses, naming the first missing item; nothing of 5033 is created |
-| `public.episcience_assert_kernel_contract(version)` | the same checks, created by 5033; **every later EpiScience migration calls it first**. From 5054 it knows version 2 as well, which adds C20, and from 5056 version 3, which adds C16 and C18; an earlier version keeps its checks | that migration refuses, naming the item |
+| `public.episcience_assert_kernel_contract(version)` | the same checks, created by 5033; **every later EpiScience migration calls it first**. From 5054 it knows version 2 as well, which adds C20, from 5056 version 3, which adds C16 and C18, and from 5057 version 4, which adds the rest of those two; an earlier version keeps its checks | that migration refuses, naming the item |
 | Boot probe (`episcience_db::tenancy_contract::probe`) | the server and the MCP binary, right after connecting and before serving | the process exits non-zero, listing every failed item |
 | `episcience-migrate verify` | the function above plus ledger consistency | non-zero exit (the deploy guard) |
 | CI (`kernel_contract` tests) | all of the above against the schema the **pinned** kernel rev builds, plus a negative case per item except C1 (see the residuals register) | red build |
 | Nightly canary (`.github/workflows/kernel-head-canary.yml`) | the whole test suite against the schema kernel **`main` HEAD** builds | red canary: the next pin bump would break (not a required check; it never runs on a pull request) |
 
 The preamble and `verify` fail with `kernel contract v<N>: <item> failed: …`
-(`N` is the version that added the item; `verify` asserts version 3); the boot probe fails with
-`tenancy contract v3 probe failed: <item>: expected …`
+(`N` is the version that added the item; `verify` asserts version 4); the boot probe fails with
+`tenancy contract v4 probe failed: <item>: expected …`
 (every failed item, separated by `;`).
 
 ## Version 1 (migration 5033)
@@ -73,15 +73,15 @@ Every item of version 1, and:
 The kernel grants the C20 function to no application login: only a
 maintenance-owned definer calls it.
 
-## Version 3 (migration 5056, `CONTRACT_VERSION = 3`)
+## Version 3 (migration 5056)
 
 Every item of version 2, and the kernel objects two EpiScience rows point at.
 Numbers C17 and C19 are reserved for items that wait on kernel tables.
 
 | Item | Kernel object | Why EpiScience needs it | Assertion | Probe |
 |---|---|---|---|---|
-| C16 | `public.workflows(id, owner_group_id, visibility)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`, UPDATE by `epigraph_maintenance` (a row lock needs it); row security enabled | `protocols.workflow_id`: the workflow generation a protocol presents | yes | yes |
-| C18 | `public.experiments(id, hypothesis_id)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`. `public.claims`: row security enabled, SELECT by `epigraph_app`, UPDATE by `epigraph_maintenance` (a row lock needs it) | `run_samples`: the samples a run consumed, produced or measured. A run is a kernel experiment, and it is as visible as the claim it tests | yes | yes |
+| C16 | `public.workflows(id, owner_group_id, visibility)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance`, UPDATE by `epigraph_maintenance` (a row lock needs it) | `protocols.workflow_id`: the workflow generation a protocol presents | yes | yes |
+| C18 | `public.experiments(id, hypothesis_id)`, `id` a `uuid` that is unique on its own; SELECT by `epigraph_app` and `epigraph_maintenance` | `run_samples`: the samples a run consumed, produced or measured. A run is a kernel experiment, and it is as visible as the claim it tests | yes | yes |
 
 What EpiScience holds on its side of each:
 
@@ -98,25 +98,37 @@ What EpiScience holds on its side of each:
 - **`protocols.supersedes`** is not a foreign key any more, so that a protocol
   can go with its workflow while a later version stays. The later version keeps
   the id it names, which its content hash covers. Triggers hold the rest: a
-  version is written only over a protocol that exists, a superseded protocol is
-  deleted only with its workflow (or in one statement with its versions), a
-  protocol's id never changes, and an id that a version still names is not given
-  to another protocol, whoever writes it. These read what is committed now, so a
-  protocol is written, and deleted by itself, only in a READ COMMITTED
-  transaction.
+  version is written only over a protocol that exists, and a superseded protocol
+  is deleted only with its workflow (or in one statement with its versions).
+  Version 4 adds the id rules below.
 - **`run_samples`** takes its sample's pair and follows it. A run whose
   hypothesis is a `group` claim takes only `group` samples of that claim's
   group; the links of a run whose hypothesis the reader cannot read are hidden;
   a run without a hypothesis takes no samples and shows none.
 
-`episcience-migrate verify` refuses while one of these guards is disabled or a
-key does not cascade. `docs/runbooks/5056-check.sql` asks before the migration
-for all it needs, kernel migration 426 included, which gives a run its own row
-security.
-
 No route or tool writes either link yet. The route that will write
 `workflow_id` locks the workflow before the predecessor, the order a workflow's
 delete takes them in.
+
+## Version 4 (migration 5057, `CONTRACT_VERSION = 4`)
+
+Every item of version 3, and the rest of what the two links ask of the kernel:
+
+| Item | Kernel object | Why EpiScience needs it | Assertion | Probe |
+|---|---|---|---|---|
+| C16 | `public.workflows`: row security enabled, `owner_group_id` a `uuid` | a protocol is readable only while its workflow is, which the kernel's own row security answers; the guard compares the two owners | yes | yes |
+| C18 | `public.experiments.hypothesis_id` a `uuid`; `public.claims`: row security enabled, SELECT by `epigraph_app`, UPDATE by `epigraph_maintenance` (a row lock needs it) | a run's samples are readable only while its hypothesis claim is | yes | yes |
+
+Migration 5057 also holds a protocol's id, which the foreign key on `supersedes`
+did before 5056: it never changes, and an id that a version still names is not
+given to another protocol, whoever writes it. This rule and the refusal to
+delete a superseded protocol read what is committed now, so a protocol is
+written, and deleted by itself, only in a READ COMMITTED transaction.
+
+`episcience-migrate verify` refuses while a guard of 5056 or 5057 is disabled or
+a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
+migrations for all they need, kernel migration 426 included, which gives a run
+its own row security.
 
 **Rust contract** (compile-time, versioned by the kernel pin, see
 `docs/kernel-pin.md`): `ScopedPool::{connect_with_options, begin_as, read_as,
@@ -316,8 +328,8 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_parent_tenancy` | 5035 | (trigger) | children follow their parent's pair |
 | `episcience_propagate_blob_tenancy` | 5045 | (trigger) | a blob's claim links follow the blob's pair; refuses to make a blob public while it is linked to a claim that is not |
 | `episcience_propagate_run_sample_tenancy` | 5056 | (trigger) | a sample's run links follow the sample's pair; refuses to make a sample public while it is linked to a run whose hypothesis is not |
-| `episcience_protocol_id_unused` | 5056 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
-| `episcience_protocol_predecessor_kept` | 5056 | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
+| `episcience_protocol_id_unused` | 5057 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
+| `episcience_protocol_predecessor_kept` | 5057 (5056) | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
 | `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
 | `episcience_queue_take_failure` | 5047 | `episcience_queue` | hands out one synthesis that the claim or the finish marked failed (its id, the job's principal and workflow run, the reason), once, for its `synthesis.failed` event; an event that meets a schema being changed leaves its mark set for a later pass |

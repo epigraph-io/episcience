@@ -1,4 +1,4 @@
-//! Migration 5056: `protocols.workflow_id` (contract item C16) and `run_samples`
+//! Migrations 5056 and 5057: `protocols.workflow_id` (contract item C16) and `run_samples`
 //! (C18). A kernel delete of a referenced workflow or run succeeds for every
 //! login the kernel lets do it, and EpiScience's rows go with it; a protocol is
 //! never visible beyond its workflow, nor a run's sample beyond the run.
@@ -603,7 +603,7 @@ async fn an_older_snapshot_does_not_get_past_the_predecessor_rules() {
     }
 }
 
-/// `verify` names each guard of 5056 that is disabled, and each key that is gone
+/// `verify` names each guard of 5056 and 5057 that is disabled, and each key that is gone
 /// or no longer cascades. Kills: a guard or key left out of the check.
 #[tokio::test]
 async fn verify_names_a_disabled_guard_and_a_missing_key() {
@@ -994,6 +994,7 @@ async fn a_narrowed_hypothesis_hides_the_runs_samples() {
 /// left behind (the re-apply fails on "already exists").
 #[tokio::test]
 async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
+    const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
     const UNDO: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const BEFORE: [(&str, &str); 2] = [
         (
@@ -1026,6 +1027,8 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     let (r, _) = run(a, &w.owner, TenancyDecl::public(mine)).await;
     let s = sample(a, &w.owner, "public", mine).await;
     link(&w, r, s, "consumed").await;
+    assert!(undo(&w).await.contains("a later EpiScience migration"));
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert!(undo(&w).await.contains("runs name samples"));
     assert_eq!(admin(&w, "DELETE FROM run_samples").await, "");
 
@@ -1056,23 +1059,41 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     assert_eq!(key, "FOREIGN KEY (supersedes) REFERENCES protocols(id)");
 
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
-    ledger::run(&mut conn).await.expect("5056 re-applies");
+    ledger::run(&mut conn)
+        .await
+        .expect("5056 and 5057 re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
 }
 
 /// A database at contract v2 (every migration before 5056) refuses this build's
-/// `verify`, upgrades to v3 with its rows untouched, and the 5056 undo takes it
-/// back to exactly v2, C20 included. Then 5054 can be undone too, and not
-/// before. Kills: a 5056 that opens on a version v2 does not know, a v3 that
-/// loses C20, an undo that restores v1 only or leaves v3 behind, and the undos
-/// run in the wrong order.
+/// `verify`, upgrades to v4 with its rows untouched, and the undos of 5057 and
+/// 5056 take it back to exactly v3 (a database where 5056 is the last one) and
+/// v2, C20 included; from v3 it upgrades alone too. Then 5054 can be undone,
+/// and not before. Kills: a 5056 that opens on a version v2 does not know, or a
+/// 5057 on one v3 does not, a v3 or v4 that loses C20, an undo that restores
+/// too little or leaves its version behind, and the undos run in the wrong
+/// order.
 #[tokio::test]
-async fn a_v2_database_upgrades_to_v3_and_goes_back() {
+async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
+    const MIGRATION_5056: &str = include_str!("../../../migrations/5056_kernel_contract_v3.sql");
+    const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
     const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const UNDO_5054: &str = include_str!("../../../docs/runbooks/5054-undo.sql");
+    /// What kernel migration 426 brings. Only it may be missing before 5056: all
+    /// of it, on a pinned kernel that is older, or nothing.
+    const FROM_426: [&str; 3] = [
+        "experiments row guard (kernel 426)",
+        "read policy: experiments",
+        "row security on and forced: experiments",
+    ];
+    /// What the check lists once 5056 is applied (docs/deploy.md).
+    const DONE_BY_5056: [&str; 2] = [
+        "key protocols_supersedes_fkey under that name",
+        "no workflow_id or run_samples yet",
+    ];
     async fn knows(w: &World) -> Vec<bool> {
         let mut known = Vec::new();
-        for version in 1..=3 {
+        for version in 1..=4 {
             let call = format!("SELECT public.episcience_assert_kernel_contract({version})");
             let e = admin(w, &call).await;
             assert!(
@@ -1130,48 +1151,87 @@ async fn a_v2_database_upgrades_to_v3_and_goes_back() {
     }
     let w = world().await;
     let a = &w.db.admin;
-    let at_v3 = shape(&w).await;
+    let at_v4 = shape(&w).await;
+    let mut at_v3: Option<Vec<String>> = None;
     let mut at_v2: Option<Vec<String>> = None;
     let mine = w.owner.personal_group;
     let first = protocol(&w, &w.owner, ("public", mine), None, None).await;
     protocol(&w, &w.owner, ("public", mine), None, Some(first)).await;
     sample(a, &w.owner, "group", mine).await;
     let before = rows(&w).await;
-    assert_eq!(knows(&w).await, [true, true, true]);
+    assert_eq!(knows(&w).await, [true, true, true, true]);
     let early = outcome(sqlx::raw_sql(UNDO_5054).execute(a).await);
     assert!(early.contains("a later EpiScience migration"), "{early}");
 
     for round in ["first", "again"] {
+        // One step back, to a database that has 5056 and not 5057, and forward.
+        for step in ["alone", "with 5056"] {
+            assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
+            let again = outcome(sqlx::raw_sql(UNDO_5057).execute(a).await);
+            assert!(again.contains("5057 is not recorded"), "{again}");
+            assert_eq!(
+                knows(&w).await,
+                [true, true, true, false],
+                "{round}, {step}"
+            );
+            assert_eq!(head(&w).await, 5056, "{round}, {step}");
+            assert_eq!(rows(&w).await, before, "{round}, {step}: undone");
+            let undone = shape(&w).await;
+            assert_ne!(undone, at_v4, "{round}, {step}");
+            // The two functions 5057 replaced have 5056's bodies again.
+            let bodies: Vec<String> = sqlx::query_scalar(
+                "SELECT prosrc FROM pg_proc WHERE proname IN \
+                 ('episcience_protocol_predecessor_kept', 'episcience_assert_kernel_contract')",
+            )
+            .fetch_all(a)
+            .await
+            .expect("bodies");
+            assert_eq!(bodies.len(), 2);
+            for body in &bodies {
+                assert!(MIGRATION_5056.contains(body.as_str()), "{body}");
+            }
+            assert_eq!(*at_v3.get_or_insert_with(|| undone.clone()), undone);
+            let mut lacks = missing(&w).await;
+            lacks.retain(|item| !FROM_426.contains(&item.as_str()));
+            assert_eq!(lacks, DONE_BY_5056, "{round}, {step}");
+            if step == "alone" {
+                let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+                let e = ledger::verify(&mut conn).await.expect_err("needs v4");
+                assert!(e.to_string().contains("5057"), "{e}");
+                ledger::run(&mut conn).await.expect("v3 to v4");
+                ledger::verify(&mut conn).await.expect("verify passes");
+                assert_eq!(rows(&w).await, before, "{round}, {step}: upgraded");
+                assert_eq!(shape(&w).await, at_v4, "{round}, {step}: as first applied");
+            }
+        }
         assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
-        assert_eq!(knows(&w).await, [true, true, false], "{round}: at v2");
+        assert_eq!(
+            knows(&w).await,
+            [true, true, false, false],
+            "{round}: at v2"
+        );
         assert_eq!(head(&w).await, 5054, "{round}");
         assert_eq!(rows(&w).await, before, "{round}: undone");
         let undone = shape(&w).await;
         assert_eq!(*at_v2.get_or_insert_with(|| undone.clone()), undone);
-        // Only what kernel migration 426 brings may be missing: all of it, on a
-        // pinned kernel that is older, or nothing.
-        let from_426 = [
-            "experiments row guard (kernel 426)",
-            "read policy: experiments",
-            "row security on and forced: experiments",
-        ];
         let lacks = missing(&w).await;
-        assert!(lacks.is_empty() || lacks == from_426, "{round}: {lacks:?}");
+        assert!(lacks.is_empty() || lacks == FROM_426, "{round}: {lacks:?}");
         let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
         assert!(
             ledger::verify(&mut conn).await.is_err(),
-            "{round}: this build needs v3"
+            "{round}: this build needs v4"
         );
-        ledger::run(&mut conn).await.expect("v2 to v3");
+        ledger::run(&mut conn).await.expect("v2 to v4");
         ledger::verify(&mut conn).await.expect("verify passes");
-        assert_eq!(knows(&w).await, [true, true, true], "{round}: at v3");
-        assert_eq!(head(&w).await, 5056, "{round}");
+        assert_eq!(knows(&w).await, [true, true, true, true], "{round}: at v4");
+        assert_eq!(head(&w).await, 5057, "{round}");
         assert_eq!(rows(&w).await, before, "{round}: upgraded");
-        assert_eq!(shape(&w).await, at_v3, "{round}: as first applied");
+        assert_eq!(shape(&w).await, at_v4, "{round}: as first applied");
     }
 
-    // v2 still means C20 after the undo, and 5054's own undo comes next.
+    // v2 still means C20 after the undos, and 5054's own undo comes next.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5054).execute(a).await), "");
-    assert_eq!(knows(&w).await, [true, false, false], "at v1");
+    assert_eq!(knows(&w).await, [true, false, false, false], "at v1");
 }

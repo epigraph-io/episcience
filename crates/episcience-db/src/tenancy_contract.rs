@@ -1,4 +1,4 @@
-//! Tenancy contract v3: the EpiGraph kernel objects EpiScience depends on.
+//! Tenancy contract v4: the EpiGraph kernel objects EpiScience depends on.
 //!
 //! EpiScience sits on the kernel's schema and references a fixed, versioned
 //! set of kernel objects (roles, session functions, columns, grants). The set
@@ -7,7 +7,7 @@
 //! 1. migration 5033's inline check (v1) and
 //!    `public.episcience_assert_kernel_contract(version)`, which every later
 //!    EpiScience migration calls first (v2 from migration 5054 on,
-//!    v3 from 5056 on);
+//!    v3 from 5056 on, v4 from 5057 on);
 //! 2. [`probe`], which the server and the MCP binary run at boot and refuse to
 //!    start on;
 //! 3. the nightly canary, which runs both against kernel `main` HEAD.
@@ -29,7 +29,7 @@
 use sqlx::PgPool;
 
 /// The contract version this build of EpiScience requires.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 
 /// Items asserted only by the migration preamble (they read table rows).
 pub const PREAMBLE_ONLY: [(&str, &str); 3] = [
@@ -294,7 +294,8 @@ fn checks() -> Vec<Check> {
         TABLE_PRIV,
         &["epigraph_app", "public.revoked_access_tokens", "SELECT"],
     ));
-    // C16 and C18 (contract v3, migration 5056): the workflow a protocol
+    // C16 and C18 (contract v3, migration 5056; the column types, the row
+    // security and the privileges on claims are v4's, 5057): the workflow a protocol
     // presents, and the run (a kernel experiment) a sample was used in. Every
     // read of `protocols` and `run_samples` goes through them.
     for (item, table, columns) in [
@@ -687,7 +688,7 @@ mod tests {
             },
         ]);
         let s = e.to_string();
-        assert!(s.contains("contract v3 probe failed"), "{s}");
+        assert!(s.contains("contract v4 probe failed"), "{s}");
         assert!(s.contains("C11: x") && s.contains("C14: y"), "{s}");
         assert_eq!(e.items(), vec!["C11", "C14"]);
     }

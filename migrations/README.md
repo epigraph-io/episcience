@@ -153,6 +153,14 @@ reason every object an EpiScience migration creates or references is
   consumed, produced or measured, with row security, the guards and the
   propagation of the other links. No row changes. Undo (operator request only;
   the step before `5054-undo.sql`): `docs/runbooks/5056-undo.sql`.
+- `5057_kernel_contract_v4.sql` — tenancy contract v4: the assertion function
+  also accepts version 4, which holds every v3 item and adds what the two links
+  of 5056 ask of the kernel besides: row security on `workflows` and `claims`,
+  two column types, and the privileges on `claims`. A protocol's id never
+  changes and is not given to another protocol while a version names it, and a
+  protocol is written, and deleted by itself, only in a READ COMMITTED
+  transaction. No row changes. Undo (operator request only; the step before
+  `5056-undo.sql`): `docs/runbooks/5057-undo.sql`.
 - `legacy/` — the hand-applied history (`001_initial_schema.sql`,
   `5000`-`5026`, `synthesis/5011`-`5032`). Kept for reference; run by nothing.
   sqlx's resolver reads only the top level of this directory.
@@ -169,8 +177,8 @@ Checked by `crates/episcience-db/tests/migration_lint.rs` (no database):
 
 - the first statement is `SELECT public.episcience_assert_kernel_contract(1);`
   (5033 itself opens with the same checks inline; a file after 5054 may open
-  with version 2, and one after 5056 with version 3; no earlier file asserts
-  them). A migration that uses an item of a later version asserts that version
+  with version 2, one after 5056 with version 3, and one after 5057 with
+  version 4; no earlier file asserts them). A migration that uses an item of a later version asserts that version
   first;
 - the assertion function is only ever extended: a replacement keeps the
   previous header and checks, adds its own after them, has no exception
@@ -237,7 +245,7 @@ EPISCIENCE_MIGRATION_DATABASE_URL=... episcience-migrate adopt-baseline
 episcience-migrate status
 
 # After run: ledger complete and consistent, kernel ledger isolated, tenancy
-# contract v3 holds, and (from 5036) the tenancy catalog matches the model:
+# contract v4 holds, and (from 5036) the tenancy catalog matches the model:
 # the closed definer set, row security enabled and forced, the exact grant
 # matrix, the exact policy set and its shapes, the principal guard on every
 # tenancy table, no sentinel-owned row, every derived row in its parent's
