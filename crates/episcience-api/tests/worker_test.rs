@@ -5270,9 +5270,10 @@ async fn the_log_of_a_deleted_synthesis_never_quotes_a_model_provider() {
     assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
 }
 
-/// [`TestEmbedder`] whose provider refuses every call, in its own words.
+/// [`TestEmbedder`] whose provider refuses every call, in its own words, once it
+/// has answered this many for a narrative.
 #[derive(Debug)]
-struct RefusedEmbedder;
+struct RefusedEmbedder(Mutex<u32>);
 
 fn embedding_refused() -> EmbeddingError {
     EmbeddingError::ApiError {
@@ -5283,8 +5284,15 @@ fn embedding_refused() -> EmbeddingError {
 
 #[async_trait]
 impl EmbeddingService for RefusedEmbedder {
-    async fn generate(&self, _: &str) -> Result<Vec<f32>, EmbeddingError> {
-        Err(embedding_refused())
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        {
+            let mut left = self.0.lock().unwrap();
+            if *left == 0 {
+                return Err(embedding_refused());
+            }
+            *left -= 1;
+        }
+        TestEmbedder.generate(text).await
     }
     async fn batch_generate(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         Err(embedding_refused())
@@ -5305,24 +5313,40 @@ impl EmbeddingService for RefusedEmbedder {
 }
 
 /// A failed embedding call is logged with its HTTP status and without the
-/// provider's answer, for the query and for the narrative. Kills: the answer in
-/// either line, and the status dropped from one.
+/// provider's answer: for the query, for the narrative and for its novelty. Kills:
+/// the answer in a line, and the status dropped from one.
 #[tokio::test]
 async fn the_log_never_quotes_an_embedding_provider() {
     let db = TestDb::fresh().await;
     let a = &db.admin;
     let p = support::principal(a, "p").await;
     let s = enqueue(a, p.agent, p.agent, p.personal_group, Visibility::Public).await;
-    let mut w = worker(&db, valid_llm(&db, s)).await;
-    w.handler.embedder = Arc::new(RefusedEmbedder);
-    let log = LogCapture::default();
-    let _guard = log.install();
-    w.run_once().await.unwrap();
-    let log = lines(&log);
-    for says in ["generate_query failed", "synthesis stage failed"] {
-        assert!(line(&log, says).contains("HTTP status 418"), "{log:#?}");
+    // This skill's novelty backend embeds the narrative a second time.
+    sqlx::query("UPDATE syntheses SET skill_name = 'literature' WHERE id = $1")
+        .bind(s)
+        .execute(a)
+        .await
+        .unwrap();
+    // The second attempt completes: a novelty score is optional.
+    for (answered, says) in [(0, "synthesis stage failed"), (1, "stage 7 novelty failed")] {
+        let mut w = worker(&db, valid_llm(&db, s)).await;
+        w.handler.embedder = Arc::new(RefusedEmbedder(Mutex::new(answered)));
+        sqlx::query("UPDATE synthesis_jobs SET scheduled_at = now() WHERE id = $1")
+            .bind(s)
+            .execute(a)
+            .await
+            .unwrap();
+        let log = LogCapture::default();
+        let guard = log.install();
+        w.run_once().await.unwrap();
+        std::mem::drop(guard);
+        let log = lines(&log);
+        for says in ["generate_query failed", says] {
+            assert!(line(&log, says).contains("HTTP status 418"), "{log:#?}");
+        }
+        assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
     }
-    assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
+    assert_eq!(told(a, s).await.0, "complete");
 }
 
 /// Kills: the CLI's own words (its error line, which names the account's limit),
