@@ -1,3 +1,4 @@
+use epigraph_embeddings::EmbeddingError;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -34,4 +35,37 @@ pub enum DbError {
     /// turn every kernel refusal into a 500.
     #[error("kernel: {0}")]
     Kernel(epigraph_db::DbError),
+}
+
+/// A failed embedding call for a log or an operator: its kind, with the HTTP status when there
+/// is one. A provider's answer can quote the text it was given, so it is left out.
+#[deny(clippy::wildcard_enum_match_arm)]
+#[must_use]
+pub fn embedding_failure(e: &EmbeddingError) -> String {
+    let withheld =
+        |kind: &str, text: &str| format!("embedding: {kind} (a message of {} bytes)", text.len());
+    match e {
+        EmbeddingError::ApiError {
+            message,
+            status_code,
+        } => match status_code {
+            Some(status) => withheld(&format!("HTTP status {status}"), message),
+            None => withheld("the answer holds no embedding", message),
+        },
+        EmbeddingError::NetworkError(m) => withheld("network error", m),
+        EmbeddingError::DatabaseError(m) => withheld("database error", m),
+        EmbeddingError::ConfigError(m) => withheld("invalid configuration", m),
+        EmbeddingError::CacheError(m) => withheld("cache error", m),
+        EmbeddingError::ProviderUnavailable { provider } => {
+            withheld("provider not available", provider)
+        }
+        EmbeddingError::InvalidImageData { reason } => withheld("invalid image data", reason),
+        // Fixed words and numbers.
+        EmbeddingError::EmptyText
+        | EmbeddingError::TextTooLong { .. }
+        | EmbeddingError::DimensionMismatch { .. }
+        | EmbeddingError::RateLimitExceeded { .. }
+        | EmbeddingError::NormalizationError
+        | EmbeddingError::PartialBatchFailure { .. } => format!("embedding: {e}"),
+    }
 }

@@ -130,8 +130,8 @@ too. The rule is asked when a protocol is written, gets another owner or is made
 public. A protocol stored before keeps the workflow it names;
 `docs/runbooks/5057-protocol-owners.sql` lists those of another group.
 
-`episcience-migrate verify` refuses while a guard of 5056 or 5057 is disabled or
-a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
+`episcience-migrate verify` refuses while a guard of 5056 or 5057 or a widening
+guard (syntheses, samples, protocols) is disabled or a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
 migrations for all they need, kernel migration 426 included, which gives a run
 its own row security.
 
@@ -232,8 +232,11 @@ and bound to the calling principal, never consulted for access.
 Row guards (5035) are SECURITY INVOKER and fire in name order: require /
 inherit, parent-pinned (a row's parent, prerequisites, superseded protocol
 and attached claim are fixed at insert), author, claim guard / job
-principal, owner-immutable / derived-pin, widening guard (interlock
-`episcience.allow_widen` plus every input public), publish rule, and one
+principal, owner-immutable / derived-pin, widening guard (syntheses,
+samples, from 5058 protocols and from 5059 blobs: interlock
+`episcience.allow_widen` plus every input public; from 5059 it locks the parent,
+prerequisites, predecessor or sample it judges by, and never waits for one: `55P03`
+while it is being changed), publish rule, and one
 maintenance-owned DEFINER: the statement-level propagation of a parent's pair
 to its children (a child sample follows only while it carries the parent's
 old pair; another group's child is never re-owned, and a change that would
@@ -335,12 +338,13 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_run_sample_tenancy` | 5056 | (trigger) | a sample's run links follow the sample's pair; refuses to make a sample public while it is linked to a run whose hypothesis is not |
 | `episcience_protocol_id_unused` | 5057 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
 | `episcience_protocol_predecessor_kept` | 5057 (5056) | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
-| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
+| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037; the claim 5058) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
 | `episcience_queue_take_failure` | 5047 | `episcience_queue` | hands out one synthesis that the claim or the finish marked failed (its id, the job's principal and workflow run, the reason), once, for its `synthesis.failed` event; an event that meets a schema being changed leaves its mark set for a later pass |
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |
 | `episcience_members_all_public` | 5037 | `episcience_rw` | whether every claim a synthesis or sample cites is public, counted over rows the caller cannot see; answers only for a row the caller may read |
 | `episcience_lock_readable` | 5051, 5056 | `episcience_rw` | locks one synthesis, sample, claim or workflow `FOR SHARE` until the transaction ends, for the insert guards and for `figures.rs::link_all`; only a row the caller may read, and it says nothing about any other id |
+| `episcience_lock_widening_inputs` | 5059 | `episcience_rw` | locks syntheses, samples or protocols `FOR SHARE NOWAIT` until the transaction ends, for the widening guard: it holds its own row by then, so waiting could close a circle with the sweep or with a sample's propagation. Only rows the caller may read; it says nothing about any other id. A member claim is not locked: one narrowed later is followed by the next maintenance sweep |
 | `episcience_owner_worklist` | 5037, 5054 | `episcience_queue` | (synthesis, job principal) pairs needing stage-6 edges or a staleness recheck, only where that principal can still write the owner group; from 5054 by the kernel's live memberships (C20), the rule the worker's own session is resolved by, so a member through a role counts while the role does; ids only |
 | `episcience_countersign_chain_head` | 5037 | `episcience_rw` | the stored link hash of the claim's latest countersignature whoever wrote it, never its signature, under the per-claim transaction lock; refuses a claim the caller cannot read, and an older head without a stored hash that the caller cannot read |
 | `episcience_maint_sweep_narrowed` | 5037, 5050, 5052 | `episcience_maint_ops` | narrow-only: a public synthesis or sample that stopped being publishable becomes `group` (to a fixpoint); a synthesis is marked `input_narrowed` and gets one staleness event (naming only the non-public claims its own group owns); one audit row each. Each row is narrowed on its own: a row whose narrowing is refused stays as it is, gets a failed `episcience.maint.sweep_blocked` audit row (with the refusal's SQLSTATE) on every run, and does not stop the rest. From 5050 it also gives a derived row that is public under a group parent its parent's pair, with one audit row per child table and parent; a group row under a public parent is left as it is (`verify` names it). From 5052 a public version of a `group` protocol becomes `group` as well, along the chain of versions |

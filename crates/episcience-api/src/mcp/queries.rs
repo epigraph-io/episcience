@@ -15,6 +15,7 @@ use crate::mcp::errors::{internal_error, invalid_params, invalid_request, McpErr
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
 use crate::routes::{syntheses, synthesis_search};
+use episcience_db::errors::embedding_failure;
 
 // ─── recall_synthesis ────────────────────────────────────────────────────────
 
@@ -60,7 +61,7 @@ pub async fn recall(
         .embedder
         .generate_query(&args.query)
         .await
-        .map_err(|e| internal_error(format!("embed query: {e}")))?;
+        .map_err(|e| internal_error(format!("embed query: {}", embedding_failure(&e))))?;
     let mut conn = server
         .db
         .read_as(viewer)

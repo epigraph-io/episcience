@@ -65,6 +65,7 @@ use uuid::Uuid;
 
 use crate::clients::call_model;
 use crate::jobs::session::{is_retryable_db, SessionError, StageSession, StageTx};
+use episcience_db::errors::embedding_failure;
 
 // ─── Payload ────────────────────────────────────────────────────────────────
 
@@ -450,7 +451,7 @@ impl SynthesisJobHandler {
             retry_after_secs, ..
         } = &e
         {
-            tracing::warn!(%synthesis_id, error = %e, "the model provider is unavailable");
+            tracing::warn!(%synthesis_id, error = %e.log_text(), "the model provider is unavailable");
             let reason = e.recorded_reason();
             let written = async {
                 let mut tx = session.begin_claimed().await.map_err(|e| e.to_string())?;
@@ -468,7 +469,7 @@ impl SynthesisJobHandler {
                 retry_after: retry_after_secs.map(std::time::Duration::from_secs),
             };
         }
-        tracing::error!(%synthesis_id, error = %e, "synthesis stage failed");
+        tracing::error!(%synthesis_id, error = %e.log_text(), "synthesis stage failed");
         let failure_reason = e.recorded_reason();
         let job_err = synth_err_to_job_err(e);
         let written = async {
@@ -1093,7 +1094,7 @@ impl SynthesisJobHandler {
             Err(e) => {
                 tracing::warn!(
                     %synthesis_id,
-                    error = %e,
+                    error = %embedding_failure(&e),
                     "embedder.generate_query failed; Stage 2 will prune all neighbours",
                 );
                 Vec::new()
@@ -1149,7 +1150,7 @@ impl SynthesisJobHandler {
                 Ok(false) => {
                     tracing::info!(
                         %synthesis_id,
-                        error = %e,
+                        error = %e.log_text(),
                         "failed attempt on a synthesis no longer live; stopping without a retry"
                     );
                     return Err(no_longer_live(synthesis_id, NOT_LIVE_OR_NOT_VISIBLE));
@@ -1157,7 +1158,7 @@ impl SynthesisJobHandler {
                 Err(e) => {
                     let e = match e {
                         StageError::Authority(m) => m,
-                        StageError::Synth(e) => e.to_string(),
+                        StageError::Synth(e) => e.log_text(),
                     };
                     tracing::warn!(
                         %synthesis_id,
@@ -1395,7 +1396,7 @@ impl SynthesisJobHandler {
             .embedder
             .generate(publish::narrative_head(&narrative))
             .await
-            .map_err(|e| StageError::Synth(SynthesisError::Llm(format!("embed: {e}"))))?;
+            .map_err(|e| StageError::Synth(SynthesisError::ProviderCall(embedding_failure(&e))))?;
         {
             let mut tx = begin_live(session, synthesis_id).await?;
             episcience_db::SynthesisEmbeddingsRepository::upsert(
@@ -1462,16 +1463,14 @@ impl SynthesisJobHandler {
         {
             let backend = select_novelty_backend(pipeline.skill.name());
             let stored = async {
-                let full = if backend.wants_narrative_embedding() {
-                    Some(
-                        self.embedder
-                            .generate(&narrative)
-                            .await
-                            .map_err(|e| format!("embed the narrative: {e}"))?,
-                    )
-                } else {
-                    None
-                };
+                let full =
+                    if backend.wants_narrative_embedding() {
+                        Some(self.embedder.generate(&narrative).await.map_err(|e| {
+                            format!("embed the narrative: {}", embedding_failure(&e))
+                        })?)
+                    } else {
+                        None
+                    };
                 let reader = session.viewer(acting).await.map_err(|e| e.to_string())?;
                 let candidate = episcience_db::synthesis::novelty::NoveltyCandidate {
                     id: synthesis_id,

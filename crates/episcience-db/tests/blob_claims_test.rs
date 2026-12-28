@@ -438,6 +438,10 @@ async fn the_claim_owners_files_are_listed_first_and_a_cursor_reaches_every_link
 async fn set_blob_visibility(w: &World, who: &Principal, b: Uuid, vis: &str) -> Result<(), String> {
     let v = viewer_of(&w.db.admin, who.agent).await;
     let mut tx = w.app.write_as(&v).await.expect("write_as");
+    sqlx::query("SELECT set_config('episcience.allow_widen', 'yes', true)")
+        .execute(&mut *tx)
+        .await
+        .expect("interlock");
     let r = sqlx::query("UPDATE blobs SET visibility = $2 WHERE id = $1")
         .bind(b)
         .bind(vis)
@@ -503,6 +507,10 @@ async fn a_link_waits_for_a_change_of_its_blobs_visibility() {
     let b = blob(a, who.agent, "group", w.team).await;
     let v = viewer_of(a, who.agent).await;
     let mut publishing = w.app.write_as(&v).await.unwrap();
+    sqlx::query("SELECT set_config('episcience.allow_widen', 'yes', true)")
+        .execute(&mut *publishing)
+        .await
+        .expect("interlock");
     sqlx::query("UPDATE blobs SET visibility = 'public' WHERE id = $1")
         .bind(b)
         .execute(&mut *publishing)
@@ -680,10 +688,18 @@ async fn the_5045_undo_refuses_links_and_run_reapplies_it() {
     const UNDO: &str = include_str!("../../../docs/runbooks/5045-undo.sql");
     let w = world().await;
     let a = &w.db.admin;
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5059-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5059 is undone first");
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5058-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5058 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5057-undo.sql"))
         .execute(a)
         .await
-        .expect("5057 is undone first");
+        .expect("5057 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
         .execute(a)
         .await

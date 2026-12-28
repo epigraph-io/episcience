@@ -33,8 +33,11 @@
 //!   enabled statement-level principal guard of 5036.
 //! - [`signature_hash_guard_findings`]: countersignatures carries 5038's
 //!   enabled, row-level, INVOKER insert-time signature-hash guard.
-//! - [`kernel_link_findings`]: the triggers of 5056 and 5057 are enabled, and
-//!   the keys of 5056 cascade.
+//! - [`trigger_findings`]: every `tenancy_*` trigger is enabled and defined as the
+//!   migrations define it.
+//! - [`function_findings`]: every `episcience_*` function is what the migrations
+//!   define: body, language, volatility, invoker or definer, settings.
+//! - [`kernel_link_findings`]: the keys of 5056 cascade.
 //!
 //! Every query is schema-qualified: the migrator's session runs with
 //! `search_path = episcience_meta`. The reads need a session that row
@@ -43,7 +46,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use sqlx::{PgConnection, Row};
 
-use crate::ledger::{EPISCIENCE_TABLES, LEDGER_SCHEMA};
+use crate::ledger::{parse_fingerprint, EPISCIENCE_TABLES, LEDGER_SCHEMA, MIGRATOR};
 
 /// One maintenance-owned definer: its signature (as `regprocedure` renders
 /// it without the schema) and the one EpiScience role that may EXECUTE it
@@ -60,9 +63,14 @@ pub struct Definer {
 /// the member half of publishability counted over rows the session cannot
 /// see). Adding a definer means adding it here in the same change, where
 /// review sees it.
-pub const DEFINERS: [Definer; 20] = [
+pub const DEFINERS: [Definer; 21] = [
     Definer {
         signature: "episcience_lock_readable(text,uuid)",
+        execute: Some("episcience_rw"),
+        lock_timeout: None,
+    },
+    Definer {
+        signature: "episcience_lock_widening_inputs(text,uuid[])",
         execute: Some("episcience_rw"),
         lock_timeout: None,
     },
@@ -888,75 +896,185 @@ pub async fn signature_hash_guard_findings(
     })
 }
 
-/// The triggers 5056 and 5057 add, as (table, trigger, function): what a foreign key or
-/// a stored pair would otherwise leave open while one is disabled.
-pub const KERNEL_LINK_TRIGGERS: [(&str, &str, &str); 13] = [
-    (
-        "protocols",
-        "tenancy_12_id_fixed",
-        "episcience_protocol_id_fixed",
-    ),
-    (
-        "protocols",
-        "tenancy_12_workflow_pinned",
-        "episcience_parent_pinned",
-    ),
-    (
-        "protocols",
-        "tenancy_20_predecessor_exists",
-        "episcience_protocol_predecessor_exists",
-    ),
-    (
-        "protocols",
-        "tenancy_20_workflow_guard",
-        "episcience_protocol_workflow_guard",
-    ),
-    (
-        "protocols",
-        "tenancy_20_workflow_guard_update",
-        "episcience_protocol_workflow_guard",
-    ),
-    (
-        "protocols",
-        "tenancy_80_id_unused",
-        "episcience_protocol_id_unused",
-    ),
-    (
-        "protocols",
-        "tenancy_80_predecessor_kept",
-        "episcience_protocol_predecessor_kept",
-    ),
-    (
-        "run_samples",
-        "tenancy_10_inherit",
-        "episcience_inherit_from_sample",
-    ),
-    (
-        "run_samples",
-        "tenancy_12_parent_pinned",
-        "episcience_parent_pinned",
-    ),
-    (
-        "run_samples",
-        "tenancy_20_run_guard",
-        "episcience_run_sample_guard",
-    ),
-    (
-        "run_samples",
-        "tenancy_30_derived_pinned",
-        "episcience_derived_pinned",
-    ),
-    (
-        "run_samples",
-        "tenancy_30_owner_immutable",
-        "episcience_owner_immutable",
-    ),
-    (
-        "samples",
-        "tenancy_91_propagate_runs",
-        "episcience_propagate_run_sample_tenancy",
-    ),
-];
+/// Every trigger on the EpiScience tables as the migrations leave it, one line each: the table and
+/// the full `pg_get_triggerdef`, every name outside `pg_catalog` qualified.
+pub const TENANCY_TRIGGERS: &str = include_str!("../../../migrations/tenancy_triggers.fingerprint");
+
+/// The lines of [`TENANCY_TRIGGERS`] as (table, trigger, definition).
+#[must_use]
+pub fn expected_triggers() -> Vec<(String, String, String)> {
+    parse_fingerprint(TENANCY_TRIGGERS)
+        .iter()
+        .filter_map(|line| {
+            let (table, definition) = line.split_once(' ')?;
+            let trigger = definition
+                .strip_prefix("CREATE TRIGGER ")?
+                .split(' ')
+                .next()?;
+            Some((table.into(), trigger.into(), definition.into()))
+        })
+        .collect()
+}
+
+/// Each trigger of [`expected_triggers`] is there, enabled and defined as the
+/// migrations define it: timing, events, columns, level, condition and function. The
+/// definitions are read with only `pg_catalog` on the search path: Postgres leaves the
+/// schema out of a name the path finds, and the migrator's own path would hide that a
+/// function is one of another schema. A trigger on an EpiScience table that no
+/// migration creates is named too, unless it is disabled.
+pub async fn trigger_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    const SET_PATH: &str = "SELECT pg_catalog.set_config('search_path', $1, false)";
+    let path: String = sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
+        .fetch_one(&mut *conn)
+        .await?;
+    sqlx::query(SET_PATH)
+        .bind("pg_catalog")
+        .execute(&mut *conn)
+        .await?;
+    let found: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid), t.tgenabled::text \
+           FROM pg_catalog.pg_trigger t \
+           JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
+          WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY($1) \
+            AND NOT t.tgisinternal AND t.tgenabled <> 'D' ORDER BY 1, 2",
+    )
+    .bind(EPISCIENCE_TABLES.to_vec())
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(SET_PATH).bind(path).execute(&mut *conn).await?;
+    let mut out = Vec::new();
+    let expected = expected_triggers();
+    for (table, trigger, definition) in &expected {
+        match found
+            .iter()
+            .find(|f| f.0 == *table && f.1 == *trigger && f.3 == "O")
+        {
+            None => out.push(format!("guards: {table} lacks the enabled {trigger}")),
+            Some(f) if f.2 != *definition => out.push(format!(
+                "guards: {table}.{trigger} is not as the migrations create it"
+            )),
+            Some(_) => {}
+        }
+    }
+    for (table, trigger, ..) in &found {
+        if !expected.iter().any(|e| e.0 == *table && e.1 == *trigger) {
+            out.push(format!(
+                "guards: {table} has the trigger {trigger}, which no migration creates"
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// What a migration's `CREATE FUNCTION` says of an `episcience_*` function, in the
+/// catalog's terms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionDefinition {
+    pub language: String,
+    /// `pg_proc.provolatile`: `v`, `s` or `i`.
+    pub volatility: String,
+    pub definer: bool,
+    /// `pg_proc.proisstrict`: a NULL argument answers NULL without a call.
+    pub strict: bool,
+    /// `pg_proc.proconfig`, in the order written.
+    pub settings: Vec<String>,
+    pub body: String,
+}
+
+/// The `episcience_*` functions these migrations (in order) leave: for each, its last
+/// `CREATE FUNCTION public.<name>(...) ... AS $fn$...$fn$;`.
+#[must_use]
+pub fn defined_functions<'a>(
+    migrations: impl IntoIterator<Item = &'a str>,
+) -> BTreeMap<String, FunctionDefinition> {
+    let create = regex::Regex::new(
+        r"(?ms)^CREATE (?:OR REPLACE )?FUNCTION public\.(episcience_\w+)\(.*?LANGUAGE (\w+)(.*?)\bAS \$fn\$(.*?)\$fn\$;",
+    )
+    .expect("static regex");
+    let setting = regex::Regex::new(r"(?m)\bSET (\w+) = (.+?)\s*$").expect("static regex");
+    let mut out = BTreeMap::new();
+    for sql in migrations {
+        for c in create.captures_iter(sql) {
+            let attributes = &c[3];
+            let volatility = if attributes.contains("IMMUTABLE") {
+                "i"
+            } else if attributes.contains("STABLE") {
+                "s"
+            } else {
+                "v"
+            };
+            out.insert(
+                c[1].to_string(),
+                FunctionDefinition {
+                    language: c[2].to_string(),
+                    volatility: volatility.into(),
+                    definer: attributes.contains("SECURITY DEFINER"),
+                    strict: attributes.contains("STRICT")
+                        || attributes.contains("RETURNS NULL ON NULL INPUT"),
+                    settings: setting
+                        .captures_iter(attributes)
+                        .map(|s| format!("{}={}", &s[1], s[2].trim_matches('\'')))
+                        .collect(),
+                    body: c[4].to_string(),
+                },
+            );
+        }
+    }
+    out
+}
+
+/// Every `episcience_*` function of the embedded migrations exists once and is what
+/// its last definition says: the guards, and the helpers they decide by. One that is
+/// not a definer belongs to this session's role (the migration owner) or a superuser;
+/// the definers' owner is [`definer_findings`]'.
+pub async fn function_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
+    let want = defined_functions(MIGRATOR.iter().map(|m| &*m.sql));
+    let names: Vec<&str> = want.keys().map(String::as_str).collect();
+    let rows = sqlx::query(
+        "SELECT p.proname::text, l.lanname::text, p.provolatile::text, p.prosecdef, \
+                coalesce(p.proconfig, '{}'), p.prosrc, p.proisstrict, \
+                p.prosecdef OR o.rolsuper OR o.rolname = current_user, o.rolname::text \
+           FROM pg_catalog.pg_proc p \
+           JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+           JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
+          WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY($1)",
+    )
+    .bind(&names)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut out = Vec::new();
+    let mut found: BTreeMap<String, Vec<FunctionDefinition>> = BTreeMap::new();
+    for r in &rows {
+        if !r.get::<bool, _>(7) {
+            let (name, owner): (String, String) = (r.get(0), r.get(8));
+            out.push(format!(
+                "functions: {name} is owned by {owner}, not by the migration owner"
+            ));
+        }
+        found.entry(r.get(0)).or_default().push(FunctionDefinition {
+            language: r.get(1),
+            volatility: r.get(2),
+            definer: r.get(3),
+            settings: r.get(4),
+            body: r.get(5),
+            strict: r.get(6),
+        });
+    }
+    for (name, want) in &want {
+        match found.get(name).map(Vec::as_slice) {
+            None => out.push(format!("functions: {name} is missing")),
+            Some([one]) if one == want => {}
+            Some([_]) => out.push(format!(
+                "functions: {name} is not as the migrations create it"
+            )),
+            Some(more) => out.push(format!(
+                "functions: {name} exists {} times, the migrations create one",
+                more.len()
+            )),
+        }
+    }
+    Ok(out)
+}
 
 /// The keys 5056 adds, as (table, column, referenced table). Each cascades.
 pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
@@ -966,27 +1084,9 @@ pub const KERNEL_LINK_KEYS: [(&str, &str, &str); 4] = [
     ("run_samples", "sample_id", "samples"),
 ];
 
-/// The guards of 5056 and 5057 and the keys of 5056: every trigger enabled and running its function,
-/// every key validated and ON DELETE CASCADE.
+/// The keys of 5056: each one validated and ON DELETE CASCADE.
 pub async fn kernel_link_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let mut out = Vec::new();
-    for (table, trigger, function) in KERNEL_LINK_TRIGGERS {
-        let ok: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_trigger t \
-               JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid \
-              WHERE t.tgrelid = pg_catalog.to_regclass('public.' || $1) AND t.tgname = $2 \
-                AND NOT t.tgisinternal AND t.tgenabled = 'O' AND p.proname = $3 \
-                AND p.pronamespace = 'public'::pg_catalog.regnamespace)",
-        )
-        .bind(table)
-        .bind(trigger)
-        .bind(function)
-        .fetch_one(&mut *conn)
-        .await?;
-        if !ok {
-            out.push(format!("guards: {table} lacks the enabled {trigger}"));
-        }
-    }
     for (table, column, parent) in KERNEL_LINK_KEYS {
         // A key's own triggers can be disabled too.
         let ok: bool = sqlx::query_scalar(
@@ -1021,6 +1121,8 @@ pub async fn findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Erro
     out.extend(policy_findings(conn).await?);
     out.extend(principal_guard_findings(conn).await?);
     out.extend(signature_hash_guard_findings(conn).await?);
+    out.extend(trigger_findings(conn).await?);
+    out.extend(function_findings(conn).await?);
     out.extend(kernel_link_findings(conn).await?);
     Ok(out)
 }

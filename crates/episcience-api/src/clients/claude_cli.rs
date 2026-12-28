@@ -205,8 +205,11 @@ impl ClaudeCliProvider {
     /// outside an extracted span (or the whole text, when nothing parses)
     /// that reports a safety-classifier stop is also a classifier stop.
     fn parse_envelope(stdout: &str) -> Result<serde_json::Value, LlmError> {
-        let envelope = last_envelope(stdout).ok_or_else(|| LlmError::MalformedResponse {
-            message: "claude -p produced no JSON envelope on stdout".to_string(),
+        let envelope = last_envelope(stdout).ok_or_else(|| {
+            malformed(
+                "claude -p produced no JSON envelope on stdout".to_string(),
+                "",
+            )
         })?;
 
         if let Some(e) = failed_call(&envelope) {
@@ -246,18 +249,19 @@ impl ClaudeCliProvider {
         // inside a string field, which the schema (any non-empty string)
         // accepts. Such an answer is malformed, retried by the pipeline like
         // unparseable JSON, not stripped: a mis-closed call says nothing
-        // reliable about the rest of the value. The message names the field
-        // and the tag, never the model's text.
+        // reliable about the rest of the value. The message names the tag,
+        // never the model's text, which the field names are too.
         if let Some(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) =
             envelope.get("structured_output")
         {
-            if let Some((path, tag)) = leaked_tool_call_markup(v, "") {
-                return Err(LlmError::MalformedResponse {
-                    message: format!(
-                        "claude -p structured_output carries tool-call markup ({tag}) in \
-                         `{path}`: the model wrote its structured-output tool call as text"
+            if let Some(tag) = leaked_tool_call_markup(v) {
+                return Err(malformed(
+                    format!(
+                        "claude -p structured_output carries tool-call markup ({tag}): \
+                         the model wrote its structured-output tool call as text"
                     ),
-                });
+                    "",
+                ));
             }
             return Ok(v.clone());
         }
@@ -265,8 +269,8 @@ impl ClaudeCliProvider {
         let result_text = envelope
             .get("result")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| LlmError::MalformedResponse {
-                message: "claude -p envelope missing string `result`".to_string(),
+            .ok_or_else(|| {
+                malformed("claude -p envelope missing string `result`".to_string(), "")
             })?;
 
         let trimmed = result_text.trim();
@@ -330,9 +334,11 @@ impl ClaudeCliProvider {
         }
         // Nothing parsed: report the ORIGINAL strict-parse error (of the last
         // candidate tried) and the text as emitted, not a repaired text.
-        Err(LlmError::MalformedResponse {
-            message: format!("claude -p `result` is not JSON: {last_strict_err}. Raw: {trimmed}"),
-        })
+        // A syntax error names a position in the text, never the text.
+        Err(malformed(
+            format!("claude -p `result` is not JSON: {last_strict_err}"),
+            &format!(". Raw: {trimmed}"),
+        ))
     }
 }
 
@@ -376,6 +382,9 @@ fn served_nothing(envelope: &serde_json::Value) -> bool {
 /// - no connection, a sign-in or permission failure (401, 403) or a server
 ///   error (5xx): [`LlmError::NotAvailable`], since no request would succeed;
 /// - any other status: [`LlmError::RequestFailed`], a fault of this request.
+///
+/// The CLI's own line can name the account or a path, so the error and the log
+/// give its length, and the status.
 fn envelope_error(envelope: &serde_json::Value) -> Option<LlmError> {
     let text = |key: &str| {
         envelope
@@ -394,22 +403,31 @@ fn envelope_error(envelope: &serde_json::Value) -> Option<LlmError> {
     let status = envelope
         .get("api_error_status")
         .and_then(serde_json::Value::as_u64);
-    let detail: String = text("result").chars().take(200).collect();
+    let result_len = text("result").len();
     if status == Some(429) || subtype.contains("limit") || subtype.contains("rate") {
-        // The error type has no text field, and the CLI may name the reset time.
-        tracing::warn!(detail, "claude -p reports a usage or rate limit");
+        // The error type has no text field.
+        tracing::warn!(
+            status,
+            result_len,
+            "claude -p reports a usage or rate limit"
+        );
         return Some(LlmError::RateLimited {
             retry_after_secs: 60,
         });
     }
     if status.is_none() && text("terminal_reason") != "api_error" {
+        // A plain word (`error_max_turns`) is one of the CLI's; anything else is not
+        // repeated.
+        let plain =
+            subtype.len() <= 40 && subtype.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        let subtype = if plain { subtype } else { "not a plain word" };
         return Some(LlmError::RequestFailed {
-            message: format!("claude -p returned non-success envelope (subtype={subtype:?})"),
+            message: format!("claude -p returned non-success envelope (subtype: {subtype})"),
         });
     }
     let message = match status {
-        Some(s) => format!("claude -p: API status {s}: {detail}"),
-        None => format!("claude -p: no API connection: {detail}"),
+        Some(s) => format!("claude -p: API status {s} (a message of {result_len} bytes)"),
+        None => format!("claude -p: no API connection (a message of {result_len} bytes)"),
     };
     Some(match status {
         None | Some(401 | 403 | 500..=599) => LlmError::NotAvailable(message),
@@ -443,26 +461,19 @@ fn parse_candidate(candidate: &str) -> Result<serde_json::Value, serde_json::Err
 
 /// The first string in `value` (depth-first, in document order) that carries
 /// a closing tool-call tag (`invoke`, `parameter` or `function_calls`, bare
-/// or namespaced), as its JSON-pointer path below `at` and the tag. Only
+/// or namespaced), as that tag. Only
 /// tool-call closers count: HTML a Markdown narrative may legitimately carry
 /// (`<details><summary>…</summary>`) does not.
-fn leaked_tool_call_markup(value: &serde_json::Value, at: &str) -> Option<(String, String)> {
+fn leaked_tool_call_markup(value: &serde_json::Value) -> Option<String> {
     static CLOSER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let closer = CLOSER.get_or_init(|| {
         regex::Regex::new(r"</(?:antml:)?(?:invoke|parameter|function_calls)>")
             .expect("static regex")
     });
     match value {
-        serde_json::Value::String(s) => closer
-            .find(s)
-            .map(|m| (at.to_string(), m.as_str().to_string())),
-        serde_json::Value::Array(items) => items
-            .iter()
-            .enumerate()
-            .find_map(|(i, v)| leaked_tool_call_markup(v, &format!("{at}/{i}"))),
-        serde_json::Value::Object(map) => map
-            .iter()
-            .find_map(|(k, v)| leaked_tool_call_markup(v, &format!("{at}/{k}"))),
+        serde_json::Value::String(s) => closer.find(s).map(|m| m.as_str().to_string()),
+        serde_json::Value::Array(items) => items.iter().find_map(leaked_tool_call_markup),
+        serde_json::Value::Object(map) => map.values().find_map(leaked_tool_call_markup),
         _ => None,
     }
 }
@@ -605,7 +616,7 @@ impl LlmProvider for ClaudeCliProvider {
     }
 
     async fn complete_json(&self, prompt: &str) -> Result<serde_json::Value, LlmError> {
-        self.run(prompt, None).await
+        logged(self.run(prompt, None).await)
     }
 
     /// The CLI enforces the schema itself (`--json-schema`), so each synthesis
@@ -616,8 +627,27 @@ impl LlmProvider for ClaudeCliProvider {
         prompt: &str,
         schema: &serde_json::Value,
     ) -> Result<serde_json::Value, LlmError> {
-        self.run(prompt, Some(schema)).await
+        logged(self.run(prompt, Some(schema)).await)
     }
+}
+
+/// A malformed answer: `reason` in this module's own words, which are logged here,
+/// then `answer`, the model's text, which is only in the error.
+fn malformed(reason: String, answer: &str) -> LlmError {
+    tracing::warn!(reason, "a claude -p answer is malformed");
+    LlmError::MalformedResponse {
+        message: reason + answer,
+    }
+}
+
+/// `out`, its failure logged here: where the run ends the log gives only the length
+/// of a provider's message. These two kinds are in this module's own words. A
+/// malformed answer is logged by [`malformed`], since its message holds the answer.
+fn logged(out: Result<serde_json::Value, LlmError>) -> Result<serde_json::Value, LlmError> {
+    if let Err(e @ (LlmError::RequestFailed { .. } | LlmError::NotAvailable(_))) = &out {
+        tracing::warn!(error = %e, "a claude -p call failed");
+    }
+    out
 }
 
 impl ClaudeCliProvider {
@@ -641,13 +671,20 @@ impl ClaudeCliProvider {
         builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
         let workdir = match &self.workdir {
             // Its state can have changed since the worker started.
-            Some(dir) => builder.tempdir_in(
-                safe_workdir(dir).map_err(|message| LlmError::RequestFailed { message })?,
-            ),
+            Some(dir) => {
+                builder.tempdir_in(safe_workdir(dir).map_err(|_| LlmError::RequestFailed {
+                    message: format!(
+                        "{WORKDIR_VAR} cannot be used now; the check at the worker's start says why"
+                    ),
+                })?)
+            }
             None => builder.tempdir(),
         }
         .map_err(|e| LlmError::RequestFailed {
-            message: format!("failed to create a private working directory for claude -p: {e}"),
+            message: format!(
+                "failed to create a private working directory for claude -p: {}",
+                e.kind()
+            ),
         })?;
         // Resolved before the child's cwd moves to `workdir` (see `spawn_path`).
         let mut cmd = Command::new(spawn_path(&self.binary));
@@ -683,7 +720,7 @@ impl ClaudeCliProvider {
                 message: format!("claude -p timed out after {}s", self.timeout.as_secs()),
             })?
             .map_err(|e| LlmError::RequestFailed {
-                message: format!("failed to run `{}`: {e}", self.binary),
+                message: format!("failed to run claude -p: {}", e.kind()),
             })?;
 
         if !output.status.success() {
@@ -707,7 +744,11 @@ impl ClaudeCliProvider {
                 });
             }
             return Err(LlmError::RequestFailed {
-                message: format!("claude -p exited {}: {}", output.status, stderr.trim()),
+                message: format!(
+                    "claude -p failed: {} ({} bytes on stderr)",
+                    output.status,
+                    output.stderr.len()
+                ),
             });
         }
 
@@ -988,6 +1029,73 @@ mod tests {
                     "the message carries no model text: {message}"
                 );
             }
+        }
+    }
+
+    /// The model chooses the keys of its answer too, so the message names the tag
+    /// and not where it was. Kills: the field's path in the message.
+    #[test]
+    fn the_markup_message_never_names_a_key_the_model_chose() {
+        for closer in leaked_closers() {
+            let answer = serde_json::json!({"ok": [{"PLANTED key": closer.clone()}]});
+            let err = ClaudeCliProvider::parse_envelope(&structured_envelope(answer))
+                .expect_err("markup is not an answer");
+            let message = malformed_message(err);
+            assert!(message.contains(&closer), "names the tag: {message}");
+            assert!(!message.contains("PLANTED"), "{message}");
+        }
+    }
+
+    /// Every way a call can fail before the model answers: the error is in this
+    /// code's words and names no path and nothing the CLI printed. Kills: the
+    /// CLI's error line, its stderr, its `subtype` when that is not a plain
+    /// word, the binary, or the configured directory in a message.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_call_never_quotes_the_cli_or_a_path() {
+        let base = tempfile::Builder::new()
+            .prefix("PLANTED")
+            .tempdir()
+            .expect("dir");
+        let script = base.path().join("fake-claude");
+        let d = base.path().display().to_string();
+        write_fake_claude(
+            &script,
+            &format!("#!/bin/sh\ncat '{d}/envelope'\necho 'PLANTED stderr' >&2\nexit 1\n"),
+        );
+        let p = test_provider(&script.display().to_string(), "m");
+        let reply = |subtype: &str, status: Option<u16>, terminal: &str| {
+            serde_json::json!({
+                "type": "result", "subtype": subtype, "is_error": true,
+                "api_error_status": status, "terminal_reason": terminal,
+                "result": "PLANTED result",
+            })
+            .to_string()
+        };
+        for (out, says) in [
+            (reply("success", Some(500), "api_error"), "API status 500"),
+            (reply("success", Some(400), "api_error"), "API status 400"),
+            (reply("success", None, "api_error"), "no API connection"),
+            (
+                reply("error_during_execution", None, ""),
+                "error_during_execution",
+            ),
+            (reply("PLANTED words", None, ""), "non-success envelope"),
+            (String::new(), "exit status: 1"),
+        ] {
+            std::fs::write(base.path().join("envelope"), out).unwrap();
+            let err = p.complete_json("q").await.expect_err("failed").to_string();
+            assert!(err.contains(says), "{says}: {err}");
+            assert!(!err.contains("PLANTED"), "{err}");
+        }
+
+        let absent = test_provider(&format!("{d}/absent"), "m");
+        let mut bad_dir = test_provider("true", "m");
+        bad_dir.workdir = Some(base.path().join("absent"));
+        for (p, says) in [(absent, "failed to run"), (bad_dir, WORKDIR_VAR)] {
+            let err = p.complete_json("q").await.expect_err("failed").to_string();
+            assert!(err.contains(says), "{says}: {err}");
+            assert!(!err.contains("PLANTED"), "{err}");
         }
     }
 
@@ -2159,7 +2267,7 @@ mod tests {
         let provider = make(&script.display().to_string(), &dir);
         chmod(0o777);
         let err = provider.complete_json("q").await.expect_err("unsafe now");
-        assert!(err.to_string().contains("writable by its group"), "{err}");
+        assert!(err.to_string().contains(WORKDIR_VAR), "{err}");
         assert!(!marker.exists(), "the CLI did not run");
         chmod(0o700);
         provider.complete_json("q").await.expect("safe again");
@@ -2429,7 +2537,7 @@ mod tests {
             let got = match p.complete_json("q").await.expect_err("an error") {
                 LlmError::RateLimited { .. } => "limited",
                 LlmError::NotAvailable(m) => {
-                    assert!(m.contains("API Error: fake"), "{m}");
+                    assert!(!m.contains("API Error: fake"), "{m}");
                     "down"
                 }
                 LlmError::RequestFailed { .. } => "failed",

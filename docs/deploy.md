@@ -143,7 +143,7 @@ or a login from which a superuser, a BYPASSRLS role or the kernel maintenance ro
 membership. `episcience-maint` applies the same check. Its sessions carry `application_name=episcience-worker`. It stops between jobs on
 SIGTERM, so the unit's `TimeoutStopSec` should cover one synthesis; a job killed mid-stage stays `running`
 until its lease is out (10 minutes, renewed while the job runs) and is then claimed again, one attempt used.
-A job cut off on its third and last attempt ends `failed` with its synthesis.
+A job whose third and last attempt records no result before its claim runs out ends `failed` with its synthesis.
 
 A worker session waits at most 10 seconds for a lock (`lock_timeout`, set at connect time unless the DSN sets it;
 the queue's claim and finish calls: 1 second). A stage that meets a longer one fails, and its job is tried again.
@@ -235,7 +235,7 @@ env -u DATABASE_URL EPISCIENCE_MIGRATION_DATABASE_URL=... \
     <target dir>/release/episcience-migrate verify   # non-zero = stop
 # When `run` applied 5047, stop the worker before it (see "The queue leases (5047)"); when it applied 5050, run
 # `episcience-maint tick` between the two (see "The parent locks (5050)"), and the same for 5052 (see "The protocol
-# versions (5052)"). 5051, 5054, 5056 and 5057 need neither. One `run` applies every pending version.
+# versions (5052)"). 5051, 5054 and 5056 to 5059 need neither. One `run` applies every pending version.
 
 # Promote. This install step is REQUIRED — a rebuild alone changes nothing in production.
 for b in episcience-server episcience-mcp-server episcience-migrate episcience-maint episcience-worker; do
@@ -585,6 +585,59 @@ Then run `episcience-maint tick`, which narrows its later versions too, and `epi
 Rollback, on an explicit decision only: `docs/runbooks/5057-undo.sql`, the step before `5056-undo.sql`; then use a
 pre-5057 `episcience-migrate`. It touches no row.
 
+## The widening guard on blobs, and its locks (5059)
+
+```sh
+episcience-migrate run      # 5059: a blob is made public under the rule of the other tables
+episcience-migrate verify   # must exit 0
+```
+
+Order: `run`, then `verify`, then the new binaries. The previous binaries run on it, and the new ones run without it; the
+previous `episcience-migrate verify` refuses the version.
+
+No row changes. It takes a short lock on `blobs` (5 s lock timeout: if `run` fails, nothing of 5059 was applied; run it
+again). No service makes a blob public after it is written, except with its sample. In SQL, first run
+`SELECT set_config('episcience.allow_widen', 'yes', true);` in the same transaction; a blob of a sample follows its
+sample and is not changed by itself.
+
+A row is made public only while nothing changes the rows it depends on (a synthesis: its parent and prerequisites; a
+sample: its parent; a protocol: the one it supersedes). If one of them is being changed, the statement fails at once with
+`55P03`, and `PATCH /api/v1/eln/syntheses/{id}/visibility` answers 503 "try again later": repeat it.
+
+`verify` now compares every trigger on the EpiScience tables (`migrations/tenancy_triggers.fingerprint`) and every
+`episcience_*` function with what the migrations define. It names each one that is missing, disabled or different, a
+trigger on these tables that no migration creates, and a function whose owner is neither the migration owner nor a
+superuser. Nothing is changed: if it names one, find out who changed it, then put back the statement of the migration
+that defines it, or drop the extra trigger. The trigger lines
+are as Postgres prints them, so after a change of the Postgres major version look at the lines before the triggers.
+
+Rollback, on an explicit decision only: `docs/runbooks/5059-undo.sql`, the step before `5058-undo.sql`; then use a
+pre-5059 `episcience-migrate`. It touches no row.
+
+## The widening guard on protocols (5058)
+
+```sh
+episcience-migrate run      # 5058: a protocol is made public under the rule of samples and syntheses
+episcience-migrate verify   # must exit 0
+```
+
+Order: `run`, then `verify`, then the new binaries. `verify` names a widening guard that is missing or disabled, on
+`protocols`, `samples` and `syntheses`; before `run` it refuses with "version 5058 is embedded but not recorded
+(pending)". The services do not check for 5058 when they start.
+
+No row changes. It takes a short lock on `protocols` (5 s lock timeout: if `run` fails, nothing of 5058 was applied; run
+it again). The previous binaries run on it, and the new ones run without it; the previous `episcience-migrate verify`
+refuses the version. No service makes a protocol public after it is written. In SQL, first run
+`SELECT set_config('episcience.allow_widen', 'yes', true);` in the same transaction; the protocol it supersedes must be
+public. A version whose predecessor went with its workflow stays `group`. A new protocol may be public from the start,
+except a version of a `group` protocol, which is stored as `group`.
+
+A job whose last attempt recorded no result now ends with "the job's last attempt did not record a result in time".
+Reasons stored before stay as they are.
+
+Rollback, on an explicit decision only: `docs/runbooks/5058-undo.sql`, the step before `5057-undo.sql`; then use a
+pre-5058 `episcience-migrate`. It touches no row.
+
 ## The live worklist (5054)
 
 ```sh
@@ -706,8 +759,9 @@ the version. Restart the worker promptly after `run`: with the previous worker b
 at the same time can end in "deadlock detected" (one rolls back and its item stays due). After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
 nine derived tables. The tick narrows only: a group row under a public parent, or a row in another group than its
 group parent, stays and `verify` names it; decide each one, then set the row's pair to its parent's in a privileged
-session. Rollback, on an explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5048-undo.sql`;
-then use a pre-5050 `episcience-migrate`.
+session (from 5059 on, a file that becomes public also needs the interlock, as 5059 above says). Rollback, on an
+explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5048-undo.sql`; then use a pre-5050
+`episcience-migrate`.
 
 ## The queue leases (5047)
 

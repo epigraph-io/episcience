@@ -190,6 +190,21 @@ and the members route needs `agent_id` and `wrapped_key_share` at the top
 level. Keep only `.add_member_request`. Posting the whole output fails with
 a 422 and grants nothing.
 
+From kernel PR #1620 on, the members route also requires `expected_epoch`, the
+epoch the share was wrapped for: without it the answer is 422, and if the group's
+epoch has changed since it is 409; neither stores anything. The `epigraph-group`
+built from the kernel revision this repository pins today does not print the field.
+Against an API with that change, do one of these:
+
+- use an `epigraph-group` built from a kernel that has #1620, which prints the
+  field inside `add_member_request`;
+- or add the field yourself: the group's current epoch, as a number, and the same
+  one you gave to `--epoch`. It is `current_epoch` in the answer of
+  `GET /api/v1/groups/<group-main-id>`, read above.
+
+The command below does the second when the field is missing, from the `epoch` the
+tool prints beside the body. A kernel without the change ignores the field.
+
 ```sh
  epigraph-group wrap \
    --base-key "$(cat group-main.base.hex)" \
@@ -199,11 +214,13 @@ a 422 and grants nothing.
    --epoch <current_epoch> \
    --member-agent-id <curator-agent-id> \
    --role writer \
-   | jq '.add_member_request' > member-body.json
+   | jq '.add_member_request + {expected_epoch: (.add_member_request.expected_epoch // .epoch)}' \
+   > member-body.json
 
-# Refuse to post unless the body is the right shape and grants writer.
+# Refuse to post unless the body is the right shape, names the epoch and grants writer.
 jq -e '.role == "writer" and (.agent_id | type == "string")
-       and (.wrapped_key_share | type == "string")' member-body.json
+       and (.wrapped_key_share | type == "string")
+       and (.expected_epoch | type == "number")' member-body.json
 
 curl -sS -X POST "$EPIGRAPH_URL/api/v1/groups/<group-main-id>/members" \
   -H "Authorization: Bearer $GROUP_ADMIN_TOKEN" -H 'Content-Type: application/json' \
@@ -211,6 +228,17 @@ curl -sS -X POST "$EPIGRAPH_URL/api/v1/groups/<group-main-id>/members" \
 ```
 
 If the `jq -e` check prints `false` or exits non-zero, stop and do not post.
+After a 409 that carries the code `lock_conflict`, send the same request again.
+After a 409 that says the group's epoch is another one, the key in
+`group-main.base.hex` is that of the old epoch. Every epoch has its own key, and
+the server cannot see which one a share holds, so do not wrap this one again:
+
+1. delete `group-main.base.hex` and `member-body.json`;
+2. read `current_epoch` again;
+3. recover the base key at that epoch from the admin's own share for it, with the
+   `epigraph-group unwrap` above, even if you held the key directly before;
+4. repeat this step with the new file and the new epoch.
+
 A `201 Created` response echoes the membership. Confirm that its `role` is
 `writer`, its `agent_id` is `<curator-agent-id>`, and its `epoch` equals the
 `current_epoch` you wrapped for. A wrong epoch means the share was bound to a
