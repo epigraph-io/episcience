@@ -228,7 +228,17 @@ curl -sS -X POST "$EPIGRAPH_URL/api/v1/groups/<group-main-id>/members" \
 ```
 
 If the `jq -e` check prints `false` or exits non-zero, stop and do not post.
-After a 409, read `current_epoch` again and repeat this step from there.
+After a 409 that carries the code `lock_conflict`, send the same request again.
+After a 409 that says the group's epoch is another one, the key in
+`group-main.base.hex` is that of the old epoch. Every epoch has its own key, and
+the server cannot see which one a share holds, so do not wrap this one again:
+
+1. delete `group-main.base.hex` and `member-body.json`;
+2. read `current_epoch` again;
+3. recover the base key at that epoch from the admin's own share for it, with the
+   `epigraph-group unwrap` above, even if you held the key directly before;
+4. repeat this step with the new file and the new epoch.
+
 A `201 Created` response echoes the membership. Confirm that its `role` is
 `writer`, its `agent_id` is `<curator-agent-id>`, and its `epoch` equals the
 `current_epoch` you wrapped for. A wrong epoch means the share was bound to a
