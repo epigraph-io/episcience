@@ -64,8 +64,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::clients::call_model;
-use crate::errors::embedding_failure;
 use crate::jobs::session::{is_retryable_db, SessionError, StageSession, StageTx};
+use episcience_db::errors::embedding_failure;
 
 // ─── Payload ────────────────────────────────────────────────────────────────
 

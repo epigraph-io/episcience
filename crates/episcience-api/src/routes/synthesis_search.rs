@@ -19,9 +19,10 @@ use episcience_db::SynthesisEmbeddingsRepository;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::errors::{embedding_failure, ApiError};
+use crate::errors::ApiError;
 use crate::middleware::CallerViewer;
 use crate::state::ElnState;
+use episcience_db::errors::embedding_failure;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchRequest {

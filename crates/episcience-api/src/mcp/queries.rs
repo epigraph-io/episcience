@@ -11,11 +11,11 @@ use uuid::Uuid;
 
 use episcience_db::{SynthesisEmbeddingsRepository, SynthesisRepository};
 
-use crate::errors::embedding_failure;
 use crate::mcp::errors::{internal_error, invalid_params, invalid_request, McpError};
 use crate::mcp::EpiscienceServer;
 use crate::middleware::AuthContext;
 use crate::routes::{syntheses, synthesis_search};
+use episcience_db::errors::embedding_failure;
 
 // ─── recall_synthesis ────────────────────────────────────────────────────────
 
