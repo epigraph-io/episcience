@@ -127,7 +127,17 @@ In both real modes the worker's startup log line names the model in use.
 drop-in for the installed unit. systemd creates `/run/episcience-worker` (mode 0700, owned by the unit's
 `User=`) at each start and removes it at each stop, and the drop-in sets `EPISCIENCE_CLAUDE_WORKDIR` to it.
 A value in the unit's `EnvironmentFile=` wins over the drop-in, an empty one too: remove the variable from
-`worker.env` first. From the checkout, as root:
+`worker.env` first, and keep the value for the undo step.
+
+`RuntimeDirectoryMode=` applies to every runtime directory of the unit, not only to this one. If the installed
+unit has a `RuntimeDirectory=` of its own, that directory becomes 0700 too, and other users can no longer open
+it. Look before the first install, and do not install the drop-in as it is if the command prints a line:
+
+```sh
+systemctl cat episcience-worker.service | grep '^[[:space:]]*RuntimeDirectory'
+```
+
+From the checkout, as root:
 
 ```sh
 install -D -o root -g root -m 0644 deploy/systemd/episcience-worker.service.d/claude-workdir.conf /etc/systemd/system/episcience-worker.service.d/claude-workdir.conf
@@ -141,8 +151,8 @@ The `grep` must print `EPISCIENCE_CLAUDE_WORKDIR=/run/episcience-worker`; anothe
 from the environment file. The journal must show the worker connecting to PostgreSQL and no `ERROR` after it:
 right after a restart systemd calls the unit active even when the worker is about to refuse.
 
-To undo it, remove the installed file, then `daemon-reload` and restart: the calls use the system's temporary
-directory again.
+To undo it, remove the installed file, put back the value taken out of `worker.env` if there was one, then
+`daemon-reload` and restart. Without a value the calls use the system's temporary directory again.
 
 **Usage limits and outages.** When the model can serve no request (HTTP 429; in `claude_cli` mode also no
 connection, a failed sign-in or a server error), the worker puts the job back with its attempt returned, sets
