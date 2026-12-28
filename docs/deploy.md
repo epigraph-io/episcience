@@ -133,8 +133,13 @@ A value in the unit's `EnvironmentFile=` wins over the drop-in, an empty one too
 install -D -o root -g root -m 0644 deploy/systemd/episcience-worker.service.d/claude-workdir.conf /etc/systemd/system/episcience-worker.service.d/claude-workdir.conf
 systemctl daemon-reload
 systemctl restart episcience-worker.service
-systemctl is-active episcience-worker.service
+grep -z '^EPISCIENCE_CLAUDE_WORKDIR=' /proc/$(systemctl show -p MainPID --value episcience-worker.service)/environ | tr '\0' '\n'
+journalctl -u episcience-worker.service -n 20 --no-pager
 ```
+
+The `grep` must print `EPISCIENCE_CLAUDE_WORKDIR=/run/episcience-worker`; another value, or an empty one, comes
+from the environment file. The journal must show the worker connecting to PostgreSQL and no `ERROR` after it:
+right after a restart systemd calls the unit active even when the worker is about to refuse.
 
 To undo it, remove the installed file, then `daemon-reload` and restart: the calls use the system's temporary
 directory again.
