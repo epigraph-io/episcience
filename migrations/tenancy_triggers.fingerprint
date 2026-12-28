@@ -1,9 +1,10 @@
 # migrations/tenancy_triggers.fingerprint
 #
-# Every `tenancy_*` trigger on the EpiScience tables as the migrations leave it, one
+# Every trigger on the EpiScience tables as the migrations leave it, one
 # line each, sorted bytewise: the table, then the full pg_get_triggerdef, read with
 # `search_path = pg_catalog`. `episcience-migrate verify` refuses a database whose
-# trigger differs, is disabled or is missing (episcience_db::catalog::trigger_findings).
+# trigger differs, is disabled or is missing, or that has one more on these tables
+# (episcience_db::catalog::trigger_findings).
 #
 # A migration that adds, drops or changes such a trigger updates this file in the same
 # change: `the_expected_guards_are_those_of_a_migrated_database` (tests/definers.rs)
@@ -29,6 +30,7 @@ countersignatures CREATE TRIGGER tenancy_15_author BEFORE INSERT OR UPDATE OF co
 countersignatures CREATE TRIGGER tenancy_20_claim_guard BEFORE INSERT ON public.countersignatures FOR EACH ROW EXECUTE FUNCTION public.episcience_claim_attach_guard()
 countersignatures CREATE TRIGGER tenancy_25_signature_hash BEFORE INSERT ON public.countersignatures FOR EACH ROW EXECUTE FUNCTION public.episcience_require_signature_hash()
 countersignatures CREATE TRIGGER tenancy_30_owner_immutable BEFORE UPDATE OF owner_group_id ON public.countersignatures FOR EACH ROW EXECUTE FUNCTION public.episcience_owner_immutable()
+protocols CREATE TRIGGER protocols_updated_at BEFORE UPDATE ON public.protocols FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column()
 protocols CREATE TRIGGER tenancy_05_principal BEFORE INSERT OR DELETE OR UPDATE ON public.protocols FOR EACH STATEMENT EXECUTE FUNCTION public.episcience_require_principal()
 protocols CREATE TRIGGER tenancy_10_require BEFORE INSERT ON public.protocols FOR EACH ROW EXECUTE FUNCTION public.episcience_root_require_tenancy()
 protocols CREATE TRIGGER tenancy_12_id_fixed BEFORE UPDATE ON public.protocols FOR EACH ROW WHEN ((old.id IS DISTINCT FROM new.id)) EXECUTE FUNCTION public.episcience_protocol_id_fixed()
@@ -54,6 +56,7 @@ sample_claims CREATE TRIGGER tenancy_12_parent_pinned BEFORE UPDATE OF sample_id
 sample_claims CREATE TRIGGER tenancy_20_claim_guard BEFORE INSERT ON public.sample_claims FOR EACH ROW EXECUTE FUNCTION public.episcience_claim_attach_guard()
 sample_claims CREATE TRIGGER tenancy_30_derived_pinned BEFORE UPDATE OF owner_group_id, visibility ON public.sample_claims FOR EACH ROW EXECUTE FUNCTION public.episcience_derived_pinned()
 sample_claims CREATE TRIGGER tenancy_30_owner_immutable BEFORE UPDATE OF owner_group_id ON public.sample_claims FOR EACH ROW EXECUTE FUNCTION public.episcience_owner_immutable()
+samples CREATE TRIGGER samples_updated_at BEFORE UPDATE ON public.samples FOR EACH ROW EXECUTE FUNCTION public.update_updated_at_column()
 samples CREATE TRIGGER tenancy_05_principal BEFORE INSERT OR DELETE OR UPDATE ON public.samples FOR EACH STATEMENT EXECUTE FUNCTION public.episcience_require_principal()
 samples CREATE TRIGGER tenancy_10_require BEFORE INSERT ON public.samples FOR EACH ROW EXECUTE FUNCTION public.episcience_root_require_tenancy()
 samples CREATE TRIGGER tenancy_12_parent_pinned BEFORE UPDATE OF parent_sample_id ON public.samples FOR EACH ROW WHEN ((old.parent_sample_id IS DISTINCT FROM new.parent_sample_id)) EXECUTE FUNCTION public.episcience_parent_pinned()

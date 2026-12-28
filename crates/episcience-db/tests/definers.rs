@@ -363,8 +363,10 @@ async fn the_expected_guards_are_those_of_a_migrated_database() {
     let mut lines: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname || ' ' || pg_get_triggerdef(t.oid) \
            FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
-          WHERE NOT t.tgisinternal AND t.tgname LIKE 'tenancy\\_%'",
+          WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace \
+            AND c.relname = ANY ($1)",
     )
+    .bind(&ledger::EPISCIENCE_TABLES[..])
     .fetch_all(&mut *tx)
     .await
     .unwrap();
@@ -409,8 +411,8 @@ async fn drift(conn: &mut sqlx::PgConnection, sql: &str) -> Vec<String> {
 
 /// The catalog check names every guard that is disabled or gone, and a guard or a
 /// helper that has its name and is something else: a trigger with another condition,
-/// column or function (one of the same name in another schema too), a function with another body, volatility or setting, a second
-/// function of the name. Kills: any of these left out of the comparison.
+/// column or function (one of the same name in another schema too), a function with another body, volatility, setting, owner or
+/// answer to NULL, a second function of the name, a trigger no migration creates. Kills: any of these left out of the comparison.
 #[tokio::test]
 async fn the_catalog_check_names_a_guard_that_differs_from_its_migration() {
     let db = TestDb::fresh().await;
@@ -419,6 +421,8 @@ async fn the_catalog_check_names_a_guard_that_differs_from_its_migration() {
         let want = format!("guards: {table} lacks the enabled {trigger}");
         for sql in [
             format!("ALTER TABLE public.{table} DISABLE TRIGGER {trigger}"),
+            // Fires on a replica only.
+            format!("ALTER TABLE public.{table} ENABLE REPLICA TRIGGER {trigger}"),
             format!("DROP TRIGGER {trigger} ON public.{table}"),
         ] {
             let found = drift(&mut conn, &sql).await;
@@ -494,6 +498,11 @@ async fn the_catalog_check_names_a_guard_that_differs_from_its_migration() {
                 .into(),
         ),
         (
+            "episcience_synthesis_is_publishable",
+            "ALTER FUNCTION public.episcience_synthesis_is_publishable(uuid, uuid, uuid[]) STRICT"
+                .into(),
+        ),
+        (
             "episcience_block_widening",
             "ALTER FUNCTION public.episcience_block_widening() RESET search_path".into(),
         ),
@@ -516,6 +525,25 @@ async fn the_catalog_check_names_a_guard_that_differs_from_its_migration() {
     assert_eq!(
         drift(&mut conn, second).await,
         ["functions: episcience_sample_is_publishable exists 2 times, the migrations create one"]
+    );
+    let extra = "CREATE TRIGGER a_note BEFORE UPDATE ON public.blobs FOR EACH ROW \
+                 EXECUTE FUNCTION public.update_updated_at_column(); ";
+    let named = ["guards: blobs has the trigger a_note, which no migration creates"];
+    for (state, want) in [
+        ("ENABLE", &named[..]),
+        ("ENABLE ALWAYS", &named),
+        ("DISABLE", &[]),
+    ] {
+        let sql = format!("{extra}ALTER TABLE public.blobs {state} TRIGGER a_note");
+        assert_eq!(drift(&mut conn, &sql).await, want, "{state}");
+    }
+    assert_eq!(
+        drift(
+            &mut conn,
+            "ALTER FUNCTION public.episcience_block_widening() OWNER TO episcience_rw"
+        )
+        .await,
+        ["functions: episcience_block_widening is owned by episcience_rw, not by the migration owner"]
     );
     let gone = drift(
         &mut conn,

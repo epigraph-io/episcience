@@ -896,7 +896,7 @@ pub async fn signature_hash_guard_findings(
     })
 }
 
-/// Every `tenancy_*` trigger as the migrations leave it, one line each: the table and
+/// Every trigger on the EpiScience tables as the migrations leave it, one line each: the table and
 /// the full `pg_get_triggerdef`, every name outside `pg_catalog` qualified.
 pub const TENANCY_TRIGGERS: &str = include_str!("../../../migrations/tenancy_triggers.fingerprint");
 
@@ -920,7 +920,8 @@ pub fn expected_triggers() -> Vec<(String, String, String)> {
 /// migrations define it: timing, events, columns, level, condition and function. The
 /// definitions are read with only `pg_catalog` on the search path: Postgres leaves the
 /// schema out of a name the path finds, and the migrator's own path would hide that a
-/// function is one of another schema.
+/// function is one of another schema. A trigger on an EpiScience table that no
+/// migration creates is named too, unless it is disabled.
 pub async fn trigger_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     const SET_PATH: &str = "SELECT pg_catalog.set_config('search_path', $1, false)";
     let path: String = sqlx::query_scalar("SELECT pg_catalog.current_setting('search_path')")
@@ -930,24 +931,36 @@ pub async fn trigger_findings(conn: &mut PgConnection) -> Result<Vec<String>, sq
         .bind("pg_catalog")
         .execute(&mut *conn)
         .await?;
-    let found: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid) \
+    let found: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT c.relname::text, t.tgname::text, pg_catalog.pg_get_triggerdef(t.oid), t.tgenabled::text \
            FROM pg_catalog.pg_trigger t \
            JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid \
-          WHERE c.relnamespace = 'public'::pg_catalog.regnamespace \
-            AND NOT t.tgisinternal AND t.tgenabled = 'O'",
+          WHERE c.relnamespace = 'public'::pg_catalog.regnamespace AND c.relname = ANY($1) \
+            AND NOT t.tgisinternal AND t.tgenabled <> 'D' ORDER BY 1, 2",
     )
+    .bind(EPISCIENCE_TABLES.to_vec())
     .fetch_all(&mut *conn)
     .await?;
     sqlx::query(SET_PATH).bind(path).execute(&mut *conn).await?;
     let mut out = Vec::new();
-    for (table, trigger, definition) in expected_triggers() {
-        match found.iter().find(|f| f.0 == table && f.1 == trigger) {
+    let expected = expected_triggers();
+    for (table, trigger, definition) in &expected {
+        match found
+            .iter()
+            .find(|f| f.0 == *table && f.1 == *trigger && f.3 == "O")
+        {
             None => out.push(format!("guards: {table} lacks the enabled {trigger}")),
-            Some(f) if f.2 != definition => out.push(format!(
+            Some(f) if f.2 != *definition => out.push(format!(
                 "guards: {table}.{trigger} is not as the migrations create it"
             )),
             Some(_) => {}
+        }
+    }
+    for (table, trigger, ..) in &found {
+        if !expected.iter().any(|e| e.0 == *table && e.1 == *trigger) {
+            out.push(format!(
+                "guards: {table} has the trigger {trigger}, which no migration creates"
+            ));
         }
     }
     Ok(out)
@@ -961,6 +974,8 @@ pub struct FunctionDefinition {
     /// `pg_proc.provolatile`: `v`, `s` or `i`.
     pub volatility: String,
     pub definer: bool,
+    /// `pg_proc.proisstrict`: a NULL argument answers NULL without a call.
+    pub strict: bool,
     /// `pg_proc.proconfig`, in the order written.
     pub settings: Vec<String>,
     pub body: String,
@@ -994,6 +1009,8 @@ pub fn defined_functions<'a>(
                     language: c[2].to_string(),
                     volatility: volatility.into(),
                     definer: attributes.contains("SECURITY DEFINER"),
+                    strict: attributes.contains("STRICT")
+                        || attributes.contains("RETURNS NULL ON NULL INPUT"),
                     settings: setting
                         .captures_iter(attributes)
                         .map(|s| format!("{}={}", &s[1], s[2].trim_matches('\'')))
@@ -1007,31 +1024,42 @@ pub fn defined_functions<'a>(
 }
 
 /// Every `episcience_*` function of the embedded migrations exists once and is what
-/// its last definition says: the guards, and the helpers they decide by.
+/// its last definition says: the guards, and the helpers they decide by. One that is
+/// not a definer belongs to this session's role (the migration owner) or a superuser;
+/// the definers' owner is [`definer_findings`]'.
 pub async fn function_findings(conn: &mut PgConnection) -> Result<Vec<String>, sqlx::Error> {
     let want = defined_functions(MIGRATOR.iter().map(|m| &*m.sql));
     let names: Vec<&str> = want.keys().map(String::as_str).collect();
     let rows = sqlx::query(
         "SELECT p.proname::text, l.lanname::text, p.provolatile::text, p.prosecdef, \
-                coalesce(p.proconfig, '{}'), p.prosrc \
+                coalesce(p.proconfig, '{}'), p.prosrc, p.proisstrict, \
+                p.prosecdef OR o.rolsuper OR o.rolname = current_user, o.rolname::text \
            FROM pg_catalog.pg_proc p \
            JOIN pg_catalog.pg_language l ON l.oid = p.prolang \
+           JOIN pg_catalog.pg_roles o ON o.oid = p.proowner \
           WHERE p.pronamespace = 'public'::pg_catalog.regnamespace AND p.proname = ANY($1)",
     )
     .bind(&names)
     .fetch_all(&mut *conn)
     .await?;
+    let mut out = Vec::new();
     let mut found: BTreeMap<String, Vec<FunctionDefinition>> = BTreeMap::new();
     for r in &rows {
+        if !r.get::<bool, _>(7) {
+            let (name, owner): (String, String) = (r.get(0), r.get(8));
+            out.push(format!(
+                "functions: {name} is owned by {owner}, not by the migration owner"
+            ));
+        }
         found.entry(r.get(0)).or_default().push(FunctionDefinition {
             language: r.get(1),
             volatility: r.get(2),
             definer: r.get(3),
             settings: r.get(4),
             body: r.get(5),
+            strict: r.get(6),
         });
     }
-    let mut out = Vec::new();
     for (name, want) in &want {
         match found.get(name).map(Vec::as_slice) {
             None => out.push(format!("functions: {name} is missing")),
