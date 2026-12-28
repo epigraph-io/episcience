@@ -64,6 +64,7 @@
 #   rule's three clauses, and the propagation with its refusal.
 #   5057: the two id rules, and the isolation rule of the predecessor and the id
 #   rule.
+#   5058: the widening guard on protocols, its interlock and its predecessor rule.
 #   A no-mutation control runs first and must pass.
 #   The data steps of 5034/5035 run from the migration FILES (not the
 #   template), so their mutants are applied to the source and rebuilt; that
@@ -87,8 +88,8 @@ SKIPS="--skip the_5035_undo_script_reverts_and_5035_reapplies --skip the_rollbac
 SKIPS="$SKIPS --skip the_coverage_predicate_names_each_drift --skip the_owner_scope_predicate_names_each_drift"
 SKIPS="$SKIPS --skip the_policy_shape_predicate_names_each_drift --skip the_privilege_predicate_names_each_drift"
 SKIPS="$SKIPS --skip verify_refuses_each_catalog_drift_and_names_it --skip verify_refuses_each_policy_or_guard_drift_and_names_it"
-# Likewise for 5056 and 5057: their undo and redo compare the whole catalog.
-SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_or_v3_database_upgrades_to_v4_and_goes_back"
+# Likewise for 5056 to 5058: their undo and redo compare the whole catalog.
+SKIPS="$SKIPS --skip verify_names_a_disabled_guard_and_a_missing_key --skip the_5056_undo_refuses_links_and_run_reapplies_it --skip a_v2_or_v3_database_upgrades_to_v4_and_goes_back --skip the_5058_undo_restores_the_two_functions_and_run_reapplies_it"
 
 # name | SQL applied to the clone (one line).
 MUTANTS=$(cat <<'EOF'
@@ -315,6 +316,10 @@ the run guard admits an unreadable run|DO $m$ DECLARE d text; m text; BEGIN SELE
 the run guard does not lock the hypothesis|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_run_sample_guard()'::regprocedure) INTO d; m := replace(d, 'PERFORM public.episcience_lock_readable(''claim'', v_claim);', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 a sample on a group run is made public|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_propagate_run_sample_tenancy()'::regprocedure) INTO d; m := replace(d, 'RAISE EXCEPTION ''a sample linked', 'RAISE WARNING ''a sample linked'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 a sample on a public run stays group|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_propagate_run_sample_tenancy()'::regprocedure) INTO d; m := replace(d, 'k.id = e.hypothesis_id' || chr(10) || '                                   WHERE e.id = x.run_id AND k.visibility = ''public''', 'false' || chr(10) || '                                   WHERE true'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+drop the widening guard on protocols|DROP TRIGGER tenancy_40_widening_guard ON public.protocols;
+a protocol is widened without the interlock|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, '    IF coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN', '    IF TG_TABLE_NAME <> ''protocols'' AND coalesce(current_setting(''episcience.allow_widen'', true), '''') <> ''yes'' THEN'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol is widened over a group predecessor|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'AND p.visibility = ''public''', ''); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
+a protocol is widened over a predecessor that is gone|DO $m$ DECLARE d text; m text; BEGIN SELECT pg_get_functiondef('public.episcience_block_widening()'::regprocedure) INTO d; m := replace(d, 'AND NOT EXISTS (SELECT 1 FROM protocols p', 'AND EXISTS (SELECT 1 FROM protocols p WHERE p.id = NEW.supersedes) AND NOT EXISTS (SELECT 1 FROM protocols p'); IF m = d THEN RAISE EXCEPTION 'mutation not applied'; END IF; EXECUTE m; END $m$;
 EOF
 )
 

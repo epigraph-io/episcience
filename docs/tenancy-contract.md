@@ -130,8 +130,8 @@ too. The rule is asked when a protocol is written, gets another owner or is made
 public. A protocol stored before keeps the workflow it names;
 `docs/runbooks/5057-protocol-owners.sql` lists those of another group.
 
-`episcience-migrate verify` refuses while a guard of 5056 or 5057 is disabled or
-a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
+`episcience-migrate verify` refuses while a guard of 5056 or 5057 or a widening
+guard (syntheses, samples, protocols) is disabled or a key does not cascade. `docs/runbooks/5056-check.sql` asks before the two
 migrations for all they need, kernel migration 426 included, which gives a run
 its own row security.
 
@@ -232,7 +232,8 @@ and bound to the calling principal, never consulted for access.
 Row guards (5035) are SECURITY INVOKER and fire in name order: require /
 inherit, parent-pinned (a row's parent, prerequisites, superseded protocol
 and attached claim are fixed at insert), author, claim guard / job
-principal, owner-immutable / derived-pin, widening guard (interlock
+principal, owner-immutable / derived-pin, widening guard (syntheses,
+samples and, from 5058, protocols: interlock
 `episcience.allow_widen` plus every input public), publish rule, and one
 maintenance-owned DEFINER: the statement-level propagation of a parent's pair
 to its children (a child sample follows only while it carries the parent's
@@ -335,7 +336,7 @@ revoked from PUBLIC and granted to exactly one role):
 | `episcience_propagate_run_sample_tenancy` | 5056 | (trigger) | a sample's run links follow the sample's pair; refuses to make a sample public while it is linked to a run whose hypothesis is not |
 | `episcience_protocol_id_unused` | 5057 | (trigger) | refuses a new protocol whose id an existing version names as its predecessor, counted over versions the caller cannot see |
 | `episcience_protocol_predecessor_kept` | 5057 (5056) | (trigger) | refuses the delete of a superseded protocol whose workflow stays, counted over versions the caller cannot see |
-| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
+| `episcience_queue_claim`, `_renew`, `_finish`, `_retry` | 5047 (5037; the claim 5058) | `episcience_queue` | take the next due job (`SKIP LOCKED`), principals in turn, or a running one whose lease is out, never one whose prerequisites have an open job, and hand out a claim token; a longer lease; `running -> complete / failed` (a failed job marks its unfinished synthesis failed); `running -> queued` later, within the attempt limit. Every call after the claim needs its token; never a second job row. The claim and the finish set their own `lock_timeout` (1 s) |
 | `episcience_queue_hold` | 5047 | `episcience_queue` | locks a job that is running under the given token, for a run about to record its own failure; refuses any other (`QC001`) |
 | `episcience_queue_take_failure` | 5047 | `episcience_queue` | hands out one synthesis that the claim or the finish marked failed (its id, the job's principal and workflow run, the reason), once, for its `synthesis.failed` event; an event that meets a schema being changed leaves its mark set for a later pass |
 | `episcience_queue_defer` | 5047 (5046) | `episcience_queue` | `running -> queued` later with the claimed attempt returned, for a job that found the model unavailable; the worker's 24-hour age cap still ends it |

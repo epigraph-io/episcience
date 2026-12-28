@@ -620,11 +620,11 @@ async fn an_older_snapshot_does_not_get_past_the_predecessor_rules() {
     }
 }
 
-/// `verify` names each guard of 5056 and 5057 that is disabled, and each key that is gone
-/// or no longer cascades. Kills: a guard or key left out of the check.
+/// `verify` names each guard of 5056 and 5057 and each widening guard that is disabled or
+/// gone, and each key that is gone or no longer cascades. Kills: a guard or key left out of the check.
 #[tokio::test]
 async fn verify_names_a_disabled_guard_and_a_missing_key() {
-    use episcience_db::catalog::{KERNEL_LINK_KEYS, KERNEL_LINK_TRIGGERS};
+    use episcience_db::catalog::{KERNEL_LINK_KEYS, KERNEL_LINK_TRIGGERS, WIDENING_TRIGGERS};
     let w = world().await;
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
     ledger::verify(&mut conn).await.expect("all in place");
@@ -645,7 +645,16 @@ async fn verify_names_a_disabled_guard_and_a_missing_key() {
             "{table}.{trigger} is not checked"
         );
     }
-    for (table, trigger, _) in KERNEL_LINK_TRIGGERS {
+    // Every table with a widening guard, by the database.
+    let widening: Vec<String> = sqlx::query_scalar(
+        "SELECT tgrelid::regclass::text FROM pg_trigger \
+          WHERE tgfoid = 'episcience_block_widening()'::regprocedure ORDER BY 1",
+    )
+    .fetch_all(&w.db.admin)
+    .await
+    .unwrap();
+    assert_eq!(widening, WIDENING_TRIGGERS.map(|(table, _, _)| table));
+    for (table, trigger, _) in KERNEL_LINK_TRIGGERS.into_iter().chain(WIDENING_TRIGGERS) {
         let set = |how: &str| format!("ALTER TABLE {table} {how} TRIGGER {trigger}");
         assert_eq!(admin(&w, &set("DISABLE")).await, "");
         let e = ledger::verify(&mut conn).await.expect_err(trigger);
@@ -654,6 +663,21 @@ async fn verify_names_a_disabled_guard_and_a_missing_key() {
         assert_eq!(admin(&w, &set("ENABLE")).await, "");
     }
     ledger::verify(&mut conn).await.expect("enabled again");
+    for (table, trigger, _) in WIDENING_TRIGGERS {
+        let on = format!("tgname = '{trigger}' AND tgrelid = '{table}'::regclass");
+        let def = format!("SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE {on}");
+        let def: String = sqlx::query_scalar(&def)
+            .fetch_one(&w.db.admin)
+            .await
+            .unwrap();
+        let drop = format!("DROP TRIGGER {trigger} ON {table}");
+        assert_eq!(admin(&w, &drop).await, "");
+        let e = ledger::verify(&mut conn).await.expect_err(trigger);
+        let want = format!("{table} lacks the enabled {trigger}");
+        assert!(e.to_string().contains(&want), "{e}");
+        assert_eq!(admin(&w, &def).await, "");
+    }
+    ledger::verify(&mut conn).await.expect("created again");
     for (table, column, parent) in KERNEL_LINK_KEYS {
         let name = format!("{table}_{column}_fkey");
         for with in ["", " ON DELETE CASCADE NOT VALID"] {
@@ -742,6 +766,207 @@ async fn a_protocol_names_only_a_workflow_of_its_own_group() {
     }
 }
 
+/// A group protocol becomes public under the rule samples and syntheses have: with
+/// the interlock, and only when what it is a version of is public. A predecessor
+/// that is `group`, that the session cannot read, or that went with its workflow is
+/// refused in the same words. No session is above the rule, and narrowing needs
+/// neither. Kills: the guard left off `protocols`, the interlock or the
+/// predecessor not looked at, a missing predecessor taken for a public one.
+#[tokio::test]
+async fn a_protocol_is_made_public_only_with_the_interlock_and_a_public_predecessor() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let pair = |visibility| (visibility, w.team);
+    let publish = |p| format!("UPDATE protocols SET visibility = 'public' WHERE id = '{p}'");
+    let force = "SELECT set_config('episcience.allow_widen', 'yes', true)";
+
+    let first = protocol(&w, &w.owner, pair("group"), None, None).await;
+    let second = protocol(&w, &w.owner, pair("group"), None, Some(first)).await;
+    let wf = workflow(a, "group", w.team).await;
+    let gone = protocol(&w, &w.owner, pair("group"), Some(wf), None).await;
+    let orphan = protocol(&w, &w.owner, pair("group"), None, Some(gone)).await;
+    let delete = format!("DELETE FROM workflows WHERE id = '{wf}'");
+    assert_eq!(admin(&w, &delete).await, "");
+    assert_eq!(all(&w, &format!("protocols WHERE id = '{gone}'")).await, 0);
+
+    let interlock = "42501|widening a protocols row to public needs the widening interlock";
+    let v = viewer_of(a, w.owner.agent).await;
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    let refused = outcome(sqlx::query(&publish(first)).execute(&mut *tx).await);
+    assert_eq!(refused, interlock);
+    tx.rollback().await.expect("rollback");
+    assert_eq!(admin(&w, &publish(first)).await, interlock);
+
+    for id in [second, orphan] {
+        let want = format!(
+            "42501|protocol {id} cannot be public: the protocol it supersedes is not public"
+        );
+        assert_eq!(run_as(&w, &w.owner, &publish(id)).await, Err(want.clone()));
+        let mut tx = a.begin().await.unwrap();
+        sqlx::query(force).execute(&mut *tx).await.unwrap();
+        let refused = outcome(sqlx::query(&publish(id)).execute(&mut *tx).await);
+        assert_eq!(refused, want, "no session is above the rule");
+    }
+    assert_eq!(all(&w, "protocols WHERE visibility = 'public'").await, 0);
+
+    assert_eq!(run_as(&w, &w.owner, &publish(first)).await, Ok(1));
+    assert_eq!(run_as(&w, &w.owner, &publish(second)).await, Ok(1));
+    assert_eq!(all(&w, "protocols WHERE visibility = 'public'").await, 2);
+    let narrow = publish(second).replace("'public'", "'group'");
+    let mut tx = w.app.write_as(&v).await.expect("write_as");
+    assert_eq!(
+        outcome(sqlx::query(&narrow).execute(&mut *tx).await),
+        "",
+        "narrowing needs no interlock"
+    );
+}
+
+/// The other ways to a public protocol, on the application login and with no
+/// interlock. Allowed: a new protocol that is public from the start, one deleted
+/// and written again included, since its writer declares it. Not allowed: a public
+/// version of a `group` protocol (it is stored as `group`), a new row in the place
+/// of a superseded one, a change of owner in the same statement, an upsert. Kills:
+/// the insert's narrowing of a version, the owner rule or the widening guard
+/// dropped, and a guard that also refuses a new public protocol.
+#[tokio::test]
+async fn no_other_statement_makes_a_group_protocol_public() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let v = viewer_of(a, w.owner.agent).await;
+    let public = ("public", w.team);
+    let insert = |id, supersedes| protocol_sql(id, &w.owner, public, None, supersedes);
+    let delete = |id| format!("DELETE FROM protocols WHERE id = '{id}'");
+    let as_owner = |sql: String| {
+        let (w, v) = (&w, &v);
+        async move {
+            let mut tx = w.app.write_as(v).await.expect("write_as");
+            let out = outcome(sqlx::query(&sql).execute(&mut *tx).await);
+            if out.is_empty() {
+                tx.commit().await.expect("commit");
+            }
+            out
+        }
+    };
+    let visibility = |id: Uuid| async move {
+        sqlx::query_scalar::<_, String>("SELECT visibility::text FROM protocols WHERE id = $1")
+            .bind(id)
+            .fetch_one(a)
+            .await
+            .expect("the protocol")
+    };
+
+    let fresh = Uuid::new_v4();
+    assert_eq!(as_owner(insert(fresh, None)).await, "");
+    assert_eq!(visibility(fresh).await, "public");
+
+    let first = protocol(&w, &w.owner, ("group", w.team), None, None).await;
+    let second = Uuid::new_v4();
+    assert_eq!(as_owner(insert(second, Some(first))).await, "");
+    assert_eq!(visibility(second).await, "group", "as its predecessor");
+
+    let kept = as_owner(delete(first)).await;
+    assert!(
+        kept.contains("a superseded protocol is deleted only with its workflow"),
+        "{kept}"
+    );
+    let single = protocol(&w, &w.owner, ("group", w.team), None, None).await;
+    assert_eq!(as_owner(delete(single)).await, "");
+    assert_eq!(as_owner(insert(single, None)).await, "");
+    assert_eq!(visibility(single).await, "public", "written anew");
+
+    let interlock = "42501|widening a protocols row to public needs the widening interlock";
+    let upsert = format!(
+        "{} ON CONFLICT (id) DO UPDATE SET visibility = excluded.visibility",
+        insert(first, None)
+    );
+    assert_eq!(as_owner(upsert).await, interlock);
+    let give = format!(
+        "UPDATE protocols SET visibility = 'public', owner_group_id = '{}' WHERE id = '{first}'",
+        w.owner.personal_group
+    );
+    let fixed = "42501|the owner of protocols rows is immutable";
+    assert_eq!(as_owner(give.clone()).await, fixed);
+    assert_eq!(run_as(&w, &w.owner, &give).await, Err(fixed.to_string()));
+    // A privileged session may change the owner, and still needs the interlock.
+    assert_eq!(admin(&w, &give).await, interlock);
+    assert_eq!(visibility(first).await, "group");
+}
+
+/// `5058-undo.sql` refuses a second run, puts back the bodies of 5035 and 5047 and
+/// takes the guard off `protocols`; `run` re-applies 5058 to the same functions and
+/// trigger, and no row changes. Kills: a body not restored, a trigger left behind
+/// (the re-apply fails on "already exists"), an owner or a grant lost.
+#[tokio::test]
+async fn the_5058_undo_restores_the_two_functions_and_run_reapplies_it() {
+    const UNDO: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
+    const SOURCES: [(&str, &str); 2] = [
+        (
+            "episcience_block_widening",
+            include_str!("../../../migrations/5035_tenancy_columns_contract.sql"),
+        ),
+        (
+            "episcience_queue_claim",
+            include_str!("../../../migrations/5047_queue_leases.sql"),
+        ),
+    ];
+    type Shape = (String, String, String, Option<String>, Option<Vec<String>>);
+    async fn shape(w: &World, name: &str) -> Shape {
+        sqlx::query_as(
+            "SELECT prosrc, pg_get_function_identity_arguments(oid), proowner::regrole::text, \
+                    proacl::text, proconfig FROM pg_proc WHERE proname = $1",
+        )
+        .bind(name)
+        .fetch_one(&w.db.admin)
+        .await
+        .expect("one function")
+    }
+    async fn guarded(w: &World) -> i64 {
+        let on = "pg_trigger WHERE tgname = 'tenancy_40_widening_guard' \
+                  AND tgrelid = 'public.protocols'::regclass";
+        all(w, on).await
+    }
+    let w = world().await;
+    let a = &w.db.admin;
+    let first = protocol(&w, &w.owner, ("group", w.team), None, None).await;
+    let rows = "SELECT jsonb_agg(to_jsonb(p))::text FROM protocols p";
+    let stored: String = sqlx::query_scalar(rows).fetch_one(a).await.unwrap();
+    let mut applied = vec![];
+    for (name, source) in SOURCES {
+        let f = shape(&w, name).await;
+        assert!(!source.contains(&f.0), "{name}: 5058's");
+        applied.push(f);
+    }
+    assert_eq!(guarded(&w).await, 1);
+
+    assert_eq!(outcome(sqlx::raw_sql(UNDO).execute(a).await), "");
+    for ((name, source), f) in SOURCES.iter().zip(&applied) {
+        let back = shape(&w, name).await;
+        assert!(source.contains(&back.0), "{name}: restored");
+        assert_eq!(
+            (&back.1, &back.2, &back.3, &back.4),
+            (&f.1, &f.2, &f.3, &f.4)
+        );
+    }
+    assert_eq!(guarded(&w).await, 0);
+    let again = outcome(sqlx::raw_sql(UNDO).execute(a).await);
+    assert!(again.contains("5058 is not recorded"), "{again}");
+
+    let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
+    let e = ledger::verify(&mut conn)
+        .await
+        .expect_err("5058 is pending");
+    let pending = "version 5058 is embedded but not recorded (pending)";
+    assert!(e.to_string().contains(pending), "{e}");
+    ledger::run(&mut conn).await.expect("5058 re-applies");
+    ledger::verify(&mut conn).await.expect("verify passes");
+    for ((name, _), f) in SOURCES.iter().zip(&applied) {
+        assert_eq!(&shape(&w, name).await, f, "{name}: as first applied");
+    }
+    assert_eq!(guarded(&w).await, 1);
+    let after: String = sqlx::query_scalar(rows).fetch_one(a).await.unwrap();
+    assert_eq!(after, stored, "{first}");
+}
+
 /// A workflow the writer cannot read is refused as one that does not exist.
 /// Kills: a refusal that compares the owner first, or names the difference.
 #[tokio::test]
@@ -769,6 +994,7 @@ async fn a_hidden_workflow_is_refused_as_one_that_does_not_exist() {
 #[tokio::test]
 async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const LIST: &str = include_str!("../../../docs/runbooks/5057-protocol-owners.sql");
     async fn listed<'e, E: sqlx::PgExecutor<'e>>(e: E) -> Vec<(String, Option<Uuid>)> {
@@ -783,6 +1009,7 @@ async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     protocol(&w, &w.stranger, ("public", theirs), None, None).await;
     assert_eq!(listed(a).await, vec![]);
 
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     let old = Uuid::new_v4();
     let sql = protocol_sql(old, &w.stranger, ("public", theirs), Some(wf), None);
@@ -834,6 +1061,7 @@ async fn an_older_protocol_of_another_groups_workflow_is_left_and_listed() {
     assert_eq!(all(&w, &left).await, 0);
 
     // Before 5056 there is no such column, and the script still runs.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
     assert_eq!(listed(a).await, vec![]);
@@ -1183,6 +1411,7 @@ async fn a_narrowed_hypothesis_hides_the_runs_samples() {
 #[tokio::test]
 async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const BEFORE: [(&str, &str); 2] = [
         (
@@ -1216,6 +1445,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     let s = sample(a, &w.owner, "public", mine).await;
     link(&w, r, s, "consumed").await;
     assert!(undo(&w).await.contains("a later EpiScience migration"));
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert!(undo(&w).await.contains("runs name samples"));
     assert_eq!(admin(&w, "DELETE FROM run_samples").await, "");
@@ -1247,9 +1477,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
     assert_eq!(key, "FOREIGN KEY (supersedes) REFERENCES protocols(id)");
 
     let mut conn = ledger::connect_with(w.db.admin_options()).await.unwrap();
-    ledger::run(&mut conn)
-        .await
-        .expect("5056 and 5057 re-apply");
+    ledger::run(&mut conn).await.expect("5056 to 5058 re-apply");
     ledger::verify(&mut conn).await.expect("verify passes");
 }
 
@@ -1265,6 +1493,7 @@ async fn the_5056_undo_refuses_links_and_run_reapplies_it() {
 async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
     const MIGRATION_5056: &str = include_str!("../../../migrations/5056_kernel_contract_v3.sql");
     const UNDO_5057: &str = include_str!("../../../docs/runbooks/5057-undo.sql");
+    const UNDO_5058: &str = include_str!("../../../docs/runbooks/5058-undo.sql");
     const UNDO_5056: &str = include_str!("../../../docs/runbooks/5056-undo.sql");
     const UNDO_5054: &str = include_str!("../../../docs/runbooks/5054-undo.sql");
     /// What kernel migration 426 brings. Only it may be missing before 5056: all
@@ -1354,6 +1583,7 @@ async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
     for round in ["first", "again"] {
         // One step back, to a database that has 5056 and not 5057, and forward.
         for step in ["alone", "with 5056"] {
+            assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
             assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
             let again = outcome(sqlx::raw_sql(UNDO_5057).execute(a).await);
             assert!(again.contains("5057 is not recorded"), "{again}");
@@ -1413,12 +1643,13 @@ async fn a_v2_or_v3_database_upgrades_to_v4_and_goes_back() {
         ledger::run(&mut conn).await.expect("v2 to v4");
         ledger::verify(&mut conn).await.expect("verify passes");
         assert_eq!(knows(&w).await, [true, true, true, true], "{round}: at v4");
-        assert_eq!(head(&w).await, 5057, "{round}");
+        assert_eq!(head(&w).await, 5058, "{round}");
         assert_eq!(rows(&w).await, before, "{round}: upgraded");
         assert_eq!(shape(&w).await, at_v4, "{round}: as first applied");
     }
 
     // v2 still means C20 after the undos, and 5054's own undo comes next.
+    assert_eq!(outcome(sqlx::raw_sql(UNDO_5058).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5057).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5056).execute(a).await), "");
     assert_eq!(outcome(sqlx::raw_sql(UNDO_5054).execute(a).await), "");

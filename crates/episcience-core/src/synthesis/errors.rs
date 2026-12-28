@@ -26,8 +26,13 @@ pub enum SynthesisError {
         "LLM call budget exceeded: limit {limit}, {spent} calls already made and at least {needed} more needed"
     )]
     BudgetTooSmall { limit: u32, spent: u32, needed: u32 },
+    /// A model call that failed, in the provider's words.
     #[error("LLM error: {0}")]
     Llm(String),
+    /// A model or embedding call that failed or gave no usable answer, in this
+    /// code's words: a kind, a status, a length. Never the provider's text.
+    #[error("provider call failed: {0}")]
+    ProviderCall(String),
     /// The job's own input can never run (a query over
     /// [`crate::synthesis::MAX_STORED_QUERY_BYTES`], a public synthesis naming a
     /// workflow its principal cannot link to): terminal, decided before any model
@@ -97,8 +102,8 @@ pub const REASON_CITATION: &str = "the text cites a claim by something other tha
 impl SynthesisError {
     /// The reason stored on the synthesis and its job and sent in
     /// `synthesis.failed`. A database or provider failure gives a fixed text:
-    /// the database's or provider's own words (the `Display` text) are for the
-    /// server log. So are the model's words in a citation.
+    /// the database's own words are for the server log, a provider's or the
+    /// model's for neither ([`Self::log_text`]).
     ///
     /// Every variant is named, so a new one does not compile until its stored
     /// text is chosen. A reason can be the job's last word: none promises a
@@ -110,7 +115,7 @@ impl SynthesisError {
             Self::Db(_) => REASON_DATABASE.to_string(),
             Self::EdgeWrite(_) => REASON_EDGES.to_string(),
             Self::WriteRefused(_) => REASON_WRITE_REFUSED.to_string(),
-            Self::Llm(_) => REASON_PROVIDER.to_string(),
+            Self::Llm(_) | Self::ProviderCall(_) => REASON_PROVIDER.to_string(),
             Self::Unavailable {
                 retry_after_secs: Some(_),
                 ..
@@ -131,6 +136,43 @@ impl SynthesisError {
             | Self::Validation(_) => self.to_string(),
         }
     }
+
+    /// What the server log says of this error. A provider's message can hold its
+    /// answer, the prompt or a path, and a citation holds the model's words: such
+    /// an error is logged as its recorded reason and the length of what it
+    /// carries. Every other one is logged whole.
+    ///
+    /// Every variant is named, so a new one does not compile until its text is
+    /// chosen.
+    #[must_use]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn log_text(&self) -> String {
+        let withheld = match self {
+            Self::Llm(text) | Self::Refused(text) | Self::Citation(text) => text,
+            Self::Unavailable { message, .. } => message,
+            Self::AbbreviatedCitation { token, .. } => token,
+            // This code's own words, numbers and ids, or the database's.
+            Self::EmptyResult
+            | Self::SubgraphTooLarge
+            | Self::HallucinatedClaimId(_)
+            | Self::UncitedMember(_)
+            | Self::ComposeAnchorViolation { .. }
+            | Self::CostBudgetExceeded { .. }
+            | Self::BudgetTooSmall { .. }
+            | Self::ProviderCall(_)
+            | Self::InvalidRequest(_)
+            | Self::Panicked
+            | Self::EdgeWrite(_)
+            | Self::Db(_)
+            | Self::WriteRefused(_)
+            | Self::Validation(_) => return self.to_string(),
+        };
+        format!(
+            "{} (a message of {} bytes)",
+            self.recorded_reason(),
+            withheld.len()
+        )
+    }
 }
 
 #[cfg(test)]
@@ -139,8 +181,9 @@ mod tests {
 
     /// Kills: a database's, provider's or model's own words in a stored reason,
     /// a reason that promises another attempt (it may be the last), one
-    /// reason for a failure and a refusal or for a limit and an outage, and a
-    /// fixed text over an error whose words are this code's.
+    /// reason for a failure and a refusal or for a limit and an outage, a
+    /// fixed text over an error whose words are this code's, and a provider's or
+    /// the model's words in the log, or the database's left out of it.
     #[test]
     fn the_recorded_reason_never_quotes_the_database_or_a_provider() {
         let planted = || "PLANTED".to_string();
@@ -170,9 +213,19 @@ mod tests {
         ] {
             assert_eq!(e.recorded_reason(), reason);
             assert!(!reason.contains("later"), "no promise: {reason}");
-            assert!(e.to_string().contains("PLANTED"), "the log keeps it: {e}");
+            let logged = match e {
+                SynthesisError::Db(_)
+                | SynthesisError::EdgeWrite(_)
+                | SynthesisError::WriteRefused(_) => e.to_string(),
+                _ => format!("{reason} (a message of 7 bytes)"),
+            };
+            assert_eq!(e.log_text(), logged);
         }
         let own = SynthesisError::Validation("no title".into());
         assert_eq!(own.recorded_reason(), "validation: no title");
+        assert_eq!(own.log_text(), "validation: no title");
+        let call = SynthesisError::ProviderCall("HTTP status 418".into());
+        assert_eq!(call.recorded_reason(), REASON_PROVIDER);
+        assert_eq!(call.log_text(), "provider call failed: HTTP status 418");
     }
 }

@@ -32,18 +32,54 @@ impl<P> TimeLimited<P> {
         &self,
         call: impl Future<Output = Result<T, LlmError>>,
     ) -> Result<T, LlmError> {
-        let out = tokio::time::timeout(self.limit, call)
-            .await
-            .unwrap_or_else(|_| {
-                Err(LlmError::RequestFailed {
-                    message: format!("no answer after {}s", self.limit.as_secs()),
-                })
-            });
-        if matches!(out, Err(LlmError::RateLimited { .. })) {
-            call_model::report_not_served();
+        let answered = tokio::time::timeout(self.limit, call).await;
+        let timed_out = answered.is_err();
+        let out = answered.unwrap_or_else(|_| {
+            Err(LlmError::RequestFailed {
+                message: format!("no answer after {}s", self.limit.as_secs()),
+            })
+        });
+        match &out {
+            Err(LlmError::RateLimited { .. }) => call_model::report_not_served(),
+            Err(LlmError::RequestFailed { message }) => {
+                let kind = if timed_out {
+                    "timed out"
+                } else {
+                    failure_kind(message)
+                };
+                tracing::warn!(
+                    kind,
+                    limit_secs = self.limit.as_secs(),
+                    http_status = http_status(message),
+                    message_len = message.len(),
+                    "a model API call failed"
+                );
+            }
+            _ => {}
         }
         out
     }
+}
+
+/// What the kernel client's message says went wrong, in fixed words: the rest of it
+/// is the provider's or the HTTP library's text.
+fn failure_kind(message: &str) -> &'static str {
+    if http_status(message).is_some() {
+        "refused"
+    } else if message.starts_with("HTTP request failed: ") {
+        // DNS, connection or TLS: the client does not say which.
+        "no response"
+    } else {
+        "other"
+    }
+}
+
+/// The status in the kernel client's message of a refused request (`API returned
+/// HTTP <status> <reason>: <body>`). The body can quote the request, so the log
+/// gets the number alone.
+fn http_status(message: &str) -> Option<u16> {
+    let rest = message.strip_prefix("API returned HTTP ")?;
+    rest.get(..3)?.parse().ok()
 }
 
 #[async_trait]
@@ -77,6 +113,26 @@ impl<P: LlmProvider> LlmProvider for TimeLimited<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kills: the body, or anything but the three digits, read as the status.
+    #[test]
+    fn the_status_of_a_refused_request_is_read_without_its_body() {
+        for (message, want) in [
+            (
+                "API returned HTTP 529 <unknown status code>: PLANTED",
+                Some(529),
+            ),
+            (
+                "API returned HTTP 400 Bad Request: {\"error\":\"401\"}",
+                Some(400),
+            ),
+            ("API returned HTTP é", None),
+            ("HTTP request failed: 500", None),
+            ("no answer after 180s", None),
+        ] {
+            assert_eq!(http_status(message), want, "{message}");
+        }
+    }
 
     /// Posts to a server that accepts the connection and never answers, with a
     /// client that sets no timeout, as the kernel's does.

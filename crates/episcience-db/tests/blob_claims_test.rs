@@ -680,10 +680,14 @@ async fn the_5045_undo_refuses_links_and_run_reapplies_it() {
     const UNDO: &str = include_str!("../../../docs/runbooks/5045-undo.sql");
     let w = world().await;
     let a = &w.db.admin;
+    sqlx::raw_sql(include_str!("../../../docs/runbooks/5058-undo.sql"))
+        .execute(a)
+        .await
+        .expect("5058 is undone first");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5057-undo.sql"))
         .execute(a)
         .await
-        .expect("5057 is undone first");
+        .expect("5057 is undone next");
     sqlx::raw_sql(include_str!("../../../docs/runbooks/5056-undo.sql"))
         .execute(a)
         .await

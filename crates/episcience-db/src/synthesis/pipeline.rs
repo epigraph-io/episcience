@@ -755,9 +755,8 @@ where
     /// leaked tool-call markup, with this variant; those are retried too,
     /// which is bounded by the same budgets and has no side effects (the CLI
     /// runs with no tools). If the final attempt is malformed, it is returned
-    /// as [`SynthesisError::Llm`] with a fixed text and the message length
-    /// ([`malformed_error`]). The retry log line carries the parse error and the
-    /// message length. Neither holds the model's text.
+    /// as [`SynthesisError::ProviderCall`] with a fixed text and the message
+    /// length ([`malformed_error`]). The retry log line carries the length alone.
     ///
     /// Returns [`SynthesisError::CostBudgetExceeded`] if the next call would
     /// exceed `self.cost_budget`. Returns [`SynthesisError::Refused`] for a
@@ -817,13 +816,11 @@ where
                 Err(epigraph_interfaces::LlmError::MalformedResponse { message })
                     if attempt < max_retries =>
                 {
-                    // Log the parse error only, never the model's text.
-                    let (error, message_len) = malformed_log_summary(&message);
+                    // The message can hold the model's text: its length only.
                     tracing::warn!(
                         attempt,
                         max_retries,
-                        error,
-                        message_len,
+                        message_len = message.len(),
                         "LLM returned malformed JSON; retrying"
                     );
                     last_err = Some(malformed_error(&message));
@@ -862,7 +859,7 @@ where
         // up to `max_retries`, then returns on the final Err. Defensive
         // fallback — shouldn't be reachable.
         Err(last_err.unwrap_or_else(|| {
-            SynthesisError::Llm("call_llm_with_retry exited loop without result".into())
+            SynthesisError::ProviderCall("call_llm_with_retry exited loop without result".into())
         }))
     }
 
@@ -1344,28 +1341,10 @@ fn compose_prompt(
 /// message can hold the whole answer, and this error is logged where the run
 /// ends, so it says only how long the message was.
 fn malformed_error(message: &str) -> SynthesisError {
-    SynthesisError::Llm(format!(
+    SynthesisError::ProviderCall(format!(
         "LLM returned malformed JSON (a message of {} bytes)",
         message.len()
     ))
-}
-
-/// What the per-retry `warn!` in [`SynthesisPipeline::call_llm_with_retry`]
-/// may log about a malformed LLM response: the provider's message up to
-/// `". Raw"` (the parse error, without the model's text: the providers write
-/// `". Raw: "` or `". Raw text: "` before it), capped at 200
-/// chars on a char boundary, plus the full message length. The model's text
-/// can quote group-visibility claim content, and a retry that then succeeds
-/// must not leave it in the journal.
-fn malformed_log_summary(message: &str) -> (&str, usize) {
-    const RAW_MARKER: &str = ". Raw";
-    const MAX_CHARS: usize = 200;
-    let head = message.find(RAW_MARKER).map_or(message, |i| &message[..i]);
-    let end = head
-        .char_indices()
-        .nth(MAX_CHARS)
-        .map_or(head.len(), |(i, _)| i);
-    (&head[..end], message.len())
 }
 
 #[cfg(test)]
@@ -1729,7 +1708,7 @@ mod tests {
     }
 
     /// Malformed responses on every attempt stop after `1 + max_retries`
-    /// calls and surface the malformed error as `SynthesisError::Llm`.
+    /// calls and surface the malformed error as `SynthesisError::ProviderCall`.
     #[tokio::test]
     async fn malformed_response_retry_is_bounded_by_max_retries() {
         let mut p = scripted_pipeline(vec![malformed(), malformed(), malformed(), malformed()], 20);
@@ -1738,11 +1717,11 @@ mod tests {
             .await
             .expect_err("every attempt is malformed");
         match err {
-            SynthesisError::Llm(msg) => assert!(
+            SynthesisError::ProviderCall(msg) => assert!(
                 msg.contains("malformed JSON"),
                 "expected the malformed error, got: {msg}"
             ),
-            other => panic!("expected SynthesisError::Llm, got {other:?}"),
+            other => panic!("expected SynthesisError::ProviderCall, got {other:?}"),
         }
         assert_eq!(p.llm_client.calls(), 3, "1 attempt + 2 retries, no more");
         assert_eq!(p.llm_call_count, 3);
@@ -2104,39 +2083,6 @@ mod tests {
             .expect("a 5-char token is below the abbreviation floor");
         assert_eq!(c.title, "final");
         assert_eq!(p.llm_client.calls(), 1);
-    }
-
-    /// The per-retry log line carries the parse error and the message length,
-    /// never the model's text after `Raw:`.
-    #[test]
-    fn malformed_retry_log_summary_omits_the_model_text() {
-        let raw = format!(
-            "{{\"summary\": \"group-only claim text {}\"",
-            "z".repeat(5000)
-        );
-        let message = format!(
-            "claude -p `result` is not JSON: control character (\\u0000-\\u001F) found while parsing a string at line 4 column 0. Raw: {raw}"
-        );
-        let (summary, len) = malformed_log_summary(&message);
-        assert_eq!(
-            summary,
-            "claude -p `result` is not JSON: control character (\\u0000-\\u001F) found while parsing a string at line 4 column 0"
-        );
-        assert!(!summary.contains("group-only"));
-        assert_eq!(len, message.len());
-        assert_eq!(
-            malformed_log_summary("not JSON: expected value. Raw text: group-only").0,
-            "not JSON: expected value"
-        );
-
-        // Another provider's message without the marker is capped at 200
-        // chars on a char boundary (multi-byte text must not panic).
-        let other = "µ".repeat(500);
-        let (summary, len) = malformed_log_summary(&other);
-        assert_eq!(summary.chars().count(), 200);
-        assert_eq!(len, other.len());
-        // A short message without the marker comes back whole.
-        assert_eq!(malformed_log_summary("bad").0, "bad");
     }
 
     /// Background text reaches the prompt without citations or placeholders
