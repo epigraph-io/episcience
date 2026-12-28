@@ -10,7 +10,7 @@ mod support;
 use support::{mutated_clone, principal, TestDb};
 
 use episcience_db::catalog::{self, DEFINERS};
-use episcience_db::ledger;
+use episcience_db::ledger::{self, parse_fingerprint};
 
 /// The literal is the brief's set, the catalog agrees on the template, and
 /// `verify` passes there. Kills: a definer dropped from (or added to) the
@@ -27,6 +27,7 @@ async fn the_definer_set_is_closed_and_verify_passes_on_the_template() {
         vec![
             "episcience_countersign_chain_head",
             "episcience_lock_readable",
+            "episcience_lock_widening_inputs",
             "episcience_maint_backfill_owners",
             "episcience_maint_backfill_reverse",
             "episcience_maint_sweep_narrowed",
@@ -345,4 +346,210 @@ async fn verify_refuses_each_policy_or_guard_drift_and_names_it() {
             assert!(e.contains(want), "{sql}: expected {want:?} in {e}");
         }
     }
+}
+
+/// The committed trigger lines and the functions read from the migrations are those
+/// of a migrated database, no more and no fewer. Kills: a line left out or stale, a
+/// `CREATE FUNCTION` the reader does not see. On a mismatch it prints the lines for
+/// `migrations/tenancy_triggers.fingerprint`.
+#[tokio::test]
+async fn the_expected_guards_are_those_of_a_migrated_database() {
+    let db = TestDb::fresh().await;
+    let mut tx = db.admin.begin().await.unwrap();
+    sqlx::raw_sql("SET LOCAL search_path = pg_catalog")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut lines: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname || ' ' || pg_get_triggerdef(t.oid) \
+           FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+          WHERE NOT t.tgisinternal AND c.relnamespace = 'public'::regnamespace \
+            AND c.relname = ANY ($1)",
+    )
+    .bind(&ledger::EPISCIENCE_TABLES[..])
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    lines.sort();
+    drop(tx);
+    assert!(
+        parse_fingerprint(catalog::TENANCY_TRIGGERS) == lines,
+        "the migrated database has:\n{}",
+        lines.join("\n")
+    );
+    assert_eq!(catalog::expected_triggers().len(), lines.len());
+
+    let functions: Vec<String> = sqlx::query_scalar(
+        "SELECT proname::text FROM pg_proc WHERE pronamespace = 'public'::regnamespace \
+            AND proname LIKE 'episcience\\_%' ORDER BY proname COLLATE \"C\"",
+    )
+    .fetch_all(&db.admin)
+    .await
+    .unwrap();
+    let defined = catalog::defined_functions(ledger::MIGRATOR.iter().map(|m| &*m.sql));
+    assert_eq!(defined.into_keys().collect::<Vec<_>>(), functions);
+    let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
+    let path = "SELECT current_setting('search_path')";
+    let before: String = sqlx::query_scalar(path).fetch_one(&mut conn).await.unwrap();
+    assert_eq!(
+        catalog::findings(&mut conn).await.unwrap(),
+        Vec::<String>::new()
+    );
+    let after: String = sqlx::query_scalar(path).fetch_one(&mut conn).await.unwrap();
+    assert_eq!(after, before, "the check leaves the session's search path");
+}
+
+/// `sql` applied in a transaction that is rolled back, and what the catalog check
+/// says of it.
+async fn drift(conn: &mut sqlx::PgConnection, sql: &str) -> Vec<String> {
+    sqlx::raw_sql("BEGIN").execute(&mut *conn).await.unwrap();
+    sqlx::raw_sql(sql).execute(&mut *conn).await.expect(sql);
+    let found = catalog::findings(conn).await.expect(sql);
+    sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.unwrap();
+    found
+}
+
+/// The catalog check names every guard that is disabled or gone, and a guard or a
+/// helper that has its name and is something else: a trigger with another condition,
+/// column or function (one of the same name in another schema too), a function with another body, volatility, setting, owner or
+/// answer to NULL, a second function of the name, a trigger no migration creates. Kills: any of these left out of the comparison.
+#[tokio::test]
+async fn the_catalog_check_names_a_guard_that_differs_from_its_migration() {
+    let db = TestDb::fresh().await;
+    let mut conn = ledger::connect_with(db.admin_options()).await.unwrap();
+    for (table, trigger, _) in catalog::expected_triggers() {
+        let want = format!("guards: {table} lacks the enabled {trigger}");
+        for sql in [
+            format!("ALTER TABLE public.{table} DISABLE TRIGGER {trigger}"),
+            // Fires on a replica only.
+            format!("ALTER TABLE public.{table} ENABLE REPLICA TRIGGER {trigger}"),
+            format!("DROP TRIGGER {trigger} ON public.{table}"),
+        ] {
+            let found = drift(&mut conn, &sql).await;
+            assert!(found.contains(&want), "{sql}: {found:?}");
+        }
+    }
+
+    let guard = |events: &str, when: &str, function: &str| {
+        format!(
+            "DROP TRIGGER tenancy_40_widening_guard ON public.protocols; \
+             CREATE TRIGGER tenancy_40_widening_guard {events} ON public.protocols \
+             FOR EACH ROW WHEN ({when}) EXECUTE FUNCTION {function}()"
+        )
+    };
+    let (events, when, function) = (
+        "BEFORE UPDATE OF visibility",
+        "OLD.visibility = 'group' AND NEW.visibility = 'public'",
+        "public.episcience_block_widening",
+    );
+    assert_eq!(
+        drift(&mut conn, &guard(events, when, function)).await,
+        Vec::<String>::new(),
+        "the same trigger made again"
+    );
+    let changed = "guards: protocols.tenancy_40_widening_guard is not as the migrations create it";
+    let elsewhere = "CREATE FUNCTION episcience_meta.episcience_block_widening() RETURNS trigger \
+                     LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'; ";
+    for sql in [
+        guard(events, "false", function),
+        guard("BEFORE UPDATE OF title", when, function),
+        guard("AFTER UPDATE OF visibility", when, function),
+        guard(events, when, "public.episcience_owner_immutable"),
+        elsewhere.to_string() + &guard(events, when, "episcience_meta.episcience_block_widening"),
+        "CREATE FUNCTION episcience_meta.coalesced(text) RETURNS text LANGUAGE sql AS 'SELECT $1'; "
+            .to_string()
+            + &guard(
+                events,
+                &when.replace(
+                    "OLD.visibility",
+                    "episcience_meta.coalesced(OLD.visibility)",
+                ),
+                function,
+            ),
+    ] {
+        assert_eq!(drift(&mut conn, &sql).await, [changed], "{sql}");
+    }
+
+    let with_body = |function: &str, body: &str| {
+        format!(
+            "DO $m$ DECLARE f record; BEGIN \
+               SELECT * INTO f FROM pg_catalog.pg_proc WHERE proname = '{function}'; \
+               EXECUTE pg_catalog.replace(pg_catalog.pg_get_functiondef(f.oid), f.prosrc, $b${body}$b$); \
+             END $m$"
+        )
+    };
+    let differs = |name: &str| format!("functions: {name} is not as the migrations create it");
+    for (name, sql) in [
+        (
+            "episcience_block_widening",
+            with_body("episcience_block_widening", "BEGIN RETURN NEW; END"),
+        ),
+        (
+            "episcience_sample_is_publishable",
+            with_body("episcience_sample_is_publishable", "SELECT true"),
+        ),
+        (
+            "episcience_lock_widening_inputs",
+            with_body("episcience_lock_widening_inputs", "BEGIN END"),
+        ),
+        (
+            "episcience_synthesis_is_publishable",
+            "ALTER FUNCTION public.episcience_synthesis_is_publishable(uuid, uuid, uuid[]) IMMUTABLE"
+                .into(),
+        ),
+        (
+            "episcience_synthesis_is_publishable",
+            "ALTER FUNCTION public.episcience_synthesis_is_publishable(uuid, uuid, uuid[]) STRICT"
+                .into(),
+        ),
+        (
+            "episcience_block_widening",
+            "ALTER FUNCTION public.episcience_block_widening() RESET search_path".into(),
+        ),
+        (
+            "episcience_block_widening",
+            "ALTER FUNCTION public.episcience_block_widening() \
+             SET episcience.allow_widen = 'yes'"
+                .into(),
+        ),
+        (
+            "episcience_session_is_privileged",
+            "ALTER FUNCTION public.episcience_session_is_privileged() SECURITY DEFINER".into(),
+        ),
+    ] {
+        let found = drift(&mut conn, &sql).await;
+        assert!(found.contains(&differs(name)), "{sql}: {found:?}");
+    }
+    let second = "CREATE FUNCTION public.episcience_sample_is_publishable(text) RETURNS boolean \
+                  LANGUAGE sql AS 'SELECT true'";
+    assert_eq!(
+        drift(&mut conn, second).await,
+        ["functions: episcience_sample_is_publishable exists 2 times, the migrations create one"]
+    );
+    let extra = "CREATE TRIGGER a_note BEFORE UPDATE ON public.blobs FOR EACH ROW \
+                 EXECUTE FUNCTION public.update_updated_at_column(); ";
+    let named = ["guards: blobs has the trigger a_note, which no migration creates"];
+    for (state, want) in [
+        ("ENABLE", &named[..]),
+        ("ENABLE ALWAYS", &named),
+        ("DISABLE", &[]),
+    ] {
+        let sql = format!("{extra}ALTER TABLE public.blobs {state} TRIGGER a_note");
+        assert_eq!(drift(&mut conn, &sql).await, want, "{state}");
+    }
+    assert_eq!(
+        drift(
+            &mut conn,
+            "ALTER FUNCTION public.episcience_block_widening() OWNER TO episcience_rw"
+        )
+        .await,
+        ["functions: episcience_block_widening is owned by episcience_rw, not by the migration owner"]
+    );
+    let gone = drift(
+        &mut conn,
+        "DROP FUNCTION public.episcience_lock_widening_inputs(text, uuid[])",
+    )
+    .await;
+    let missing = "functions: episcience_lock_widening_inputs is missing";
+    assert!(gone.iter().any(|f| f == missing), "{gone:?}");
 }

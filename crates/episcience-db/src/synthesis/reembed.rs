@@ -8,6 +8,7 @@ use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
 use super::publish::narrative_head;
+use crate::errors::embedding_failure;
 use crate::ledger::LedgerError;
 use crate::SynthesisEmbeddingsRepository;
 
@@ -30,8 +31,8 @@ pub struct Recomputed {
 ///
 /// # Errors
 /// [`LedgerError::Refused`] when row security hides rows from this session
-/// (some vectors would silently stay old), or when the embedder fails; a
-/// database error.
+/// (some vectors would silently stay old), or when the embedder fails, without
+/// the provider's words ([`embedding_failure`]); a database error.
 pub async fn recompute(
     conn: &mut PgConnection,
     embedder: &dyn EmbeddingService,
@@ -97,7 +98,7 @@ pub async fn recompute(
         let vector = embedder
             .generate(narrative_head(&narrative))
             .await
-            .map_err(|e| refused(e.to_string()))?;
+            .map_err(|e| refused(embedding_failure(&e)))?;
         SynthesisEmbeddingsRepository::upsert(&mut *conn, id, &vector, model, "narrative_head")
             .await
             .map_err(|e| refused(e.to_string()))?;

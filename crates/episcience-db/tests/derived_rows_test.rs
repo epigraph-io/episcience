@@ -704,8 +704,11 @@ async fn one_row_in_each(w: &World, vis: Visibility) -> [Uuid; 3] {
 
 /// Set every derived row under `ids` to `vis` on the admin pool, as a write
 /// that missed its parent's change leaves it. The links go last: a blob's
-/// change is carried to them.
+/// change is carried to them. The widening guard, which would refuse a public blob
+/// of a group sample, is off meanwhile.
 async fn force(a: &PgPool, ids: &[Uuid; 3], vis: &str) {
+    let guard = |how: &str| format!("ALTER TABLE blobs {how} TRIGGER tenancy_40_widening_guard");
+    sqlx::query(&guard("DISABLE")).execute(a).await.unwrap();
     for (t, _, col) in DERIVED {
         let r = sqlx::query(&format!(
             "UPDATE {t} SET visibility = $1 WHERE {col} = ANY($2)"
@@ -717,6 +720,7 @@ async fn force(a: &PgPool, ids: &[Uuid; 3], vis: &str) {
         .unwrap_or_else(|e| panic!("{t}: {e}"));
         assert_eq!(r.rows_affected(), 1, "{t}");
     }
+    sqlx::query(&guard("ENABLE")).execute(a).await.unwrap();
 }
 
 async fn visibilities(a: &PgPool, ids: &[Uuid; 3]) -> Vec<(&'static str, String)> {

@@ -11,6 +11,8 @@
 
 #[path = "../../episcience-db/tests/support/mod.rs"]
 mod support;
+#[path = "support/token.rs"]
+mod token;
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
@@ -28,7 +30,13 @@ use episcience_api::clients::time_limit::TimeLimited;
 use episcience_api::jobs::worker::{JobOutcome, Refusal, Worker, REASON_EXPIRED, REASON_OPERATED};
 use episcience_api::jobs::{EmptyEdgeProvider, SynthesisJobHandler};
 use episcience_api::jobs::{OwnerSession, SessionError, StageSession};
+use episcience_api::mcp::queries::RecallSynthesisArgs;
+use episcience_api::mcp::EpiscienceServer;
+use episcience_api::middleware::{AuthContext, JwtConfig};
+use episcience_api::state::ElnState;
 use episcience_core::Visibility;
+use rmcp::handler::server::wrapper::Parameters;
+use rmcp::model::Extensions;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 use support::{Principal, TestDb, WORKER_LOGIN};
@@ -5348,6 +5356,80 @@ async fn the_log_never_quotes_an_embedding_provider() {
         assert!(!log.iter().any(|l| l.contains("PLANTED")), "{log:#?}");
     }
     assert_eq!(told(a, s).await.0, "complete");
+}
+
+/// The server logs a query it could not embed as the worker does: the HTTP status and
+/// the length of the provider's answer, not its words, for the REST search and for
+/// the MCP tool; neither caller is told more. Kills: the answer in either line, and
+/// the status dropped from it.
+#[tokio::test]
+async fn the_servers_log_never_quotes_an_embedding_provider() {
+    let db = TestDb::fresh().await;
+    let p = support::principal(&db.admin, "p").await;
+    let app = support::app_db_for(&db.admin).await;
+    let embedder: Arc<dyn EmbeddingService> = Arc::new(RefusedEmbedder(Mutex::new(0)));
+    let dir = tempfile::tempdir().expect("dir");
+    let rest = axum_test::TestServer::new(episcience_api::create_router(ElnState {
+        db: app.clone(),
+        record_signer: None,
+        blob_dir: dir.path().into(),
+        jwt_config: Arc::new(JwtConfig::from_secret(&token::jwt_secret_bytes())),
+        max_upload_bytes: 1024,
+        embedder: embedder.clone(),
+    }))
+    .expect("server");
+    let mcp = EpiscienceServer::new(app, embedder, dir.path().into(), 1024);
+    let mut caller = Extensions::new();
+    let auth = AuthContext {
+        agent_id: p.agent,
+        client_id: Uuid::new_v4(),
+        owner_id: None,
+        client_type: "human".into(),
+        scopes: vec![token::CLAIMS_READ.into()],
+        token_jti: None,
+        token_exp: None,
+    };
+    mcp.attach_caller(&mut caller, auth).await.expect("caller");
+
+    let log = LogCapture::default();
+    let guard = log.install();
+    let answer = rest
+        .post("/api/v1/eln/syntheses/search")
+        .add_header(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", token::mint_test_jwt(p.agent))
+                .parse::<axum::http::HeaderValue>()
+                .expect("header"),
+        )
+        .json(&serde_json::json!({"query": "a query"}))
+        .await;
+    let args = RecallSynthesisArgs {
+        query: "a query".into(),
+        limit: None,
+        min_score: None,
+        include_stale: None,
+    };
+    let told = mcp
+        .recall_synthesis(Parameters(args), caller)
+        .await
+        .expect_err("not embedded");
+    std::mem::drop(guard);
+    assert_eq!(answer.status_code(), 500);
+    assert_eq!(told.message, episcience_api::mcp::errors::TOOL_FAILED);
+    let log = lines(&log);
+    let said: Vec<&String> = log.iter().filter(|l| l.contains("embed query")).collect();
+    assert_eq!(said.len(), 2, "{log:#?}");
+    for line in said {
+        assert!(
+            line.contains("HTTP status 418 (a message of 21 bytes)"),
+            "{log:#?}"
+        );
+    }
+    let rest = answer.text();
+    assert!(
+        !log.iter().chain([&rest]).any(|l| l.contains("PLANTED")),
+        "{log:#?} {rest}"
+    );
 }
 
 /// Writes a stand-in for the `claude` CLI that runs `script`. A child writes it, so

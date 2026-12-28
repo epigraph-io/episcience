@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::errors::ApiError;
 use crate::middleware::CallerViewer;
 use crate::state::ElnState;
+use episcience_db::errors::embedding_failure;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchRequest {
@@ -63,7 +64,7 @@ async fn search(
         .embedder
         .generate_query(&req.query)
         .await
-        .map_err(|e| ApiError::Internal(format!("embed query: {e}")))?;
+        .map_err(|e| ApiError::Internal(format!("embed query: {}", embedding_failure(&e))))?;
     let mut conn = state.db.read_as(&viewer).await?;
     let hits = SynthesisEmbeddingsRepository::search(
         &mut *conn,

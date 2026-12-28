@@ -1296,11 +1296,14 @@ async fn a_stored_file_with_wider_readers_is_refused_before_any_file() {
     let r = put(&fx.rest, &token, &bytes).await;
     assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
     let blob = id_of(&r.json::<Value>()["blob_id"]);
+    // One transaction, with the interlock a file needs before it is made public.
     let set = |visibility: &'static str| {
-        sqlx::query("UPDATE blobs SET visibility = $2 WHERE id = $1")
-            .bind(blob)
-            .bind(visibility)
-            .execute(&fx.db.admin)
+        let sql = format!(
+            "SELECT set_config('episcience.allow_widen', 'yes', true); \
+             UPDATE blobs SET visibility = '{visibility}' WHERE id = '{blob}'"
+        );
+        let admin = &fx.db.admin;
+        async move { sqlx::raw_sql(&sql).execute(admin).await }
     };
     sqlx::query("DELETE FROM blob_claims")
         .execute(&fx.db.admin)

@@ -1,4 +1,5 @@
 mod support;
+use epigraph_embeddings::{EmbeddingError, EmbeddingService, TokenUsage};
 use episcience_core::synthesis::Visibility;
 use episcience_db::SynthesisEmbeddingsRepository;
 use sqlx::PgPool;
@@ -169,7 +170,7 @@ async fn search_skips_deleted_failed_and_rejected_rows() {
 /// reporting success over the rows a filtered session happens to see.
 #[tokio::test]
 async fn recompute_replaces_the_vectors_of_complete_syntheses() {
-    use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
+    use epigraph_embeddings::{EmbeddingConfig, MockProvider};
     use episcience_db::synthesis::reembed::recompute;
 
     let db = TestDb::fresh().await;
@@ -252,4 +253,60 @@ async fn recompute_replaces_the_vectors_of_complete_syntheses() {
         .unwrap();
     assert_eq!((done.found, done.written), (2, 2));
     assert_eq!(stored().await, vec![new.clone(), new, old]);
+}
+
+/// An embedder that refuses, quoting the text it was given.
+struct Quoting;
+
+#[async_trait::async_trait]
+impl EmbeddingService for Quoting {
+    async fn generate(&self, text: &str) -> Result<Vec<f32>, EmbeddingError> {
+        Err(EmbeddingError::ApiError {
+            message: format!("cannot embed {text:?}"),
+            status_code: Some(400),
+        })
+    }
+    async fn batch_generate(&self, _texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        unreachable!("one text at a time")
+    }
+    fn dimension(&self) -> usize {
+        1536
+    }
+    fn token_usage(&self) -> TokenUsage {
+        TokenUsage::default()
+    }
+    fn reset_token_usage(&self) {}
+    async fn health_check(&self) -> Result<(), EmbeddingError> {
+        Ok(())
+    }
+}
+
+/// When the provider refuses, the operator reads which synthesis, the status and how
+/// long the answer was. Kills: the provider's words, which can quote the synthesis,
+/// printed.
+#[tokio::test]
+async fn a_refused_recompute_names_the_status_and_not_the_providers_words() {
+    let db = TestDb::fresh().await;
+    let (id, _) = create_synthesis(&db.admin).await;
+    sqlx::query(
+        "UPDATE syntheses SET status = 'complete', narrative = E'# T\n\nThe finding.', \
+                completed_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&db.admin)
+    .await
+    .unwrap();
+    let mut admin = episcience_db::ledger::connect_with(db.admin_options())
+        .await
+        .unwrap();
+    let e = episcience_db::synthesis::reembed::recompute(&mut admin, &Quoting, "a-model", true)
+        .await
+        .expect_err("the provider refuses")
+        .to_string();
+    assert!(e.contains(&id.to_string()), "{e}");
+    assert!(
+        e.contains("embedding: HTTP status 400 (a message of 27 bytes)"),
+        "{e}"
+    );
+    assert!(!e.contains("finding"), "{e}");
 }
