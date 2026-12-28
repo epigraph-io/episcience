@@ -1206,6 +1206,60 @@ async fn a_widening_is_refused_while_its_input_is_being_narrowed() {
     assert_eq!(admin_widens(&w, &publish("blobs", b)).await, "");
 }
 
+/// Every branch of the guard locks its input before it looks at it. The lock is
+/// replaced by one that narrows the row, as a change that ends just before the lock is
+/// taken does. Kills: a check moved before its lock, in any branch.
+#[tokio::test]
+async fn an_input_narrowed_until_the_lock_is_taken_refuses_the_widening() {
+    let w = world().await;
+    let a = &w.db.admin;
+    let first = protocol(&w, &w.owner, ("public", w.team), None, None).await;
+    let next = protocol(&w, &w.owner, ("group", w.team), None, Some(first)).await;
+    let s = sample(a, &w.owner, "public", w.team).await;
+    let child = child_sample(&w, s).await;
+    let b = blob(&w, "public", Some(s)).await;
+    let stray = publish("blobs", b).replace("'public'", "'group'");
+    assert_eq!(admin(&w, &stray).await, "");
+    let y = synthesis(&w, "public", w.team, (None, &[])).await;
+    let refined = synthesis(&w, "group", w.team, (Some(y), &[])).await;
+    // Without triggers: the guards and the propagation are not what is tested here.
+    sqlx::raw_sql(
+        "CREATE OR REPLACE FUNCTION public.episcience_lock_widening_inputs(p_kind text, p_ids uuid[]) \
+         RETURNS void LANGUAGE plpgsql SECURITY DEFINER \
+         SET search_path = public, pg_temp SET session_replication_role = 'replica' AS $f$ BEGIN \
+           UPDATE syntheses SET visibility = 'group' WHERE id = ANY (p_ids); \
+           UPDATE samples SET visibility = 'group' WHERE id = ANY (p_ids); \
+           UPDATE protocols SET visibility = 'group' WHERE id = ANY (p_ids); \
+         END $f$; \
+         ALTER FUNCTION public.episcience_lock_widening_inputs(text, uuid[]) OWNER TO CURRENT_USER",
+    )
+    .execute(a)
+    .await
+    .expect("the narrowing lock");
+    for (table, id, reason) in [
+        (
+            "protocols",
+            next,
+            "the protocol it supersedes is not public",
+        ),
+        (
+            "samples",
+            child,
+            "an attached claim or its parent is not public",
+        ),
+        ("blobs", b, "its sample is not public"),
+        (
+            "syntheses",
+            refined,
+            "a member claim, its parent or a prerequisite is not public",
+        ),
+    ] {
+        let refused = admin_widens(&w, &publish(table, id)).await;
+        assert!(refused.starts_with("42501|"), "{table}: {refused}");
+        assert!(refused.ends_with(reason), "{table}: {refused}");
+    }
+}
+
 /// A narrowing of an input waits for a widening that is under way. Kills: the lock
 /// left out, or released before the widening's transaction ends.
 #[tokio::test]
