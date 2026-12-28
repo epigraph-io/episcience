@@ -759,8 +759,9 @@ the version. Restart the worker promptly after `run`: with the previous worker b
 at the same time can end in "deadlock detected" (one rolls back and its item stays due). After it, `SELECT * FROM episcience_derived_pair_mismatches()` lists the rows of all
 nine derived tables. The tick narrows only: a group row under a public parent, or a row in another group than its
 group parent, stays and `verify` names it; decide each one, then set the row's pair to its parent's in a privileged
-session. Rollback, on an explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5048-undo.sql`;
-then use a pre-5050 `episcience-migrate`.
+session (from 5059 on, a file that becomes public also needs the interlock, as 5059 above says). Rollback, on an
+explicit decision only: `docs/runbooks/5050-undo.sql`, the step before `5048-undo.sql`; then use a pre-5050
+`episcience-migrate`.
 
 ## The queue leases (5047)
 
