@@ -5596,7 +5596,7 @@ async fn the_log_tells_why_a_model_api_call_failed() {
         ),
         (
             || LlmError::RequestFailed {
-                message: "API returned HTTP 529 PLANTED: PLANTED".into(),
+                message: "HTTP 529 PLANTED: PLANTED".into(),
             },
             "kind=\"refused\" limit_secs=60 http_status=529",
         ),

@@ -25,9 +25,12 @@ pub const PORT_VAR: &str = "EPISCIENCE_PORT";
 pub const DEFAULT_PORT: u16 = 8081;
 
 /// The shared token secret, or an error when it is unset or empty, or when
-/// the kernel's own `epigraph_auth::assert_production_secret` refuses it
-/// (shorter than `epigraph_auth::MIN_SECRET_LEN` bytes, or the committed
-/// development literal).
+/// the kernel's own `epigraph_auth::assert_production_secret` refuses it: a
+/// secret shorter than `epigraph_auth::MIN_SECRET_LEN` bytes, the committed
+/// development literal (with quotes or white space around it too), a blank one,
+/// one with fewer than `epigraph_auth::MIN_SECRET_DISTINCT_BYTES` different
+/// bytes, or a text shorter than `epigraph_auth::MIN_SECRET_PERIOD` bytes over
+/// and over.
 ///
 /// There is deliberately NO fallback and NO opt-out: a process without a real
 /// secret must not start, rather than verify tokens against a guessable or
@@ -357,6 +360,14 @@ mod tests {
         assert!(rest_bind_addr(None, Some("eighty")).is_err());
     }
 
+    /// The shortest secret the kernel's rule admits: every byte differs.
+    fn varied_secret() -> String {
+        (b'A'..)
+            .take(epigraph_auth::MIN_SECRET_LEN)
+            .map(char::from)
+            .collect()
+    }
+
     // Kills: a JWK Set ignored (or its secret's strength rule skipped), a
     // malformed JWK Set silently falling back to the secret, and a process
     // that boots with neither.
@@ -364,7 +375,7 @@ mod tests {
     fn the_verifier_takes_the_jwks_with_the_secret_as_its_accept_window() {
         let kernel = epigraph_auth::JwtConfig::from_ed25519_seed(&[9; 32]);
         let jwks = serde_json::to_string(&kernel.jwks()).unwrap();
-        let strong = "k".repeat(epigraph_auth::MIN_SECRET_LEN);
+        let strong = varied_secret();
 
         let only = jwt_verifier(Some(jwks.clone()), None).unwrap();
         assert!(!only.accepts_hs256() && only.signing_algorithm().is_none());
@@ -378,7 +389,7 @@ mod tests {
             .expect("refused");
         assert!(weak.contains(JWT_SECRET_VAR), "{weak}");
         for bad in ["not json", r#"{"keys": []}"#] {
-            let err = jwt_verifier(Some(bad.to_string()), Some("k".repeat(40)))
+            let err = jwt_verifier(Some(bad.to_string()), Some(varied_secret()))
                 .err()
                 .expect("refused");
             assert!(
@@ -405,11 +416,26 @@ mod tests {
         assert!(require_jwt_secret(Some(dev))
             .unwrap_err()
             .contains("committed dev literal"));
-        let ok = "k".repeat(epigraph_auth::MIN_SECRET_LEN);
+        let ok = varied_secret();
         assert_eq!(
             require_jwt_secret(Some(ok.clone())).unwrap(),
             ok.into_bytes()
         );
+    }
+
+    /// A secret of the right length that repeats one character, or a short
+    /// text, is refused, and the refusal does not show it. Kills: a strength
+    /// rule that looks at the length alone.
+    #[test]
+    fn a_secret_that_repeats_itself_is_refused() {
+        for (secret, says) in [
+            ("k".repeat(64), "different"),
+            ("abcdefgh".repeat(8), "repeated"),
+        ] {
+            let err = require_jwt_secret(Some(secret.clone())).unwrap_err();
+            assert!(err.contains(JWT_SECRET_VAR) && err.contains(says), "{err}");
+            assert!(!err.contains(&secret[..8]), "{err}");
+        }
     }
 
     #[test]

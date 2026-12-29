@@ -498,13 +498,11 @@ async fn widening_a_synthesis_with_a_group_parent_or_prerequisite_is_refused_bef
 
 /// E1d delta D2 (R6, the public-sample arm of the attach rule): an
 /// observation on the caller's OWN PUBLIC sample whose text equals the
-/// caller's OWN group claim (content dedup hands that claim back, and it is
-/// owned by the sample's group, so the owner arm passes) is refused with the
-/// "public sample" words, links nothing and returns no claim id, both at
-/// 5034 and on the full schema; the same text on the caller's GROUP sample
-/// links (so the refusal is caused by the sample's visibility). Kills:
-/// disabling `if sample_vis.as_deref() != Some("group")` in
-/// `SampleRepository::add_observation` (at 5034 the link would be written).
+/// caller's OWN group claim never links that claim or returns its id, both at
+/// 5034 and on the full schema: the observation gets a public claim of its own,
+/// and the group claim stays a group claim. The same text on the caller's GROUP
+/// sample links the group's claim (so the difference is the sample's
+/// visibility).
 #[tokio::test]
 async fn an_observation_on_a_public_sample_never_links_the_owners_group_claim() {
     for full in [false, true] {
@@ -536,7 +534,7 @@ async fn an_observation_on_a_public_sample_never_links_the_owners_group_claim() 
             .unwrap();
             samples.push(sample);
         }
-        for (sample, refused) in [(samples[0], true), (samples[1], false)] {
+        for (sample, public) in [(samples[0], true), (samples[1], false)] {
             let (hn, hv) = bearer(h1.agent);
             let resp = srv
                 .post(&format!("/api/v1/eln/samples/{sample}/observations"))
@@ -551,29 +549,35 @@ async fn an_observation_on_a_public_sample_never_links_the_owners_group_claim() 
             .fetch_one(a)
             .await
             .unwrap();
-            if refused {
-                assert_eq!(
-                    resp.status_code(),
-                    StatusCode::FORBIDDEN,
-                    "full={full}: {}",
-                    resp.text()
-                );
-                assert_eq!(
-                    resp.json::<serde_json::Value>()["error"],
-                    json!(
-                        "refused by the tenancy guard: a public sample attaches public claims only"
-                    ),
-                    "full={full}"
-                );
+            assert_eq!(
+                resp.status_code(),
+                StatusCode::OK,
+                "full={full}: {}",
+                resp.text()
+            );
+            if public {
                 assert!(!resp.text().contains(&own.to_string()), "full={full}");
-                assert_eq!(links, 0, "full={full}: nothing linked");
-            } else {
+                assert_eq!(links, 0, "full={full}: the group's claim is not linked");
+                let linked: Vec<String> = sqlx::query_scalar(
+                    "SELECT c.visibility::text FROM sample_claims sc JOIN claims c ON c.id = sc.claim_id \
+                      WHERE sc.sample_id = $1",
+                )
+                .bind(sample)
+                .fetch_all(a)
+                .await
+                .unwrap();
+                assert_eq!(linked, ["public"], "full={full}: one claim, a public one");
+                let own_vis: String =
+                    sqlx::query_scalar("SELECT visibility::text FROM claims WHERE id = $1")
+                        .bind(own)
+                        .fetch_one(a)
+                        .await
+                        .unwrap();
                 assert_eq!(
-                    resp.status_code(),
-                    StatusCode::OK,
-                    "full={full}: {}",
-                    resp.text()
+                    own_vis, "group",
+                    "full={full}: the group's claim stays private"
                 );
+            } else {
                 assert_eq!(
                     links, 1,
                     "full={full}: the group sample links its group's claim"

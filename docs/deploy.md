@@ -41,7 +41,7 @@ in `EPISCIENCE_MCP_ALLOWED_HOSTS`. A unix-socket listener has no `Host` check.
 | `DATABASE_URL` | required | required | The `episcience_app` application login (a member of `epigraph_app` and `episcience_rw`), from the unit's `EnvironmentFile`: neither binary reads a `.env` file. A superuser, BYPASSRLS or maintenance-member login, or a role switch in the DSN, refuses boot. |
 | `EPIGRAPH_SESSION_GUC_MODE` | optional | optional | `transaction` behind a transaction-mode pooler (the boot probe proves the choice). |
 | `EPIGRAPH_JWT_JWKS` | optional | optional | The kernel's token-verification keys: the JWK Set its API serves at `/.well-known/jwks.json` once it signs EdDSA (`EPIGRAPH_JWT_SIGNING_KEY` on the kernel). Verify-only: neither binary can mint a token from it. A malformed set, or one holding a non-Ed25519 key, refuses boot. |
-| `EPIGRAPH_JWT_SECRET` | required without `EPIGRAPH_JWT_JWKS` | required without `EPIGRAPH_JWT_JWKS` | The kernel's shared HS256 secret. Alone, it is the verifier (the configuration before the kernel signs EdDSA). Next to `EPIGRAPH_JWT_JWKS` it is only the **accept window** for HS256 tokens minted before the switch: remove it from both units once those have expired (and rotate it on the kernel), which closes the window. **No fallback**: with neither variable both binaries exit non-zero at boot; a set secret shorter than 32 bytes, or the kernel's committed development literal, refuses boot (the kernel's own `assert_production_secret` rule). |
+| `EPIGRAPH_JWT_SECRET` | required without `EPIGRAPH_JWT_JWKS` | required without `EPIGRAPH_JWT_JWKS` | The kernel's shared HS256 secret. Alone, it is the verifier (the configuration before the kernel signs EdDSA). Next to `EPIGRAPH_JWT_JWKS` it is only the **accept window** for HS256 tokens minted before the switch: remove it from both units once those have expired (and rotate it on the kernel), which closes the window. **No fallback**: with neither variable both binaries exit non-zero at boot; a set secret shorter than 32 bytes, blank, with fewer than 5 different bytes, made of a text shorter than 16 bytes repeated, or equal to the kernel's committed development literal (quotes or white space around it included), refuses boot (the kernel's own `assert_production_secret` rule). |
 | `EPISCIENCE_BIND_ADDR` | optional | - | Default `127.0.0.1`; every wildcard spelling refused. |
 | `EPISCIENCE_PORT` | optional | - | Default `8081`. |
 | `EPISCIENCE_LISTEN` | - | optional | Unset = stdio. `<IP>:port`, `localhost:port` or `unix:/path` = streamable HTTP; wildcards refused. |
@@ -160,11 +160,9 @@ its synthesis back to `pending`, and claims no job for 1 minute, then 2, up to 1
 `the model is unavailable; job put back and claiming paused`. A job still ends `failed: expired` 24 hours
 after it was created. This needs migration 5046; without it such a job uses its attempts, as before.
 
-**`anthropic` mode cannot read this model's answers yet.** Claude Sonnet 5.6 always thinks, so its response
-can start with a thinking block, and the LLM client at the current kernel pin reads only the first block (it
-then fails with "No text content in Anthropic response"). It also allows 4096 output tokens, which thinking
-counts toward. The mode needs a kernel bump that includes the client fix (`docs/kernel-pin.md`); until then
-use `claude_cli`.
+**`anthropic` mode.** Claude Sonnet 5.6 always thinks, so its response can start with a thinking block. The LLM
+client at the current kernel pin reads the first text block and allows 16,000 output tokens, which thinking
+counts toward.
 
 It refuses to start when any of `MAINTENANCE_DATABASE_URL`, `EPISCIENCE_MIGRATION_DATABASE_URL`,
 `EPISCIENCE_MAINT_DATABASE_URL`, `DATABASE_URL` or a retired service variable (above) is set (even empty,
