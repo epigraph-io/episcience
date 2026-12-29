@@ -64,7 +64,7 @@ owns new evidence. An observation on a team's public sample needs it
   - The message of a refused request begins with `HTTP <status>`, not `API
     returned HTTP <status>`. `TimeLimited` reads the status from it.
   - A 429 reports the wait its header states, 0 when it states none. It was
-    always 60 seconds.
+    always 60 seconds. The worker honours a stated wait of up to 24 hours.
   - A call gives up after ten minutes, a connection attempt after ten seconds.
 - **Kernel functions EpiScience calls.** `recall::recall`,
   `belief_query::get_belief` without a frame, `ClaimRepository::create` /
