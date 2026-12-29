@@ -129,11 +129,9 @@ its synthesis back to `pending`, and claims no job for 1 minute, then 2, up to 1
 `the model is unavailable; job put back and claiming paused`. A job still ends `failed: expired` 24 hours
 after it was created. This needs migration 5046; without it such a job uses its attempts, as before.
 
-**`anthropic` mode cannot read this model's answers yet.** Claude Sonnet 5.6 always thinks, so its response
-can start with a thinking block, and the LLM client at the current kernel pin reads only the first block (it
-then fails with "No text content in Anthropic response"). It also allows 4096 output tokens, which thinking
-counts toward. The mode needs a kernel bump that includes the client fix (`docs/kernel-pin.md`); until then
-use `claude_cli`.
+**`anthropic` mode.** Claude Sonnet 5.6 always thinks, so its response can start with a thinking block. The LLM
+client at the current kernel pin reads the first text block and allows 16,000 output tokens, which thinking
+counts toward.
 
 It refuses to start when any of `MAINTENANCE_DATABASE_URL`, `EPISCIENCE_MIGRATION_DATABASE_URL`,
 `EPISCIENCE_MAINT_DATABASE_URL`, `DATABASE_URL` or a retired service variable (above) is set (even empty,
