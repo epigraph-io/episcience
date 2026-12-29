@@ -272,8 +272,8 @@ impl SampleRepository {
     ///
     /// Whoever owns that public claim, the evidence of a team's public sample
     /// is the team's: the row names the team as its owner (kernel migration
-    /// 554), which the kernel checks. It refuses the name (SQLSTATE 42501) on
-    /// the claim of another team the caller may write for.
+    /// 554), which the kernel checks. The exception is the claim of another
+    /// team the caller may write for: there the evidence is that team's.
     ///
     /// Repeating an observation (same agent, sample, relationship and content)
     /// returns the evidence row already recorded.
@@ -481,6 +481,13 @@ impl SampleRepository {
         );
         evidence.signature = Some(signer.sign(SignedEntity::Evidence, &digest));
 
+        let owner = match owner {
+            Some(g) if Self::claim_is_another_writable_teams(&mut *conn, claim_id, g).await? => {
+                None
+            }
+            named => named,
+        };
+
         let edge = EvidenceEdge::supports(Some(signer.edge_key()));
         let stored = match owner {
             Some(group) => {
@@ -510,6 +517,27 @@ impl SampleRepository {
             }),
             Err(e) => Err(DbError::Kernel(e)),
         }
+    }
+
+    /// Whether the claim is owned by a group other than `named` that the
+    /// session may write and that is nobody's personal group. The kernel keeps
+    /// evidence on such a claim with the claim's group: it refuses another
+    /// name there, and gives a row that names nobody to that group.
+    async fn claim_is_another_writable_teams(
+        conn: &mut sqlx::PgConnection,
+        claim_id: Uuid,
+        named: Uuid,
+    ) -> Result<bool, DbError> {
+        let theirs = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM claims c JOIN groups g ON g.id = c.owner_group_id \
+                             WHERE c.id = $1 AND g.id <> $2 AND g.kind <> 'personal' \
+                               AND g.id = ANY (public.epigraph_writable_groups()))",
+        )
+        .bind(claim_id)
+        .bind(named)
+        .fetch_one(conn)
+        .await?;
+        Ok(theirs)
     }
 }
 

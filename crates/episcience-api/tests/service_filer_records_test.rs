@@ -838,3 +838,52 @@ async fn evidence_for_a_teams_public_sample_is_the_teams_whoever_owns_the_claim(
         assert_eq!(owners, [g; 2], "the text is {whose} claim");
     }
 }
+
+/// The text is already the public claim of ANOTHER team, or of a person, and
+/// the caller has a role there as well. Where the caller may write for that
+/// team its evidence is that team's, on a sample of the caller's team and on
+/// one without a team. A team the caller only reads, and a person's group,
+/// take nothing: the evidence is the sample's team's.
+///
+/// Kills: the sample's team named on that claim (the kernel refuses it, 403),
+/// a membership that cannot write counted, and a personal group taken for a
+/// team.
+#[tokio::test]
+async fn evidence_on_the_claim_of_another_team_the_writer_is_in_is_that_teams() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "filer-operator").await;
+    let g = team(a, "the sample's team", &h).await;
+    let f = filer(a, &h, g).await;
+    let own = testdb::personal_group_of(a, f.agent).await;
+    let writes = team(a, "a team the filer writes in", &h).await;
+    let reads = team(a, "a team the filer reads", &h).await;
+    for (group, role) in [
+        (writes, "writer"),
+        (reads, "reader"),
+        (h.personal_group, "writer"),
+    ] {
+        sqlx::query("SELECT 1 FROM public.epigraph_team_group_add_member($1, $2, $3, 'filer')")
+            .bind(group)
+            .bind(f.agent)
+            .bind(role)
+            .execute(a)
+            .await
+            .expect("the filer joins the group");
+    }
+    let teams = public_sample(a, h.agent, g).await;
+    let teamless = public_sample(a, f.agent, own).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    for (case, sample, claim_owner, owner) in [
+        ("written, the team's sample", teams, writes, writes),
+        ("written, no team's sample", teamless, writes, writes),
+        ("only read", teams, reads, g),
+        ("a person's", teams, h.personal_group, g),
+    ] {
+        let claim = (h.agent, claim_owner);
+        let owners = evidence_owners_on_a_known_text(a, (&srv, mcp), f.agent, sample, claim).await;
+        assert_eq!(owners, [owner; 2], "{case}");
+    }
+}

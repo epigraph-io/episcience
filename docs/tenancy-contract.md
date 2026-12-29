@@ -464,8 +464,8 @@ every write route and MCP write tool goes through the stamped transaction
     checks the name (`EvidenceRepository::create_for_owner`, kernel migration
     554).
   - The kernel keeps evidence on a team's claim with that team. When the claim
-    is another team's and the caller may write in that team too, the kernel
-    refuses the name: 403, and nothing is written.
+    is another team's and the caller may write in that team too, EpiScience
+    names nobody, and the evidence is the claim's team's.
   - On any other public sample nothing is named: the evidence belongs to the
     claim's group if the caller may write in it, and otherwise to the caller's
     personal group.
