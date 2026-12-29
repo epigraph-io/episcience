@@ -94,8 +94,12 @@ pub const MODEL_PAUSE_FIRST: Duration = Duration::from_secs(60);
 pub const ANNOUNCE_DELAY: Duration = Duration::from_secs(60);
 
 /// The longest pause between two tries of an unavailable model (a longer
-/// retry time given by the provider wins).
+/// retry time given by the provider wins, up to [`MODEL_RETRY_AFTER_MAX`]).
 pub const MODEL_PAUSE_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// The longest retry time given by the provider that is honoured; a longer one
+/// counts as this.
+pub const MODEL_RETRY_AFTER_MAX: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// The arguments of a queue-definer call after the job id.
 #[derive(Clone, Copy)]
@@ -337,8 +341,10 @@ impl ModelPause {
             .saturating_mul(1u32 << st.in_a_row.min(16))
             .min(MODEL_PAUSE_MAX);
         st.in_a_row = st.in_a_row.saturating_add(1);
-        let pause = backoff.max(retry_after.unwrap_or_default());
-        st.until = Some(std::time::Instant::now() + pause);
+        let told = retry_after.unwrap_or_default().min(MODEL_RETRY_AFTER_MAX);
+        let pause = backoff.max(told);
+        // `None` past the clock's range, which the caps keep out of reach.
+        st.until = std::time::Instant::now().checked_add(pause);
         pause
     }
 
@@ -1104,6 +1110,31 @@ mod tests {
         p.clear();
         assert!(!p.active());
         assert_eq!(p.start(MODEL_PAUSE_FIRST, None), MODEL_PAUSE_FIRST);
+    }
+
+    /// The longest retry time there is pauses for the cap, and the pause is
+    /// active. Kills: no cap, an addition that panics.
+    #[test]
+    fn a_retry_time_past_the_cap_pauses_for_the_cap() {
+        let p = ModelPause::default();
+        let pause = p.start(MODEL_PAUSE_FIRST, Some(Duration::MAX));
+        assert_eq!(pause, Duration::from_secs(24 * 60 * 60));
+        assert!(p.active());
+    }
+
+    /// A retry time between [`MODEL_PAUSE_MAX`] and the cap is honoured in
+    /// full. Kills: a stated time cut to the backoff's own maximum, or a lower
+    /// cap.
+    #[test]
+    fn a_retry_time_below_the_cap_is_honoured_in_full() {
+        for told in [
+            MODEL_PAUSE_MAX + Duration::from_secs(1),
+            MODEL_RETRY_AFTER_MAX - Duration::from_secs(1),
+        ] {
+            let p = ModelPause::default();
+            assert_eq!(p.start(MODEL_PAUSE_FIRST, Some(told)), told);
+            assert!(p.active());
+        }
     }
 
     /// A limit delays the job by the pause alone; an outage by a quarter of

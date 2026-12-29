@@ -641,11 +641,12 @@ fn malformed(reason: String, answer: &str) -> LlmError {
 }
 
 /// `out`, its failure logged here: where the run ends the log gives only the length
-/// of a provider's message. These two kinds are in this module's own words. A
-/// malformed answer is logged by [`malformed`], since its message holds the answer.
+/// of a provider's message, and the kernel's error prints no message at all. These two
+/// kinds are in this module's own words, so the message is what is logged. A malformed
+/// answer is logged by [`malformed`], since its message holds the answer.
 fn logged(out: Result<serde_json::Value, LlmError>) -> Result<serde_json::Value, LlmError> {
-    if let Err(e @ (LlmError::RequestFailed { .. } | LlmError::NotAvailable(_))) = &out {
-        tracing::warn!(error = %e, "a claude -p call failed");
+    if let Err(LlmError::RequestFailed { message } | LlmError::NotAvailable(message)) = &out {
+        tracing::warn!(error = %message, "a claude -p call failed");
     }
     out
 }
@@ -1084,7 +1085,7 @@ mod tests {
             (String::new(), "exit status: 1"),
         ] {
             std::fs::write(base.path().join("envelope"), out).unwrap();
-            let err = p.complete_json("q").await.expect_err("failed").to_string();
+            let err = message_of(p.complete_json("q").await.expect_err("failed"));
             assert!(err.contains(says), "{says}: {err}");
             assert!(!err.contains("PLANTED"), "{err}");
         }
@@ -1093,7 +1094,7 @@ mod tests {
         let mut bad_dir = test_provider("true", "m");
         bad_dir.workdir = Some(base.path().join("absent"));
         for (p, says) in [(absent, "failed to run"), (bad_dir, WORKDIR_VAR)] {
-            let err = p.complete_json("q").await.expect_err("failed").to_string();
+            let err = message_of(p.complete_json("q").await.expect_err("failed"));
             assert!(err.contains(says), "{says}: {err}");
             assert!(!err.contains("PLANTED"), "{err}");
         }
@@ -1529,6 +1530,14 @@ mod tests {
             .collect();
         env["modelUsage"] = serde_json::Value::Object(usage);
         env.to_string()
+    }
+
+    /// The words of a failure [`logged`] logs. The error itself prints none.
+    fn message_of(err: LlmError) -> String {
+        match err {
+            LlmError::RequestFailed { message } | LlmError::NotAvailable(message) => message,
+            other => panic!("expected a failed call, got {other:?}"),
+        }
     }
 
     fn request_failed_message(err: LlmError) -> String {
@@ -2252,7 +2261,8 @@ mod tests {
             .complete_json("q")
             .await
             .expect_err("no such directory");
-        assert!(err.to_string().contains(WORKDIR_VAR), "{err}");
+        let err = message_of(err);
+        assert!(err.contains(WORKDIR_VAR), "{err}");
 
         let ran = tempfile::tempdir().expect("marker dir");
         let (script, marker) = (ran.path().join("fake-claude"), ran.path().join("ran"));
@@ -2267,7 +2277,8 @@ mod tests {
         let provider = make(&script.display().to_string(), &dir);
         chmod(0o777);
         let err = provider.complete_json("q").await.expect_err("unsafe now");
-        assert!(err.to_string().contains(WORKDIR_VAR), "{err}");
+        let err = message_of(err);
+        assert!(err.contains(WORKDIR_VAR), "{err}");
         assert!(!marker.exists(), "the CLI did not run");
         chmod(0o700);
         provider.complete_json("q").await.expect("safe again");

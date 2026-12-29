@@ -70,13 +70,14 @@ pub fn is_retryable_sqlx(e: &sqlx::Error) -> bool {
             if d.code().is_some_and(|c| is_schema_change(&c)))
 }
 
-/// [`is_retryable_sqlx`] for the kernel's repository error.
+/// [`is_retryable_sqlx`] for the kernel's repository error, which also has a
+/// refusal of its own for a write that waited too long for a lock.
 #[must_use]
 pub fn is_retryable_db(e: &epigraph_db::DbError) -> bool {
     match e {
         epigraph_db::DbError::QueryFailed { source }
         | epigraph_db::DbError::ConnectionFailed { source } => is_retryable_sqlx(source),
-        _ => false,
+        _ => e.is_lock_conflict_refusal(),
     }
 }
 

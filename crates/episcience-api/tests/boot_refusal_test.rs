@@ -404,16 +404,18 @@ fn mcp_server_refuses_a_wildcard_or_exposed_unauthenticated_listener() {
     }
 }
 
-// Both binaries refuse a secret shorter than 32 bytes and the committed
-// development literal, before the database connect (the kernel's
+// Both binaries refuse a secret shorter than 32 bytes, one repeated character
+// and the committed development literal, before the database connect (the kernel's
 // `assert_production_secret` rule). Kills: dropping the length check, the
 // literal check, or the MCP binary's call to the strength rule.
 #[test]
 fn both_binaries_refuse_a_weak_or_development_secret() {
     let short = "s".repeat(31);
+    let repeated = "k".repeat(32);
     for bin in [REST_BIN, MCP_BIN] {
         for (label, secret, needle) in [
-            ("31 bytes", short.as_str(), "minimum is 32"),
+            ("31 bytes", short.as_str(), "minimum of 32"),
+            ("one character", repeated.as_str(), "different characters"),
             ("dev literal", DEV_LITERAL, "committed dev literal"),
         ] {
             let out = run(bin, &[("EPIGRAPH_JWT_SECRET", secret)]);
@@ -435,8 +437,9 @@ fn both_binaries_refuse_a_weak_or_development_secret() {
                 out.output
             );
         }
-        // Control: exactly 32 bytes passes and reaches the connect.
-        let out = run(bin, &[("EPIGRAPH_JWT_SECRET", &"k".repeat(32))]);
+        // Control: exactly 32 different bytes pass and reach the connect.
+        let varied = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+        let out = run(bin, &[("EPIGRAPH_JWT_SECRET", varied)]);
         assert!(
             out.output.contains(CONNECT_LINE),
             "{bin} 32 bytes: control must reach the database connect:\n{}",

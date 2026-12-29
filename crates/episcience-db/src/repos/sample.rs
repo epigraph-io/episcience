@@ -270,6 +270,11 @@ impl SampleRepository {
     /// never land on a public claim.) A reused claim is left as it is, unsigned
     /// if it was written unsigned; the new evidence row is signed either way.
     ///
+    /// Whoever owns that public claim, the evidence of a public observation is
+    /// `decl`'s group's: the row names that group as its owner (kernel migration
+    /// 554), which the kernel checks. The exception is the claim of another
+    /// team the caller may write for: there the evidence is that team's.
+    ///
     /// Repeating an observation (same agent, sample, relationship and content)
     /// returns the evidence row already recorded.
     ///
@@ -297,9 +302,9 @@ impl SampleRepository {
         // The claim-attach rule (the 5035 guard's, applied here as well so it
         // holds before that guard exists): a claim attaches only if it is
         // public, or owned by the sample's group while the sample is `group`.
-        // The kernel's content dedup can still answer a public declaration
-        // with a group claim the caller can read. A refused link writes
-        // nothing and returns no id, with the guard's own words.
+        // The kernel answers a public declaration with a public claim only, so
+        // this check and the guard hold should it ever do otherwise. A refused
+        // link writes nothing and returns no id, with the guard's own words.
         let (claim_vis, claim_owner): (String, Option<Uuid>) =
             sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
                 .bind(claim_id)
@@ -324,6 +329,7 @@ impl SampleRepository {
             }
         }
 
+        let owner = Self::evidence_owner(decl);
         let evidence_id = Self::observation_evidence(
             &mut tx,
             claim_id,
@@ -331,6 +337,7 @@ impl SampleRepository {
             agent_id,
             content,
             relationship,
+            owner,
             signer,
         )
         .await?;
@@ -385,7 +392,9 @@ impl SampleRepository {
         let signer_id = Some(signer.agent_id());
         // `create_strict_signed` never answers with another tenancy's claim.
         let (stored, created) = if is_public {
-            ClaimRepository::create_signed_reporting_conn(&mut *conn, &claim, decl, signer_id).await
+            // No paper asserts an observation.
+            ClaimRepository::create_signed_reporting_conn(&mut *conn, &claim, decl, signer_id, None)
+                .await
         } else {
             ClaimRepository::create_strict_signed(&mut *conn, &claim, decl, signer_id)
                 .await
@@ -410,9 +419,21 @@ impl SampleRepository {
         Ok(id)
     }
 
+    /// The owner group an observation's evidence names: `decl`'s, for a public
+    /// observation. `None` names nobody: a group observation's claim is already
+    /// that group's.
+    fn evidence_owner(decl: TenancyDecl) -> Option<Uuid> {
+        if decl.visibility_bind() != Some("public") {
+            return None;
+        }
+        decl.owner_group_bind()
+    }
+
     /// The signed evidence row of an observation, or the identical one already
     /// recorded. Its text is the canonical JSON of the whole statement, so the
     /// signature covers the sample and the observer, not the prose alone.
+    /// `owner` is the group the row names as its owner, if any.
+    #[allow(clippy::too_many_arguments)]
     async fn observation_evidence(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,
@@ -420,6 +441,7 @@ impl SampleRepository {
         agent_id: Uuid,
         content: &str,
         relationship: &str,
+        owner: Option<Uuid>,
         signer: &RecordSigner,
     ) -> Result<Uuid, DbError> {
         let body = epigraph_crypto::to_canonical_json(&serde_json::json!({
@@ -447,13 +469,21 @@ impl SampleRepository {
         );
         evidence.signature = Some(signer.sign(SignedEntity::Evidence, &digest));
 
-        match EvidenceRepository::create(
-            &mut *conn,
-            &evidence,
-            EvidenceEdge::supports(Some(signer.edge_key())),
-        )
-        .await
-        {
+        let owner = match owner {
+            Some(g) if Self::claim_is_another_writable_teams(&mut *conn, claim_id, g).await? => {
+                None
+            }
+            named => named,
+        };
+
+        let edge = EvidenceEdge::supports(Some(signer.edge_key()));
+        let stored = match owner {
+            Some(group) => {
+                EvidenceRepository::create_for_owner(&mut *conn, &evidence, None, group, edge).await
+            }
+            None => EvidenceRepository::create(&mut *conn, &evidence, edge).await,
+        };
+        match stored {
             Ok(stored) => Ok(stored.id.into()),
             Err(epigraph_db::DbError::DuplicateKey { .. }) => sqlx::query_scalar(
                 "SELECT id FROM evidence \
@@ -475,6 +505,38 @@ impl SampleRepository {
             }),
             Err(e) => Err(DbError::Kernel(e)),
         }
+    }
+
+    /// Whether the claim is owned by a group other than `named` that the
+    /// session may write and that is nobody's personal group. The kernel keeps
+    /// evidence on such a claim with the claim's group: it refuses another
+    /// name there, and gives a row that names nobody to that group.
+    ///
+    /// The claim is read without a lock, and the kernel decides on the locked
+    /// row at the insert. If the claim changes owner in between, the insert is
+    /// refused and nothing is written, or, if nobody was named, the row can go to
+    /// the observer's personal group.
+    ///
+    /// The kernel also counts the teams an operated agent's human writes for;
+    /// this check does not. No such agent gets here
+    /// (`EpiscienceDb::resolve_principal` refuses it); if one ever may, those
+    /// teams have to count here too, or its observations on their claims are
+    /// refused.
+    async fn claim_is_another_writable_teams(
+        conn: &mut sqlx::PgConnection,
+        claim_id: Uuid,
+        named: Uuid,
+    ) -> Result<bool, DbError> {
+        let theirs = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM claims c JOIN groups g ON g.id = c.owner_group_id \
+                             WHERE c.id = $1 AND g.id <> $2 AND g.kind <> 'personal' \
+                               AND g.id = ANY (public.epigraph_writable_groups()))",
+        )
+        .bind(claim_id)
+        .bind(named)
+        .fetch_one(conn)
+        .await?;
+        Ok(theirs)
     }
 }
 

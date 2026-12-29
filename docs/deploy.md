@@ -41,7 +41,7 @@ in `EPISCIENCE_MCP_ALLOWED_HOSTS`. A unix-socket listener has no `Host` check.
 | `DATABASE_URL` | required | required | The `episcience_app` application login (a member of `epigraph_app` and `episcience_rw`), from the unit's `EnvironmentFile`: neither binary reads a `.env` file. A superuser, BYPASSRLS or maintenance-member login, or a role switch in the DSN, refuses boot. |
 | `EPIGRAPH_SESSION_GUC_MODE` | optional | optional | `transaction` behind a transaction-mode pooler (the boot probe proves the choice). |
 | `EPIGRAPH_JWT_JWKS` | optional | optional | The kernel's token-verification keys: the JWK Set its API serves at `/.well-known/jwks.json` once it signs EdDSA (`EPIGRAPH_JWT_SIGNING_KEY` on the kernel). Verify-only: neither binary can mint a token from it. A malformed set, or one holding a non-Ed25519 key, refuses boot. |
-| `EPIGRAPH_JWT_SECRET` | required without `EPIGRAPH_JWT_JWKS` | required without `EPIGRAPH_JWT_JWKS` | The kernel's shared HS256 secret. Alone, it is the verifier (the configuration before the kernel signs EdDSA). Next to `EPIGRAPH_JWT_JWKS` it is only the **accept window** for HS256 tokens minted before the switch: remove it from both units once those have expired (and rotate it on the kernel), which closes the window. **No fallback**: with neither variable both binaries exit non-zero at boot; a set secret shorter than 32 bytes, or the kernel's committed development literal, refuses boot (the kernel's own `assert_production_secret` rule). |
+| `EPIGRAPH_JWT_SECRET` | required without `EPIGRAPH_JWT_JWKS` | required without `EPIGRAPH_JWT_JWKS` | The kernel's shared HS256 secret. Alone, it is the verifier (the configuration before the kernel signs EdDSA). Next to `EPIGRAPH_JWT_JWKS` it is only the **accept window** for HS256 tokens minted before the switch: remove it from both units once those have expired (and rotate it on the kernel), which closes the window. **No fallback**: with neither variable both binaries exit non-zero at boot; a set secret shorter than 32 bytes, blank, with fewer than 5 different bytes, made of a text shorter than 16 bytes repeated, or equal to the kernel's committed development literal (quotes or white space around it included), refuses boot (the kernel's own `assert_production_secret` rule). |
 | `EPISCIENCE_BIND_ADDR` | optional | - | Default `127.0.0.1`; every wildcard spelling refused. |
 | `EPISCIENCE_PORT` | optional | - | Default `8081`. |
 | `EPISCIENCE_LISTEN` | - | optional | Unset = stdio. `<IP>:port`, `localhost:port` or `unix:/path` = streamable HTTP; wildcards refused. |
@@ -115,7 +115,7 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 | `EPISCIENCE_LLM_MODEL` | `claude_cli` mode: the model passed as `--model`. Unset or empty means `claude-sonnet-5-6`; the CLI's own default is never used. |
 | `EPISCIENCE_CLAUDE_BIN` | `claude_cli` mode: the CLI's path or name on `PATH` (default `claude`). If it is not found, the worker logs a warning and runs the mock. Every call passes `--no-session-persistence`, so no session transcript is written; the CLI must know the flag (`<binary> --help` lists it; 2.1.354 does). |
 | `EPISCIENCE_CLAUDE_TIMEOUT_SECS` | `claude_cli` mode: the time limit for one call, in seconds (default 180). |
-| `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (unset or empty: the system's temporary directory). When it is set, in any mode, the worker refuses to start, naming the variable and what is wrong, unless it is a directory the worker can write to that, with every directory above it, is owned by root or the worker's user and not writable by group or others. Symbolic links are resolved first. A sticky directory of root's above it, such as `/tmp`, is accepted. The same is checked before each call, and a directory that has become unsafe fails the call. A systemd `RuntimeDirectory=` fits. |
+| `EPISCIENCE_CLAUDE_WORKDIR` | `claude_cli` mode: an existing directory in which each call gets its own private working directory (unset or empty: the system's temporary directory). When it is set, in any mode, the worker refuses to start, naming the variable and what is wrong, unless it is a directory the worker can write to that, with every directory above it, is owned by root or the worker's user and not writable by group or others. Symbolic links are resolved first. A sticky directory of root's above it, such as `/tmp`, is accepted. The same is checked before each call, and a directory that has become unsafe fails the call. In production use the systemd runtime directory of `deploy/systemd/episcience-worker.service.d/claude-workdir.conf` ("The worker's runtime directory" below). |
 | `EPISCIENCE_ANTHROPIC_TIMEOUT_SECS` | `anthropic` mode: the time limit for one call, in seconds (default 180). |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | `anthropic` mode: the key (required) and the model. An unset or empty `ANTHROPIC_MODEL` means `claude-sonnet-5-6`. |
 | `EPISCIENCE_EMBED_MODE`, `OPENAI_API_KEY`, `EPISCIENCE_EMBEDDING_MODEL`, `EPISCIENCE_COST_BUDGET` | The embedder and the cost budget (the server reads only the embedder ones, for its search route; use the same values). Without `EPISCIENCE_EMBED_MODE=openai` and a key the mock embedder runs: it logs a warning, and its vectors are stored under the model name `mock`, whatever `EPISCIENCE_EMBEDDING_MODEL` says. The budget is the most model calls one attempt at a synthesis may make (default 20); all its attempts together may make twice that (40). Reaching either limit fails the synthesis without a retry. A call counts unless the provider's answer shows that it served nothing for it. An attempt cut short by an outage, a usage limit or a transient error is retried only while the calls left cover a whole attempt (one per cluster and one for the narrative, so 13 for 12 clusters). A refinement child has its own limits, so a request with all three refinements makes at most 160 calls. |
@@ -123,17 +123,46 @@ author stays the caller; the signer (`signer_id` on all three) is EpiScience's o
 An explicit model always wins over the default, so an environment file that names an older model keeps it.
 In both real modes the worker's startup log line names the model in use.
 
+**The worker's runtime directory.** `deploy/systemd/episcience-worker.service.d/claude-workdir.conf` is a
+drop-in for the installed unit. systemd creates `/run/episcience-worker` (mode 0700, owned by the unit's
+`User=`) at each start and removes it at each stop, and the drop-in sets `EPISCIENCE_CLAUDE_WORKDIR` to it.
+A value in the unit's `EnvironmentFile=` wins over the drop-in, an empty one too: remove the variable from
+`worker.env` first, and keep the value for the undo step.
+
+`RuntimeDirectoryMode=` applies to every runtime directory of the unit, not only to this one. If the installed
+unit has a `RuntimeDirectory=` of its own, that directory becomes 0700 too, and other users can no longer open
+it. Look before the first install, and do not install the drop-in as it is if the command prints a line:
+
+```sh
+systemctl cat episcience-worker.service | grep '^[[:space:]]*RuntimeDirectory'
+```
+
+From the checkout, as root:
+
+```sh
+install -D -o root -g root -m 0644 deploy/systemd/episcience-worker.service.d/claude-workdir.conf /etc/systemd/system/episcience-worker.service.d/claude-workdir.conf
+systemctl daemon-reload
+systemctl restart episcience-worker.service
+grep -z '^EPISCIENCE_CLAUDE_WORKDIR=' /proc/$(systemctl show -p MainPID --value episcience-worker.service)/environ | tr '\0' '\n'
+journalctl -u episcience-worker.service -n 20 --no-pager
+```
+
+The `grep` must print `EPISCIENCE_CLAUDE_WORKDIR=/run/episcience-worker`; another value, or an empty one, comes
+from the environment file. The journal must show the worker connecting to PostgreSQL and no `ERROR` after it:
+right after a restart systemd calls the unit active even when the worker is about to refuse.
+
+To undo it, remove the installed file, put back the value taken out of `worker.env` if there was one, then
+`daemon-reload` and restart. Without a value the calls use the system's temporary directory again.
+
 **Usage limits and outages.** When the model can serve no request (HTTP 429; in `claude_cli` mode also no
 connection, a failed sign-in or a server error), the worker puts the job back with its attempt returned, sets
 its synthesis back to `pending`, and claims no job for 1 minute, then 2, up to 15. The log line is
 `the model is unavailable; job put back and claiming paused`. A job still ends `failed: expired` 24 hours
 after it was created. This needs migration 5046; without it such a job uses its attempts, as before.
 
-**`anthropic` mode cannot read this model's answers yet.** Claude Sonnet 5.6 always thinks, so its response
-can start with a thinking block, and the LLM client at the current kernel pin reads only the first block (it
-then fails with "No text content in Anthropic response"). It also allows 4096 output tokens, which thinking
-counts toward. The mode needs a kernel bump that includes the client fix (`docs/kernel-pin.md`); until then
-use `claude_cli`.
+**`anthropic` mode.** Claude Sonnet 5.6 always thinks, so its response can start with a thinking block. The LLM
+client at the current kernel pin reads the first text block and allows 16,000 output tokens, which thinking
+counts toward.
 
 It refuses to start when any of `MAINTENANCE_DATABASE_URL`, `EPISCIENCE_MIGRATION_DATABASE_URL`,
 `EPISCIENCE_MAINT_DATABASE_URL`, `DATABASE_URL` or a retired service variable (above) is set (even empty,
