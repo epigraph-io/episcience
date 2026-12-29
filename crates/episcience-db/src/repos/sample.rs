@@ -511,6 +511,17 @@ impl SampleRepository {
     /// session may write and that is nobody's personal group. The kernel keeps
     /// evidence on such a claim with the claim's group: it refuses another
     /// name there, and gives a row that names nobody to that group.
+    ///
+    /// The claim is read without a lock, and the kernel decides on the locked
+    /// row at the insert. If the claim changes owner in between, the insert is
+    /// refused and nothing is written, or, if nobody was named, the row can go to
+    /// the observer's personal group.
+    ///
+    /// The kernel also counts the teams an operated agent's human writes for;
+    /// this check does not. No such agent gets here
+    /// (`EpiscienceDb::resolve_principal` refuses it); if one ever may, those
+    /// teams have to count here too, or its observations on their claims are
+    /// refused.
     async fn claim_is_another_writable_teams(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,

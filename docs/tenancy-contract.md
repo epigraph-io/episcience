@@ -471,7 +471,10 @@ every write route and MCP write tool goes through the stamped transaction
     owner is the one the writer declares, not whoever first wrote the words.
     The claim of another team the caller may write in is the exception above.
   - An observation the caller recorded before is answered with the evidence row
-    it already has, and that row keeps its owner.
+    it already has, and that row keeps its owner. The kernel knows a repeat under
+    another owner by the writer recorded on the evidence's edge to the claim: if
+    that edge was removed, or restored without its writer, the repeat can be
+    stored as a second row.
 - **An observation's evidence is as private as its sample.** Evidence takes
   its claim's visibility, and an observation's evidence names the sample and
   the observer, so an observation of a `group` sample reuses only a claim of
