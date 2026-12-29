@@ -270,6 +270,11 @@ impl SampleRepository {
     /// never land on a public claim.) A reused claim is left as it is, unsigned
     /// if it was written unsigned; the new evidence row is signed either way.
     ///
+    /// Whoever owns that public claim, the evidence of a team's public sample
+    /// is the team's: the row names the team as its owner (kernel migration
+    /// 554), which the kernel checks. It refuses the name (SQLSTATE 42501) on
+    /// the claim of another team the caller may write for.
+    ///
     /// Repeating an observation (same agent, sample, relationship and content)
     /// returns the evidence row already recorded.
     ///
@@ -324,6 +329,7 @@ impl SampleRepository {
             }
         }
 
+        let owner = Self::evidence_owner(&mut tx, sample_id, decl).await?;
         let evidence_id = Self::observation_evidence(
             &mut tx,
             claim_id,
@@ -331,6 +337,7 @@ impl SampleRepository {
             agent_id,
             content,
             relationship,
+            owner,
             signer,
         )
         .await?;
@@ -412,9 +419,33 @@ impl SampleRepository {
         Ok(id)
     }
 
+    /// The owner group an observation's evidence names: `decl`'s, for a public
+    /// observation of a sample that this group owns as a team. `None` names
+    /// nobody, and the kernel picks the claim's group or the caller's own.
+    async fn evidence_owner(
+        conn: &mut sqlx::PgConnection,
+        sample_id: Uuid,
+        decl: TenancyDecl,
+    ) -> Result<Option<Uuid>, DbError> {
+        if decl.visibility_bind() != Some("public") {
+            return Ok(None);
+        }
+        let team = sqlx::query_scalar(
+            "SELECT g.id FROM samples s JOIN groups g ON g.id = s.owner_group_id \
+              WHERE s.id = $1 AND g.id = $2 AND g.kind = 'team'",
+        )
+        .bind(sample_id)
+        .bind(decl.owner_group_bind())
+        .fetch_optional(conn)
+        .await?;
+        Ok(team)
+    }
+
     /// The signed evidence row of an observation, or the identical one already
     /// recorded. Its text is the canonical JSON of the whole statement, so the
     /// signature covers the sample and the observer, not the prose alone.
+    /// `owner` is the group the row names as its owner, if any.
+    #[allow(clippy::too_many_arguments)]
     async fn observation_evidence(
         conn: &mut sqlx::PgConnection,
         claim_id: Uuid,
@@ -422,6 +453,7 @@ impl SampleRepository {
         agent_id: Uuid,
         content: &str,
         relationship: &str,
+        owner: Option<Uuid>,
         signer: &RecordSigner,
     ) -> Result<Uuid, DbError> {
         let body = epigraph_crypto::to_canonical_json(&serde_json::json!({
@@ -449,13 +481,14 @@ impl SampleRepository {
         );
         evidence.signature = Some(signer.sign(SignedEntity::Evidence, &digest));
 
-        match EvidenceRepository::create(
-            &mut *conn,
-            &evidence,
-            EvidenceEdge::supports(Some(signer.edge_key())),
-        )
-        .await
-        {
+        let edge = EvidenceEdge::supports(Some(signer.edge_key()));
+        let stored = match owner {
+            Some(group) => {
+                EvidenceRepository::create_for_owner(&mut *conn, &evidence, None, group, edge).await
+            }
+            None => EvidenceRepository::create(&mut *conn, &evidence, edge).await,
+        };
+        match stored {
             Ok(stored) => Ok(stored.id.into()),
             Err(epigraph_db::DbError::DuplicateKey { .. }) => sqlx::query_scalar(
                 "SELECT id FROM evidence \

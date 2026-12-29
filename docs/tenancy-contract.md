@@ -454,12 +454,23 @@ every write route and MCP write tool goes through the stamped transaction
   write in that team: its claim and evidence are `public` and owned by the
   team. Only a group of kind `team` counts. On a public sample of any other
   group (personal or `community`) the caller's default group owns the claim.
-  When a public claim with the same text already exists, it is reused as it
-  is, with the owner it has; the new evidence then belongs to the claim's
-  group if the caller may write in it, and otherwise to the caller's personal
-  group. The kernel picks the owner of the public evidence-to-claim edge: the
+  The kernel picks the owner of the public evidence-to-claim edge: the
   caller's personal group, or the world group when the caller has no live
   personal group.
+- **When a public claim with the same text already exists**, it is reused as it
+  is, with the owner it has. Who owns the new evidence:
+  - On a public sample of a team the caller may write in, the evidence is that
+    team's, whoever owns the claim. EpiScience names the team and the kernel
+    checks the name (`EvidenceRepository::create_for_owner`, kernel migration
+    554).
+  - The kernel keeps evidence on a team's claim with that team. When the claim
+    is another team's and the caller may write in that team too, the kernel
+    refuses the name: 403, and nothing is written.
+  - On any other public sample nothing is named: the evidence belongs to the
+    claim's group if the caller may write in it, and otherwise to the caller's
+    personal group.
+  - An observation the caller recorded before is answered with the evidence row
+    it already has, and that row keeps its owner.
 - **An observation's evidence is as private as its sample.** Evidence takes
   its claim's visibility, and an observation's evidence names the sample and
   the observer, so an observation of a `group` sample reuses only a claim of
