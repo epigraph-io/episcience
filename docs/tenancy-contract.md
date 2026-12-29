@@ -466,9 +466,10 @@ every write route and MCP write tool goes through the stamped transaction
   - The kernel keeps evidence on a team's claim with that team. When the claim
     is another team's and the caller may write in that team too, EpiScience
     names nobody, and the evidence is the claim's team's.
-  - On any other public sample nothing is named: the evidence belongs to the
-    claim's group if the caller may write in it, and otherwise to the caller's
-    personal group.
+  - On any other public sample EpiScience names the caller's default group, as
+    it does for a new claim, and the evidence is that group's: the
+    owner is the one the writer declares, not whoever first wrote the words.
+    The claim of another team the caller may write in is the exception above.
   - An observation the caller recorded before is answered with the evidence row
     it already has, and that row keeps its owner.
 - **An observation's evidence is as private as its sample.** Evidence takes

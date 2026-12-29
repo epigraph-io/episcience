@@ -887,3 +887,32 @@ async fn evidence_on_the_claim_of_another_team_the_writer_is_in_is_that_teams() 
         assert_eq!(owners, [owner; 2], "{case}");
     }
 }
+
+/// A public sample that is no team's, observed with a text that is already
+/// the public claim of a person whose group the caller may write in. The
+/// evidence is the caller's default group's, as a new claim's would be.
+///
+/// Kills: the owner named for a team's sample only. The row would then take
+/// the claim's group.
+#[tokio::test]
+async fn evidence_for_a_public_sample_without_a_team_is_the_default_groups() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "filer-operator").await;
+    let g = team(a, "the filer's team", &h).await;
+    let f = filer(a, &h, g).await;
+    let own = testdb::personal_group_of(a, f.agent).await;
+    sqlx::query("SELECT 1 FROM public.epigraph_team_group_add_member($1, $2, 'writer', 'filer')")
+        .bind(h.personal_group)
+        .bind(f.agent)
+        .execute(a)
+        .await
+        .expect("the filer writes in its operator's personal group");
+    let sample = public_sample(a, f.agent, own).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+
+    let claim = (h.agent, h.personal_group);
+    let owners = evidence_owners_on_a_known_text(a, (&srv, mcp), f.agent, sample, claim).await;
+    assert_eq!(owners, [own; 2]);
+}

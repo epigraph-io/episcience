@@ -270,8 +270,8 @@ impl SampleRepository {
     /// never land on a public claim.) A reused claim is left as it is, unsigned
     /// if it was written unsigned; the new evidence row is signed either way.
     ///
-    /// Whoever owns that public claim, the evidence of a team's public sample
-    /// is the team's: the row names the team as its owner (kernel migration
+    /// Whoever owns that public claim, the evidence of a public observation is
+    /// `decl`'s group's: the row names that group as its owner (kernel migration
     /// 554), which the kernel checks. The exception is the claim of another
     /// team the caller may write for: there the evidence is that team's.
     ///
@@ -329,7 +329,7 @@ impl SampleRepository {
             }
         }
 
-        let owner = Self::evidence_owner(&mut tx, sample_id, decl).await?;
+        let owner = Self::evidence_owner(decl);
         let evidence_id = Self::observation_evidence(
             &mut tx,
             claim_id,
@@ -420,25 +420,13 @@ impl SampleRepository {
     }
 
     /// The owner group an observation's evidence names: `decl`'s, for a public
-    /// observation of a sample that this group owns as a team. `None` names
-    /// nobody, and the kernel picks the claim's group or the caller's own.
-    async fn evidence_owner(
-        conn: &mut sqlx::PgConnection,
-        sample_id: Uuid,
-        decl: TenancyDecl,
-    ) -> Result<Option<Uuid>, DbError> {
+    /// observation. `None` names nobody: a group observation's claim is already
+    /// that group's.
+    fn evidence_owner(decl: TenancyDecl) -> Option<Uuid> {
         if decl.visibility_bind() != Some("public") {
-            return Ok(None);
+            return None;
         }
-        let team = sqlx::query_scalar(
-            "SELECT g.id FROM samples s JOIN groups g ON g.id = s.owner_group_id \
-              WHERE s.id = $1 AND g.id = $2 AND g.kind = 'team'",
-        )
-        .bind(sample_id)
-        .bind(decl.owner_group_bind())
-        .fetch_optional(conn)
-        .await?;
-        Ok(team)
+        decl.owner_group_bind()
     }
 
     /// The signed evidence row of an observation, or the identical one already
