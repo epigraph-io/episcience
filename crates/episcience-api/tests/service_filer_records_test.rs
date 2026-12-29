@@ -16,8 +16,8 @@
 //!
 //! Also here: who owns an observation of a `public` sample, for the filer and
 //! for writers without its team, and its evidence when the text is already a
-//! public claim, and the answer to each refusal of the
-//! kernel's operator binding.
+//! public claim, the answer to each refusal of the kernel's operator binding,
+//! and the answer while another writer holds the lock of the same text.
 //!
 //! Not covered here: reporting the workflow outcome, which is a kernel route.
 
@@ -39,7 +39,7 @@ use epigraph_core::TenancyDecl;
 use epigraph_embeddings::{EmbeddingConfig, EmbeddingService, MockProvider};
 use episcience_api::auth::tenancy::observation_decl;
 use episcience_api::errors::{
-    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, ROLE_HOLDER_REQUIRED,
+    OPERATOR_LINK_REQUIRED, OPERATOR_SCOPE_REFUSED, ROLE_HOLDER_REQUIRED, TRY_AGAIN,
 };
 use episcience_api::middleware::JwtConfig;
 use episcience_api::state::ElnState;
@@ -915,4 +915,46 @@ async fn evidence_for_a_public_sample_without_a_team_is_the_default_groups() {
     let claim = (h.agent, h.personal_group);
     let owners = evidence_owners_on_a_known_text(a, (&srv, mcp), f.agent, sample, claim).await;
     assert_eq!(owners, [own; 2]);
+}
+
+/// While another transaction holds the lock of an observation's text, the
+/// observation is answered "try again" on both surfaces (503 over REST) and
+/// writes nothing; once the lock is free the same request is recorded.
+///
+/// Kills: the kernel's lock refusal answered as a server failure.
+#[tokio::test]
+async fn an_observation_whose_text_is_locked_is_told_to_try_again() {
+    let db = TestDb::fresh().await;
+    let a = &db.admin;
+    let h = operator(a, "team-owner").await;
+    let g = testdb::team_group(a, &h, &[]).await;
+    let sample = public_sample(a, h.agent, g).await;
+    let blobs = tempfile::TempDir::new().expect("blob dir");
+    let (srv, mcp) = servers(a, blobs.path()).await;
+    let content = "a text another writer holds";
+    let before = totals(a).await;
+
+    let mut other = a.begin().await.expect("the other writer");
+    let hash = epigraph_crypto::ContentHasher::hash(content.as_bytes());
+    epigraph_db::ClaimRepository::lock_content_hash_agent(&mut other, &hash, h.agent)
+        .await
+        .expect("the lock is free");
+    let (r, body) = tokio::join!(
+        rest_observe(&srv, h.agent, sample, content),
+        mcp_observe(mcp, h.agent, sample, content)
+    );
+    assert_eq!(
+        r.status_code(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        r.text()
+    );
+    assert_eq!(r.json::<Value>(), json!({ "error": TRY_AGAIN }));
+    assert_eq!(body["error"]["code"], json!(-32603), "{body}");
+    assert_eq!(body["error"]["message"], json!(TRY_AGAIN), "{body}");
+    assert_eq!(totals(a).await, before, "a refusal writes nothing");
+
+    other.rollback().await.expect("release the lock");
+    let r = rest_observe(&srv, h.agent, sample, content).await;
+    assert_eq!(r.status_code(), StatusCode::OK, "{}", r.text());
 }

@@ -80,13 +80,18 @@ owns new evidence. An observation on a team's public sample needs it
   as at `6b822dc8`. What changed:
   - `ClaimRepository::create_signed_reporting_conn` takes the paper that
     asserts the claim (EpiScience passes none), and refuses when the claim it
-    would reuse waits for review;
+    would reuse waits for review: the caller gets 409 with a fixed text (a
+    caller error over MCP);
   - a new public claim reuses only a public row with its text. An observation on
     a public sample whose text is also the caller's own group claim is therefore
     recorded, with a public claim of its own; it was refused with 403. The group
     claim is neither linked nor changed;
-  - the locks that keep two writers of one text apart are taken without waiting for ever:
-    a writer that waits too long is refused;
+  - a writer waits at most three seconds for the lock that another writer of the
+    same text, or a large ingest by the same agent, holds. Before, it waited
+    until the lock was free. The caller of an observation then gets 503 "the
+    database could not serve this request now; try again later" (an internal
+    error with that text over MCP), nothing is written, and the same request can
+    be sent again;
   - `EdgeRepository::create` first asks the kernel's relation registry, which
     does not constrain a relation it does not list;
   - `Viewer::resolve` makes the same two membership reads on one connection.
