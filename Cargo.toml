@@ -27,16 +27,16 @@ license = "Apache-2.0"
 #   epigraph-core = { path = "/abs/path/to/your/epigraph/crates/epigraph-core" }
 #   ... (etc for each crate you want to override)
 # Don't commit personal patches — keep the committed values CI-canonical.
-epigraph-core        = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-auth        = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-crypto      = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-db          = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-engine      = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-interfaces  = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
+epigraph-core        = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-auth        = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-crypto      = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-db          = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-engine      = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-interfaces  = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
 # `llm`: the LLM clients (`epigraph_service::llm`), the only part EpiScience uses.
-epigraph-service     = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8", features = ["llm"] }
-epigraph-jobs        = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
-epigraph-embeddings  = { git = "https://github.com/epigraph-io/epigraph", rev = "6b822dc8a8fe19672c26df603af53787717b7db8" }
+epigraph-service     = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857", features = ["llm"] }
+epigraph-jobs        = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
+epigraph-embeddings  = { git = "https://github.com/epigraph-io/epigraph", rev = "c12a57bb49e41c06243d350617a2c2f0aa818857" }
 
 # Internal crates
 episcience-core = { path = "crates/episcience-core" }

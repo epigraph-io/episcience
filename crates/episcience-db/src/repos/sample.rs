@@ -297,9 +297,9 @@ impl SampleRepository {
         // The claim-attach rule (the 5035 guard's, applied here as well so it
         // holds before that guard exists): a claim attaches only if it is
         // public, or owned by the sample's group while the sample is `group`.
-        // The kernel's content dedup can still answer a public declaration
-        // with a group claim the caller can read. A refused link writes
-        // nothing and returns no id, with the guard's own words.
+        // The kernel answers a public declaration with a public claim only, so
+        // this check and the guard hold should it ever do otherwise. A refused
+        // link writes nothing and returns no id, with the guard's own words.
         let (claim_vis, claim_owner): (String, Option<Uuid>) =
             sqlx::query_as("SELECT visibility::text, owner_group_id FROM claims WHERE id = $1")
                 .bind(claim_id)
@@ -385,7 +385,9 @@ impl SampleRepository {
         let signer_id = Some(signer.agent_id());
         // `create_strict_signed` never answers with another tenancy's claim.
         let (stored, created) = if is_public {
-            ClaimRepository::create_signed_reporting_conn(&mut *conn, &claim, decl, signer_id).await
+            // No paper asserts an observation.
+            ClaimRepository::create_signed_reporting_conn(&mut *conn, &claim, decl, signer_id, None)
+                .await
         } else {
             ClaimRepository::create_strict_signed(&mut *conn, &claim, decl, signer_id)
                 .await

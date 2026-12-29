@@ -9,10 +9,10 @@ use epigraph_interfaces::{LlmError, LlmProvider};
 use super::call_model;
 
 /// `inner` with each call cut off after `limit`. The kernel's `AnthropicClient`
-/// at the pinned rev has no HTTP timeout, and the worker runs one job at a
-/// time, so a connection that stalls without closing would hold the worker for
-/// good. A call cut off is [`LlmError::RequestFailed`], which the worker
-/// retries within the job's attempts.
+/// gives up after ten minutes, and the worker runs one job at a time, so a
+/// connection that stalls without closing would hold it that long. A call cut
+/// off is [`LlmError::RequestFailed`], which the worker retries within the job's
+/// attempts.
 ///
 /// `inner` makes one API request per call and reports a 429 as
 /// [`LlmError::RateLimited`]: the request was turned away, so nothing was
@@ -74,11 +74,10 @@ fn failure_kind(message: &str) -> &'static str {
     }
 }
 
-/// The status in the kernel client's message of a refused request (`API returned
-/// HTTP <status> <reason>: <body>`). The body can quote the request, so the log
-/// gets the number alone.
+/// The status in the kernel client's message of a refused request (`HTTP <status>
+/// <reason>: <what the provider said>`). The log gets the number alone.
 fn http_status(message: &str) -> Option<u16> {
-    let rest = message.strip_prefix("API returned HTTP ")?;
+    let rest = message.strip_prefix("HTTP ")?;
     rest.get(..3)?.parse().ok()
 }
 
@@ -118,15 +117,9 @@ mod tests {
     #[test]
     fn the_status_of_a_refused_request_is_read_without_its_body() {
         for (message, want) in [
-            (
-                "API returned HTTP 529 <unknown status code>: PLANTED",
-                Some(529),
-            ),
-            (
-                "API returned HTTP 400 Bad Request: {\"error\":\"401\"}",
-                Some(400),
-            ),
-            ("API returned HTTP é", None),
+            ("HTTP 529 <unknown status code>: PLANTED", Some(529)),
+            ("HTTP 400 Bad Request: {\"error\":\"401\"}", Some(400)),
+            ("HTTP é", None),
             ("HTTP request failed: 500", None),
             ("no answer after 180s", None),
         ] {
@@ -225,7 +218,10 @@ mod tests {
                 .await
                 .expect("the call ends at its limit")
                 .expect_err("no answer");
-            assert!(e.to_string().contains("no answer after"), "{e}");
+            assert!(
+                matches!(&e, LlmError::RequestFailed { message } if message.contains("no answer after")),
+                "{e}"
+            );
         }
     }
 }

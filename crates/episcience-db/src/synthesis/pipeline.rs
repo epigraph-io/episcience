@@ -1777,13 +1777,12 @@ mod tests {
     /// retried even when retries remain and the next attempt would succeed.
     #[tokio::test]
     async fn request_failed_is_not_retried() {
+        let failed = LlmError::RequestFailed {
+            message: "claude -p timed out after 180s".into(),
+        };
+        let shown = failed.to_string();
         let mut p = scripted_pipeline(
-            vec![
-                Err(LlmError::RequestFailed {
-                    message: "claude -p timed out after 180s".into(),
-                }),
-                Ok(serde_json::json!({"summary": "ok"})),
-            ],
+            vec![Err(failed), Ok(serde_json::json!({"summary": "ok"}))],
             20,
         );
         let err = p
@@ -1791,7 +1790,7 @@ mod tests {
             .await
             .expect_err("a transport failure is terminal");
         match err {
-            SynthesisError::Llm(msg) => assert!(msg.contains("timed out"), "got: {msg}"),
+            SynthesisError::Llm(msg) => assert_eq!(msg, shown),
             other => panic!("expected SynthesisError::Llm, got {other:?}"),
         }
         assert_eq!(p.llm_client.calls(), 1);

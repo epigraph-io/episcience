@@ -10,20 +10,18 @@ build the test template with that rev's own `epigraph-migrate`.
 
 | Field | Value |
 |---|---|
-| Kernel rev | `6b822dc8a8fe19672c26df603af53787717b7db8` (kernel `main`, 2026-12-15) |
-| Max kernel migration at that rev | `425` (349-425 new, with gaps) |
+| Kernel rev | `c12a57bb49e41c06243d350617a2c2f0aa818857` (kernel `main`, 2026-12-29) |
+| Max kernel migration at that rev | `555` (426-555 new, with gaps) |
 | Crates pinned | `epigraph-core`, `epigraph-auth`, `epigraph-crypto`, `epigraph-db`, `epigraph-engine`, `epigraph-interfaces`, `epigraph-service` (feature `llm` only), `epigraph-jobs`, `epigraph-embeddings` |
-| Previous pin | `efb62471e193a86ee7e9c2f568be346e0f96e446` (max migration `348`) |
-| Pin before that | `c8379f2dbe7f57558dff7e60a9b586dac528f699` (max migration `285`) |
-| Earlier | `ffeb7bb3a2eea58ae31069d9022e6012ec5a4ee7` (max migration `271`), `1ace184f0d4ad1807257397ad08f1cd6aba4b3a2` (max migration `229`), `55b524f3774a1ea5de2fbdae93c3304c7f9a5028` (max migration `208`), `7dd79226ad939b402971f63ef4f64bf86c5530ea` (max migration `185`), `b9e056a047a4a17225e16a4d0cc9861b19ba2b96` (max migration `168`), `8b2e5c22dbbd15675d288205750b259e0673d849` (max migration `110`), `4a93f0388c4f1ae944b06ec830860ea807a47489` (pre-tenancy) |
+| Previous pin | `6b822dc8a8fe19672c26df603af53787717b7db8` (max migration `425`) |
+| Pin before that | `efb62471e193a86ee7e9c2f568be346e0f96e446` (max migration `348`) |
+| Earlier | `c8379f2dbe7f57558dff7e60a9b586dac528f699` (max migration `285`), `ffeb7bb3a2eea58ae31069d9022e6012ec5a4ee7` (max migration `271`), `1ace184f0d4ad1807257397ad08f1cd6aba4b3a2` (max migration `229`), `55b524f3774a1ea5de2fbdae93c3304c7f9a5028` (max migration `208`), `7dd79226ad939b402971f63ef4f64bf86c5530ea` (max migration `185`), `b9e056a047a4a17225e16a4d0cc9861b19ba2b96` (max migration `168`), `8b2e5c22dbbd15675d288205750b259e0673d849` (max migration `110`), `4a93f0388c4f1ae944b06ec830860ea807a47489` (pre-tenancy) |
 
-Why this rev: it is the first kernel `main` that has the LLM client in
-`epigraph-service` together with every migration up to 425, and no later one.
-A newer `main` carries migrations 426 and up, which rule 1 below would make a
-precondition of this deploy for no gain: between this rev and the `main` of
-2026-12-22 (migration 438) the statements behind `Viewer::resolve` do not
-change. This build therefore needs a database at kernel migration 425 or
-later.
+Why this rev: it is the first kernel `main` with migration 554 and
+`EvidenceRepository::create_for_owner`, which let a writer name the group that
+owns new evidence. An observation on a team's public sample needs it
+(`docs/tenancy-contract.md`). It also has the kernel's LLM client fix (epigraph
+#1418). This build therefore needs a database at kernel migration 555 or later.
 
 ## The rule for moving it
 
@@ -53,10 +51,52 @@ later.
    and `epigraph-events` anywhere in `Cargo.lock`, and a pinned kernel crate
    that no member uses.
 
-The next bump should include the kernel's LLM client fix (epigraph #1418, not
-merged on 2026-12-22: read the first text block, not the first block, and allow
-more output tokens). Without it, `EPISCIENCE_LLM_MODE=anthropic` cannot read
-the answers of the default model, `claude-sonnet-5-6`.
+## What the bump to `c12a57bb` changed for EpiScience
+
+- **The LLM client (`epigraph_service::llm`).**
+  - `EPISCIENCE_LLM_MODE=anthropic` can read the answers of the default model,
+    `claude-sonnet-5-6`: the client reads the first text block, not the first
+    block, and allows 16,000 output tokens.
+  - `LlmError` no longer prints its message, in `Display` or `Debug`: only the
+    kind, the HTTP status and the message's length. `ClaudeCliProvider` logs the
+    message itself, since the words are its own; a stored failure reason holds
+    only what the error prints.
+  - The message of a refused request begins with `HTTP <status>`, not `API
+    returned HTTP <status>`. `TimeLimited` reads the status from it.
+  - A 429 reports the wait its header states, 0 when it states none. It was
+    always 60 seconds.
+  - A call gives up after ten minutes, a connection attempt after ten seconds.
+- **Kernel functions EpiScience calls.** `recall::recall`,
+  `belief_query::get_belief` without a frame, `ClaimRepository::create` /
+  `create_conn` / `default_decl_for_author`, `EvidenceRepository::create`,
+  `EventRepository::publish_or_log_conn` and `ClaimThemeRepository`'s
+  `claims_in_themes_at_dim` and `get_claim_embedding_str` have the same bodies
+  as at `6b822dc8`. What changed:
+  - `ClaimRepository::create_signed_reporting_conn` takes the paper that
+    asserts the claim (EpiScience passes none), and refuses when the claim it
+    would reuse waits for review;
+  - a new public claim reuses only a public row with its text. An observation on
+    a public sample whose text is also the caller's own group claim is therefore
+    recorded, with a public claim of its own; it was refused with 403. The group
+    claim is neither linked nor changed;
+  - the locks that keep two writers of one text apart are taken without waiting for ever:
+    a writer that waits too long is refused;
+  - `EdgeRepository::create` first asks the kernel's relation registry, which
+    does not constrain a relation it does not list;
+  - `Viewer::resolve` makes the same two membership reads on one connection.
+- **`Cargo.lock`.** `epigraph-atlas-contract` is gone. No package outside the
+  kernel was added, removed or re-versioned.
+- **Kernel migrations 426 to 555** re-create none of the functions a
+  tenancy-contract item names (C2, C12). The ones on tables EpiScience writes:
+  - 554 lets a stamped session name the owner of new evidence, checked against
+    the groups it may write in. Evidence that names nobody is owned as before;
+  - 477 refuses plaintext evidence in a sealed claim's own group;
+  - 482 gives a public edge between two claims to its source's group.
+    EpiScience's PROV edges start at a synthesis, so it writes none;
+  - 499 adds `events.written_xact`, and 538 puts row security on `events`;
+    every session may still insert.
+- The test template is built by this rev's `epigraph-migrate`, so it now has
+  kernel migrations 426 to 555.
 
 ## What the bump to `6b822dc8` changed for EpiScience
 

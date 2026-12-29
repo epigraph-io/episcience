@@ -1021,20 +1021,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5320ae4c3782150d900b79807611a59a99fc9a1d61d686faafc24b93fc8d7ca"
 
 [[package]]
-name = "epigraph-atlas-contract"
-version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
-dependencies = [
- "flate2",
- "serde",
- "serde_json",
- "uuid",
-]
-
-[[package]]
 name = "epigraph-auth"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1049,7 +1038,7 @@ dependencies = [
 [[package]]
 name = "epigraph-core"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1067,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "epigraph-crypto"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -1088,7 +1077,7 @@ dependencies = [
 [[package]]
 name = "epigraph-db"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1111,7 +1100,7 @@ dependencies = [
 [[package]]
 name = "epigraph-ds"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "epigraph-core",
  "serde",
@@ -1122,12 +1111,13 @@ dependencies = [
 [[package]]
 name = "epigraph-embeddings"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "async-trait",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tiktoken-rs",
  "tokio",
@@ -1137,13 +1127,12 @@ dependencies = [
 [[package]]
 name = "epigraph-engine"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "anyhow",
  "ascent",
  "async-trait",
  "chrono",
- "epigraph-atlas-contract",
  "epigraph-auth",
  "epigraph-core",
  "epigraph-crypto",
@@ -1166,7 +1155,7 @@ dependencies = [
 [[package]]
 name = "epigraph-ingest"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "blake3",
  "epigraph-core",
@@ -1181,7 +1170,7 @@ dependencies = [
 [[package]]
 name = "epigraph-ingest-executor"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "chrono",
  "epigraph-core",
@@ -1199,7 +1188,7 @@ dependencies = [
 [[package]]
 name = "epigraph-interfaces"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -1209,11 +1198,12 @@ dependencies = [
 [[package]]
 name = "epigraph-jobs"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "async-trait",
  "chrono",
  "epigraph-db",
+ "epigraph-engine",
  "petgraph 0.7.1",
  "rand 0.8.5",
  "reqwest",
@@ -1230,7 +1220,7 @@ dependencies = [
 [[package]]
 name = "epigraph-service"
 version = "0.3.0"
-source = "git+https://github.com/epigraph-io/epigraph?rev=6b822dc8a8fe19672c26df603af53787717b7db8#6b822dc8a8fe19672c26df603af53787717b7db8"
+source = "git+https://github.com/epigraph-io/epigraph?rev=c12a57bb49e41c06243d350617a2c2f0aa818857#c12a57bb49e41c06243d350617a2c2f0aa818857"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1240,6 +1230,7 @@ dependencies = [
  "epigraph-crypto",
  "epigraph-db",
  "epigraph-ds",
+ "epigraph-embeddings",
  "epigraph-engine",
  "epigraph-ingest",
  "epigraph-ingest-executor",
