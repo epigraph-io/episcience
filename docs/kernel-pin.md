@@ -66,6 +66,12 @@ owns new evidence. An observation on a team's public sample needs it
   - A 429 reports the wait its header states, 0 when it states none. It was
     always 60 seconds. The worker honours a stated wait of up to 24 hours.
   - A call gives up after ten minutes, a connection attempt after ten seconds.
+- **The shared token secret (`EPIGRAPH_JWT_SECRET`).** The kernel's strength rule
+  (`epigraph_auth::assert_production_secret`) now also refuses a blank secret,
+  one with fewer than 5 different bytes, a text shorter than 16 bytes repeated,
+  and the development literal with quotes or white space around it. The REST and
+  MCP servers do not start with such a secret. Replace it, in the kernel and
+  here, before this build is installed.
 - **Kernel functions EpiScience calls.** `recall::recall`,
   `belief_query::get_belief` without a frame, `ClaimRepository::create` /
   `create_conn` / `default_decl_for_author`, `EvidenceRepository::create`,
